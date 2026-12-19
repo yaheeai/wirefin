@@ -475,11 +475,17 @@ impl WirefinApp {
                 list = list.child(
                     h_flex()
                         .id(("flow-row", fid.0))
-                        .px_3()
+                        .pl_2()
+                        .pr_1()
                         .py_2()
-                        .gap_2()
+                        .gap_1()
                         .border_b_1()
-                        .border_color(border)
+                        .border_l_2()
+                        .border_color(if selected {
+                            hsla(210. / 360., 0.85, 0.58, 1.0)
+                        } else {
+                            border
+                        })
                         .bg(if selected { active_bg } else { bg })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _window, cx| {
@@ -555,13 +561,25 @@ impl WirefinApp {
                                 ),
                         )
                         .child(
-                            Button::new(("pin-flow", fid.0))
-                                .ghost()
-                                .small()
-                                .label(if pinned { "★" } else { "☆" })
+                            div()
+                                .id(("pin-flow", fid.0))
+                                .w(px(22.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(if pinned {
+                                    hsla(42. / 360., 0.90, 0.55, 1.0)
+                                } else {
+                                    muted
+                                })
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     this.toggle_pin(fid, cx);
-                                })),
+                                }))
+                                .child(if pinned { "★" } else { "☆" }),
                         ),
                 );
             }
@@ -847,7 +865,7 @@ impl WirefinApp {
                     Direction::Retransmission => warn_color,
                     _ => muted,
                 };
-                let bar_px = (gantt_ratio(pkt.rel_ns, total_ns) * 80.0).max(2.0);
+                let bar_px = (gantt_ratio(pkt.rel_ns, total_ns) * 80.0).max(6.0);
                 let pair_btn = flow.find_peer(pid).map(|peer| (peer.id, peer.frame_no));
                 let row_bg = if is_selected {
                     active_bg
@@ -917,13 +935,14 @@ impl WirefinApp {
                             div()
                                 .w(px(80.))
                                 .h(px(6.))
+                                .flex_shrink_0()
                                 .rounded(px(3.))
-                                .bg(cx.theme().muted)
+                                .bg(hsla(0., 0., 0.5, 0.18))
                                 .child(div().w(px(bar_px)).h(px(6.)).rounded(px(3.)).bg(
                                     if pkt.direction == Direction::Error {
                                         err_color
                                     } else {
-                                        cx.theme().foreground
+                                        hsla(210. / 360., 0.72, 0.62, 1.0)
                                     },
                                 )),
                         ),
@@ -980,86 +999,98 @@ impl WirefinApp {
             .size_full()
             .bg(bg)
             .child(
-                h_flex()
-                    .h(px(36.))
+                v_flex()
                     .px_3()
-                    .justify_between()
+                    .py(px(6.))
+                    .gap(px(2.))
                     .border_b_1()
                     .border_color(border)
                     .child(
                         h_flex()
                             .gap_2()
-                            .min_w_0()
+                            .justify_between()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(SharedString::from(service_name.clone())),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(SharedString::from(service_name.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(SharedString::from(endpoints)),
+                                    ),
                             )
                             .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(SharedString::from(endpoints)),
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("filter-only-host")
+                                            .ghost()
+                                            .small()
+                                            .label("仅看 Host")
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.filter.only_hosts.insert(service_name.clone());
+                                                this.reconcile_selection();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("hide-host")
+                                            .ghost()
+                                            .small()
+                                            .label("隐藏 Host")
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                if let Some(f) =
+                                                    this.flows.iter().find(|x| x.id == flow_id)
+                                                {
+                                                    this.filter
+                                                        .excluded_hosts
+                                                        .insert(f.service_name.clone());
+                                                }
+                                                this.reconcile_selection();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("time-mode")
+                                            .ghost()
+                                            .small()
+                                            .label(time_mode_label(self.time_mode))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.time_mode = next_time_mode(this.time_mode);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("toggle-stages")
+                                            .ghost()
+                                            .small()
+                                            .label("折叠/展开")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.toggle_all_stages(cx);
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(SharedString::from(flow_summary)),
-                            )
-                            .child(
-                                Button::new("filter-only-host")
-                                    .ghost()
-                                    .small()
-                                    .label("仅看 Host")
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.filter.only_hosts.insert(service_name.clone());
-                                        this.reconcile_selection();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("hide-host")
-                                    .ghost()
-                                    .small()
-                                    .label("隐藏 Host")
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        if let Some(f) = this.flows.iter().find(|x| x.id == flow_id)
-                                        {
-                                            this.filter
-                                                .excluded_hosts
-                                                .insert(f.service_name.clone());
-                                        }
-                                        this.reconcile_selection();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("time-mode")
-                                    .ghost()
-                                    .small()
-                                    .label(time_mode_label(self.time_mode))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.time_mode = next_time_mode(this.time_mode);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("toggle-stages")
-                                    .ghost()
-                                    .small()
-                                    .label("折叠/展开")
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.toggle_all_stages(cx);
-                                    })),
-                            ),
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(flow_summary)),
                     ),
             )
             .child(timeline)
@@ -1206,7 +1237,16 @@ impl WirefinApp {
                     );
                 }
             }
-            tree = tree.child(card);
+            let indent = (idx.min(4) as f32) * 8.0;
+            tree = tree.child(
+                div()
+                    .pl(px(indent))
+                    .when(idx > 0, |el| {
+                        el.border_l_2()
+                            .border_color(hsla(210. / 360., 0.35, 0.55, 0.28))
+                    })
+                    .child(card),
+            );
         }
 
         // Bottom-docked Hex + ASCII grid
@@ -1220,52 +1260,64 @@ impl WirefinApp {
 
         for row in hex_rows {
             let addr = format!("{:04x}", row.base_offset);
-            let mut byte_cells = h_flex().gap(px(3.));
-            let mut ascii_cells = h_flex();
-            for (offset, b) in row.bytes {
-                let focused = focus_range.is_some_and(|r| r.contains(offset));
-                let cell_bg = if focused {
-                    hsla(210. / 360., 0.75, 0.55, 0.30)
+            let mut byte_cells = h_flex().gap(px(2.)).flex_shrink_0();
+            let mut ascii_cells = h_flex().flex_shrink_0();
+            for col in 0..16usize {
+                if col == 8 {
+                    byte_cells = byte_cells.child(div().w(px(6.)));
+                }
+                if let Some((offset, b)) = row.bytes.get(col).copied() {
+                    let focused = focus_range.is_some_and(|r| r.contains(offset));
+                    let cell_bg = if focused {
+                        hsla(210. / 360., 0.75, 0.55, 0.30)
+                    } else {
+                        bg
+                    };
+                    byte_cells = byte_cells.child(
+                        div()
+                            .id(("hex-b", offset))
+                            .w(px(16.))
+                            .flex()
+                            .justify_center()
+                            .rounded(px(2.))
+                            .bg(cell_bg)
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some(p) = this.current_packet()
+                                    && let Some(hit) = p.resolve_hex_offset(offset)
+                                {
+                                    this.pin_hex_range(hit.byte_range, hit.label(), cx);
+                                }
+                            }))
+                            .child(SharedString::from(format!("{b:02x}"))),
+                    );
+                    ascii_cells = ascii_cells.child(
+                        div()
+                            .w(px(7.))
+                            .bg(cell_bg)
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(if focused {
+                                cx.theme().foreground
+                            } else {
+                                muted
+                            })
+                            .child(SharedString::from(ascii_glyph(b).to_string())),
+                    );
                 } else {
-                    bg
-                };
-                byte_cells = byte_cells.child(
-                    div()
-                        .id(("hex-b", offset))
-                        .px(px(1.))
-                        .rounded(px(2.))
-                        .bg(cell_bg)
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            if let Some(p) = this.current_packet()
-                                && let Some(hit) = p.resolve_hex_offset(offset)
-                            {
-                                this.pin_hex_range(hit.byte_range, hit.label(), cx);
-                            }
-                        }))
-                        .child(SharedString::from(format!("{b:02x}"))),
-                );
-                ascii_cells = ascii_cells.child(
-                    div()
-                        .bg(cell_bg)
-                        .font_family(mono.clone())
-                        .text_xs()
-                        .text_color(if focused {
-                            cx.theme().foreground
-                        } else {
-                            muted
-                        })
-                        .child(SharedString::from(ascii_glyph(b).to_string())),
-                );
+                    byte_cells = byte_cells.child(div().w(px(16.)));
+                    ascii_cells = ascii_cells.child(div().w(px(7.)));
+                }
             }
             hex_grid = hex_grid.child(
                 h_flex()
                     .gap_2()
                     .child(
                         div()
-                            .w(px(36.))
+                            .w(px(34.))
+                            .flex_shrink_0()
                             .font_family(mono.clone())
                             .text_xs()
                             .text_color(muted)
@@ -1606,8 +1658,8 @@ impl Render for WirefinApp {
         let mut panels = h_resizable("wirefin-panels")
             .child(
                 resizable_panel()
-                    .size(px(300.))
-                    .size_range(px(240.)..px(440.))
+                    .size(px(316.))
+                    .size_range(px(260.)..px(460.))
                     .fixed()
                     .child(self.render_flows(cx)),
             )
@@ -1626,8 +1678,8 @@ impl Render for WirefinApp {
         if packet_open {
             panels = panels.child(
                 resizable_panel()
-                    .size(px(380.))
-                    .size_range(px(300.)..px(560.))
+                    .size(px(468.))
+                    .size_range(px(380.)..px(680.))
                     .fixed()
                     .child(self.render_packet(cx)),
             );
