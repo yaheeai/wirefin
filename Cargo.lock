@@ -8174,6 +8174,8 @@ name = "wirefin-desktop"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "wirefin-analyzer",
+ "wirefin-core",
 ]
 
 [[package]]

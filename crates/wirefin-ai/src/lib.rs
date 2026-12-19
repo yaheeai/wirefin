@@ -1,3 +1,137 @@
-//! Wirefin 的 LLM / Agent CLI 适配与脱敏。
-//!
-//! 当前是 Milestone 1 的 Workspace 骨架，AI 引擎将在 Milestone 5 落地。
+//! Wirefin AI context builder, secret redactor, and protocol-driven provider/CLI configuration.
+
+pub mod config;
+pub mod context;
+pub mod redactor;
+
+pub use config::{
+    AiSettings, ApiProtocol, CLI_DEFAULT_MODEL_LABEL, CliAgentConfig, CliAgentKind, EndpointSpec,
+    ProviderConfig, ProviderPreset,
+};
+pub use context::{AiAttachment, AiContextScope, build_flow_digest};
+pub use redactor::SecretRedactor;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use wirefin_core::{
+        AppProto, BreakEvent, BreakKind, Endpoint, FlowChain, FlowId, FlowKey, FlowStage,
+        ProcessInfo, Severity, StageId, StageKind, TransportProto,
+    };
+
+    #[test]
+    fn redacts_headers_bearer_and_jwt() {
+        let r = SecretRedactor::default();
+        assert_eq!(r.redact_header("Authorization", "Bearer abc123"), "[REDACTED]");
+        assert_eq!(r.redact_header("X-Custom", "ok"), "ok");
+
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature12345";
+        let input = format!("Authorization: Bearer secret-tok\nBody: token={jwt}");
+        let out = r.redact_text(&input);
+        assert!(out.contains("Authorization: [REDACTED]"));
+        assert!(!out.contains("secret-tok"));
+
+        let inline = r.redact_text(&format!("use Bearer mytok999 and {jwt}"));
+        assert!(inline.contains("Bearer [REDACTED]"));
+        assert!(inline.contains("[REDACTED_JWT]"));
+    }
+
+    #[test]
+    fn flow_digest_is_redacted_and_compact() {
+        let key = FlowKey {
+            proto: TransportProto::Tcp,
+            client: Endpoint {
+                ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                port: 50000,
+            },
+            server: Endpoint {
+                ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                port: 443,
+            },
+        };
+        let flow = FlowChain {
+            id: FlowId(7),
+            key,
+            app_proto: AppProto::Http1,
+            service_name: "api.example.com".to_string(),
+            title: "POST /v1/login".to_string(),
+            process: Some(ProcessInfo {
+                pid: 4820,
+                name: "curl".to_string(),
+                exe_path: None,
+            }),
+            severity: Severity::Error,
+            flag_text: Some("RST".to_string()),
+            start_ns: 0,
+            end_ns: 12_000_000,
+            stages: vec![FlowStage {
+                id: StageId(1),
+                kind: StageKind::HttpExchange { index: 1 },
+                title: "HTTP Request".to_string(),
+                start_ns: 0,
+                end_ns: 12_000_000,
+                packets: Vec::new(),
+                break_event: Some(BreakEvent {
+                    kind: BreakKind::ResetDuringTransfer,
+                    summary: "RST after Authorization: Bearer secret".to_string(),
+                    timestamp_ns: 12_000_000,
+                    rel_ns: 12_000_000,
+                }),
+            }],
+            ai_summary: String::new(),
+        };
+        let digest = build_flow_digest(&flow, &SecretRedactor::default());
+        assert!(digest.contains("Flow #7 HTTP POST /v1/login"));
+        assert!(digest.contains("curl (pid 4820)"));
+        assert!(digest.contains("Bearer [REDACTED]"));
+        assert!(!digest.contains("secret"));
+    }
+
+    #[test]
+    fn motty_state_guards_prevent_stale_selection_and_filters() {
+        let p1 = ProviderConfig::from_preset(
+            "openai-1",
+            ProviderPreset::OpenAi,
+            vec!["gpt-5".to_string(), "gpt-4.1-mini".to_string()],
+        );
+        let mut p2 = ProviderConfig::from_preset(
+            "ollama-1",
+            ProviderPreset::Ollama,
+            vec!["qwen2.5".to_string()],
+        );
+        p2.set_protocol(ApiProtocol::OpenAiResponses);
+        assert_eq!(p2.endpoint.path, "/v1/responses");
+        assert!(p2.endpoint.format_endpoint().ends_with("127.0.0.1:11434/v1/responses"));
+
+        let mut settings = AiSettings::new(vec![p1, p2], Vec::new());
+        settings.selected_provider_id = Some("deleted-id".to_string());
+        assert_eq!(settings.resolved_selected_provider_id(), Some("openai-1"));
+        assert!(settings.should_cancel_probe("openai-1"));
+
+        settings.model_search = "mini".to_string();
+        settings.inspect_provider("ollama-1");
+        assert!(settings.model_search.is_empty());
+        assert_eq!(settings.resolved_selected_provider_id(), Some("ollama-1"));
+
+        let hits = settings.search_models("gpt", 7);
+        assert_eq!(hits.len(), 2);
+
+        settings.remove_provider("ollama-1");
+        assert_eq!(settings.resolved_selected_provider_id(), Some("openai-1"));
+    }
+
+    #[test]
+    fn cli_agent_uses_unified_default_model_label() {
+        let agent = CliAgentConfig {
+            id: "claude".to_string(),
+            kind: CliAgentKind::ClaudeCode,
+            display_name: "Claude Code".to_string(),
+            executable: "claude".to_string(),
+            extra_args: Vec::new(),
+            selected_model: Some("default".to_string()),
+            enabled: true,
+        };
+        assert_eq!(agent.effective_model_label(), CLI_DEFAULT_MODEL_LABEL);
+    }
+}

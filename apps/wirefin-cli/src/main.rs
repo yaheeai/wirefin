@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::process;
 
@@ -6,6 +7,7 @@ use clap::{Parser, Subcommand};
 use wirefin_analyzer::{
     analyze_packets, build_demo_packets, format_flow_report, read_capture, write_pcapng,
 };
+use wirefin_mcp::McpServer;
 
 /// Wirefin — 会话链优先的网络抓包与排障工具。
 #[derive(Debug, Parser)]
@@ -28,6 +30,15 @@ enum Commands {
         #[arg(default_value = "fixtures/demo.pcapng")]
         output: PathBuf,
     },
+    /// 启动 headless MCP Server（stdio JSON-RPC 2.0）。
+    Mcp {
+        /// 使用标准输入输出运行 MCP 协议
+        #[arg(long, default_value_t = true)]
+        stdio: bool,
+        /// 可选：启动时预加载的 .pcap / .pcapng 文件
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -35,6 +46,7 @@ fn main() {
     let result = match cli.command {
         Commands::Inspect { path } => run_inspect(&path),
         Commands::GenFixture { output } => run_gen_fixture(&output),
+        Commands::Mcp { stdio, file } => run_mcp(stdio, file.as_ref()),
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -59,5 +71,21 @@ fn run_gen_fixture(output: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let bytes = write_pcapng(&build_demo_packets());
     fs::write(output, bytes)?;
     println!("Wrote deterministic fixture to {}", output.display());
+    Ok(())
+}
+
+fn run_mcp(stdio: bool, file: Option<&PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    if !stdio {
+        return Err("currently only --stdio transport is supported".into());
+    }
+    let mut server = McpServer::new();
+    if let Some(path) = file {
+        let bytes = fs::read(path)?;
+        let packets = read_capture(&bytes)?;
+        server.load_packets(path.display().to_string(), &packets);
+    }
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    server.run_stdio(stdin.lock(), stdout.lock())?;
     Ok(())
 }

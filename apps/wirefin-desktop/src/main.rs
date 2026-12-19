@@ -1,4 +1,5 @@
 mod app;
+mod view_model;
 
 use app::WirefinApp;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};

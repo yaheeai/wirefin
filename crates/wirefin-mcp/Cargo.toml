@@ -10,3 +10,6 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+wirefin-core = { path = "../wirefin-core" }
+wirefin-analyzer = { path = "../wirefin-analyzer" }
+wirefin-ai = { path = "../wirefin-ai" }

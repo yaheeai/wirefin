@@ -15,3 +15,5 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit.workspace = true
+wirefin-analyzer = { path = "../../crates/wirefin-analyzer" }
+wirefin-core = { path = "../../crates/wirefin-core" }
