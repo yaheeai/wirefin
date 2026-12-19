@@ -1,0 +1,2116 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wirefin — Minimal Network Inspector Prototype v7</title>
+  <style>
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      --bg-window: #0e1013;
+      --bg-surface: #13161b;
+      --bg-elevated: #181c22;
+      --bg-hover: #1c2129;
+      --bg-selected: #202835;
+      --bg-pair: rgba(255, 255, 255, 0.045);
+      --bg-input: #101318;
+
+      --border-subtle: #1d212a;
+      --border-default: #262c36;
+      --border-strong: #363e4d;
+
+      --text-primary: #e4e8ef;
+      --text-secondary: #8c95a6;
+      --text-muted: #586070;
+
+      --accent: #5b8def;
+      --accent-soft: rgba(91, 141, 239, 0.14);
+
+      --ok: #3fb97a;
+      --warn: #d89b3c;
+      --err: #e05d5d;
+      --err-soft: rgba(224, 93, 93, 0.09);
+
+      --hex-focus: rgba(91, 141, 239, 0.28);
+      --hex-focus-border: rgba(91, 141, 239, 0.72);
+      --shadow-pop: 0 14px 38px rgba(0, 0, 0, 0.58);
+      --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.62);
+    }
+
+    html[data-theme="light"] {
+      --bg-window: #ffffff;
+      --bg-surface: #f7f8fa;
+      --bg-elevated: #ffffff;
+      --bg-hover: #f1f3f6;
+      --bg-selected: #ebf2ff;
+      --bg-pair: rgba(37, 99, 235, 0.055);
+      --bg-input: #ffffff;
+
+      --border-subtle: #ebedf2;
+      --border-default: #dfe3eb;
+      --border-strong: #c8cfd9;
+
+      --text-primary: #14181f;
+      --text-secondary: #5a6475;
+      --text-muted: #939cad;
+
+      --accent: #2f6feb;
+      --accent-soft: rgba(47, 111, 235, 0.10);
+
+      --ok: #1f8a54;
+      --warn: #b7791f;
+      --err: #cf3a3a;
+      --err-soft: rgba(207, 58, 58, 0.07);
+
+      --hex-focus: rgba(47, 111, 235, 0.20);
+      --hex-focus-border: rgba(47, 111, 235, 0.65);
+      --shadow-pop: 0 12px 32px rgba(15, 23, 42, 0.16);
+      --shadow-modal: 0 24px 64px rgba(15, 23, 42, 0.16);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100%; width: 100%; overflow: hidden;
+      background: var(--bg-window); color: var(--text-primary);
+      font-family: var(--font-sans); font-size: 12.5px; line-height: 1.45;
+      -webkit-font-smoothing: antialiased; user-select: none;
+    }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    button { font-family: inherit; font-size: inherit; color: inherit; background: none; border: none; cursor: pointer; }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 1px; }
+
+    .app { display: flex; flex-direction: column; height: 100vh; width: 100vw; }
+
+    /* Top Bar */
+    .topbar {
+      height: 40px; min-height: 40px;
+      background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle);
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 10px; gap: 10px; position: relative; z-index: 40;
+    }
+    .tb-left, .tb-center, .tb-right { display: flex; align-items: center; gap: 6px; }
+    .tl-group { display: flex; gap: 7px; margin-right: 4px; padding-left: 2px; }
+    .tl { width: 11px; height: 11px; border-radius: 50%; opacity: 0.78; }
+    .tl-r { background: #ff5f57; } .tl-y { background: #febc2e; } .tl-g { background: #28c840; }
+
+    .brand {
+      display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12.5px;
+      padding-right: 6px; border-right: 1px solid var(--border-subtle);
+    }
+
+    .menubar { display: flex; align-items: center; gap: 2px; position: relative; }
+    .menu-trigger { height: 24px; padding: 0 8px; border-radius: 4px; font-size: 12px; color: var(--text-secondary); }
+    .menu-trigger:hover, .menu-trigger.open { background: var(--bg-hover); color: var(--text-primary); }
+    .menu-dropdown, .ctx-menu {
+      min-width: 215px;
+      background: var(--bg-elevated); border: 1px solid var(--border-default);
+      border-radius: 7px; box-shadow: var(--shadow-pop);
+      padding: 4px; display: none; flex-direction: column;
+    }
+    .menu-dropdown { position: absolute; top: 30px; left: 0; z-index: 80; }
+    .menu-dropdown.open, .ctx-menu.open { display: flex; }
+    .ctx-menu { position: fixed; z-index: 160; min-width: 224px; }
+
+    .menu-item {
+      width: 100%; display: flex; align-items: center; justify-content: space-between;
+      padding: 5.5px 8px; border-radius: 4px; font-size: 12px; color: var(--text-primary); text-align: left; gap: 14px;
+    }
+    .menu-item:hover { background: var(--bg-hover); }
+    .menu-item.danger { color: var(--err); }
+    .menu-item.danger:hover { background: var(--err-soft); }
+    .menu-item.disabled { opacity: 0.4; pointer-events: none; }
+    .menu-item-left { display: inline-flex; align-items: center; gap: 8px; }
+    .menu-item-icon { width: 14px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-muted); }
+    .menu-item:hover .menu-item-icon { color: var(--text-primary); }
+    .menu-item.danger .menu-item-icon { color: var(--err); }
+    .menu-kbd { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+    .menu-sep { height: 1px; background: var(--border-subtle); margin: 4px 2px; }
+
+    .seg {
+      display: inline-flex; background: var(--bg-input);
+      border: 1px solid var(--border-default); border-radius: 5px; padding: 1.5px; gap: 1.5px;
+    }
+    .seg-btn { padding: 2.5px 8px; border-radius: 4px; font-size: 11.5px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+    .seg-btn:hover { color: var(--text-primary); }
+    .seg-btn.active { background: var(--bg-elevated); color: var(--text-primary); box-shadow: 0 1px 2px rgba(0,0,0,0.18); }
+
+    .btn {
+      height: 25px; padding: 0 8px; border-radius: 5px;
+      border: 1px solid var(--border-default); background: var(--bg-elevated);
+      color: var(--text-secondary); font-size: 11.5px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-hover); color: var(--text-primary); border-color: var(--border-strong); }
+    .btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--hex-focus-border); }
+    .btn-ghost { border-color: transparent; background: transparent; }
+    .btn-ghost:hover { background: var(--bg-hover); border-color: transparent; }
+    .btn-icon { width: 25px; padding: 0; justify-content: center; }
+
+    .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+    .live-dot.paused { background: var(--text-muted); }
+
+    .search-wrap { position: relative; display: flex; align-items: center; width: 195px; }
+    .search-wrap svg { position: absolute; left: 8px; color: var(--text-muted); pointer-events: none; }
+    .search-input {
+      width: 100%; height: 25px; background: var(--bg-input);
+      border: 1px solid var(--border-default); border-radius: 5px;
+      padding: 0 22px 0 25px; color: var(--text-primary); font-size: 11.5px; font-family: inherit;
+    }
+    .search-input::placeholder { color: var(--text-muted); }
+    .search-input:focus { border-color: var(--accent); outline: none; }
+    .search-kbd { position: absolute; right: 6px; font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); pointer-events: none; }
+
+    /* Workspace */
+    .workspace { flex: 1; display: flex; min-height: 0; overflow: hidden; }
+    .resizer { width: 3px; cursor: col-resize; background: transparent; flex-shrink: 0; }
+    .resizer:hover, .resizer.dragging { background: var(--accent); }
+
+    /* LEFT: Chains (Pure Top-Pinning + Right-Click Context Menu) */
+    .left-pane {
+      width: 286px; min-width: 230px; max-width: 400px;
+      background: var(--bg-surface); border-right: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; flex-shrink: 0;
+    }
+    .left-controls { padding: 7px 9px; border-bottom: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 6px; }
+    .left-ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .mini-select {
+      height: 23px; background: var(--bg-input); border: 1px solid var(--border-default);
+      border-radius: 4px; color: var(--text-secondary); font-size: 11px; padding: 0 5px;
+      font-family: inherit; max-width: 106px; cursor: pointer;
+    }
+    .filter-tabs { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
+    .ftab { padding: 2px 6px; border-radius: 4px; font-size: 11px; color: var(--text-muted); }
+    .ftab:hover { color: var(--text-primary); background: var(--bg-hover); }
+    .ftab.active { color: var(--text-primary); background: var(--bg-elevated); box-shadow: inset 0 0 0 1px var(--border-default); }
+
+    .excluded-bar {
+      padding: 4px 9px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--bg-window);
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 10.5px; color: var(--text-muted);
+    }
+
+    .chain-list { flex: 1; overflow-y: auto; padding: 4px; }
+    .group-label {
+      padding: 6px 8px 3px; font-size: 10px; font-weight: 600;
+      text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+
+    .chain-item {
+      width: 100%; text-align: left; padding: 7px 8px; border-radius: 5px;
+      display: flex; flex-direction: column; gap: 2.5px; margin-bottom: 1px;
+      position: relative; cursor: pointer;
+    }
+    .chain-item:hover { background: var(--bg-hover); }
+    .chain-item.selected { background: var(--bg-selected); }
+    .chain-item.ctx-target { box-shadow: inset 0 0 0 1px var(--border-strong); }
+
+    .ci-row1 { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .ci-title-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+    .dot.ok { background: var(--ok); opacity: 0.72; }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    .ci-title { font-size: 12px; font-weight: 500; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ci-right-top { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .ci-dur { font-size: 11px; color: var(--text-muted); }
+    .ci-dur.warn { color: var(--warn); }
+    .ci-dur.err { color: var(--err); }
+
+    /* Inline Add-to-AI Sparkle button on Left Flow Item */
+    .flow-ai-btn {
+      width: 19px; height: 19px; border-radius: 4px;
+      display: inline-flex; align-items: center; justify-content: center;
+      color: var(--text-muted); opacity: 0;
+      transition: opacity 90ms, color 90ms, background 90ms;
+    }
+    .chain-item:hover .flow-ai-btn { opacity: 1; }
+    .flow-ai-btn:hover { background: var(--bg-elevated); color: var(--text-primary); }
+    .flow-ai-btn.attached { opacity: 1; color: var(--accent); background: var(--accent-soft); }
+
+    .ci-row2 { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding-left: 13px; font-size: 10.5px; color: var(--text-muted); }
+    .ci-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ci-flag { font-size: 10px; font-weight: 600; flex-shrink: 0; }
+    .ci-flag.err { color: var(--err); }
+    .ci-flag.warn { color: var(--warn); }
+
+    .left-footer {
+      border-top: 1px solid var(--border-subtle); padding: 6px 10px;
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 10.5px; color: var(--text-muted); cursor: pointer;
+    }
+    .left-footer:hover { background: var(--bg-hover); color: var(--text-secondary); }
+
+    /* CENTER: Sequence & Timeline */
+    .center-pane { flex: 1; min-width: 340px; display: flex; flex-direction: column; background: var(--bg-window); overflow: hidden; }
+    .center-header {
+      height: 46px; min-height: 46px; padding: 0 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .ch-left { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+    .ch-title { font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .ch-title-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: text; }
+    .ch-sub {
+      font-size: 11px; color: var(--text-muted); display: flex; align-items: center; gap: 7px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: text;
+    }
+    .proto-tag {
+      font-size: 10px; font-weight: 600; color: var(--text-secondary);
+      border: 1px solid var(--border-default); border-radius: 4px; padding: 0 5px; line-height: 16px; flex-shrink: 0;
+    }
+
+    .seq-head {
+      height: 26px; min-height: 26px;
+      display: grid; grid-template-columns: 104px 28px 34px minmax(170px, 2.2fr) minmax(90px, 1fr) 58px;
+      align-items: center; padding: 0 14px; gap: 8px;
+      border-bottom: 1px solid var(--border-subtle); background: var(--bg-surface);
+      font-size: 10.5px; font-weight: 600; color: var(--text-muted);
+    }
+    .seq-body { flex: 1; overflow-y: auto; padding: 4px 0 20px; }
+
+    .stage-block { margin-bottom: 2px; }
+    .stage-row {
+      width: 100%; height: 29px;
+      display: grid; grid-template-columns: 104px 28px 34px minmax(170px, 2.2fr) minmax(90px, 1fr) 58px;
+      align-items: center; padding: 0 14px; gap: 8px; text-align: left;
+      background: var(--bg-surface); border-top: 1px solid var(--border-subtle); border-bottom: 1px solid var(--border-subtle);
+    }
+    .stage-row:hover { background: var(--bg-hover); }
+    .stage-label { grid-column: 2 / 5; display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .chevron { color: var(--text-muted); width: 11px; font-size: 10.5px; flex-shrink: 0; }
+    .stage-name { font-size: 12px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .stage-note { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+    .stage-note.err { color: var(--err); } .stage-note.warn { color: var(--warn); }
+
+    .stage-children { position: relative; }
+    .stage-children::before {
+      content: ""; position: absolute; left: 133px; top: 0; bottom: 0;
+      width: 1px; background: var(--border-subtle); pointer-events: none;
+    }
+
+    .pkt-row {
+      height: 36px;
+      display: grid; grid-template-columns: 104px 28px 34px minmax(170px, 2.2fr) minmax(90px, 1fr) 58px;
+      align-items: center; padding: 0 14px; gap: 8px; cursor: pointer; position: relative;
+    }
+    .pkt-row:hover { background: var(--bg-hover); }
+    .pkt-row.pair-highlight { background: var(--bg-pair); }
+    .pkt-row.selected { background: var(--bg-selected); box-shadow: inset 2px 0 0 var(--accent); }
+    .pkt-row.ctx-target { box-shadow: inset 0 0 0 1px var(--border-strong); }
+
+    .pkt-time-col { display: flex; flex-direction: column; line-height: 1.25; }
+    .pkt-clock { font-size: 11px; color: var(--text-secondary); }
+    .pkt-rel { font-size: 10px; color: var(--text-muted); }
+    .dir-icon {
+      width: 20px; height: 20px; border-radius: 4px;
+      display: inline-flex; align-items: center; justify-content: center;
+      position: relative; z-index: 1; background: var(--bg-window);
+    }
+    .pkt-row:hover .dir-icon { background: var(--bg-hover); }
+    .pkt-row.selected .dir-icon { background: var(--bg-selected); }
+    .dir-icon.out { color: var(--accent); } .dir-icon.in { color: var(--ok); }
+    .dir-icon.retrans { color: var(--warn); } .dir-icon.err { color: var(--err); }
+
+    .pkt-no { font-size: 11px; color: var(--text-muted); }
+    .pkt-summary { font-size: 11.5px; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .pkt-summary.err { color: var(--err); } .pkt-summary.retrans { color: var(--warn); }
+
+    .tl-cell { display: flex; align-items: center; height: 14px; }
+    .tl-rail { width: 100%; height: 2px; background: var(--border-subtle); border-radius: 2px; position: relative; }
+    .tl-span { position: absolute; top: -1.5px; height: 5px; min-width: 4px; border-radius: 2px; background: var(--text-muted); opacity: 0.7; }
+    .tl-span.err { background: var(--err); opacity: 0.9; } .tl-span.warn { background: var(--warn); opacity: 0.9; } .tl-span.ok { background: var(--accent); opacity: 0.65; }
+    .tl-dot { position: absolute; top: -2.5px; width: 6.5px; height: 6.5px; border-radius: 50%; transform: translateX(-50%); }
+    .tl-dot.out { background: var(--accent); } .tl-dot.in { background: var(--ok); } .tl-dot.retrans { background: var(--warn); } .tl-dot.err { background: var(--err); }
+    .pkt-len { text-align: right; font-size: 11px; color: var(--text-muted); }
+
+    .break-row {
+      margin: 2px 14px 6px 133px; padding: 4px 10px;
+      border-left: 2px dashed var(--err); background: var(--err-soft); border-radius: 0 4px 4px 0;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 11px; color: var(--err);
+    }
+
+    /* RIGHT 1: Packet Inspector (Cascading L7 -> L1) */
+    .drawer {
+      width: 410px; min-width: 315px; max-width: 600px;
+      background: var(--bg-surface); border-left: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden;
+    }
+    .drawer.closed { display: none; }
+    .drawer-head {
+      height: 46px; min-height: 46px; padding: 0 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .dh-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .dh-title { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dh-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .drawer-tabs {
+      height: 32px; min-height: 32px; padding: 0 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .tab-group { display: flex; gap: 14px; }
+    .tab-btn { height: 32px; font-size: 11.5px; font-weight: 500; color: var(--text-muted); border-bottom: 1.5px solid transparent; }
+    .tab-btn:hover { color: var(--text-primary); }
+    .tab-btn.active { color: var(--text-primary); border-bottom-color: var(--accent); }
+
+    .drawer-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .drawer-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+
+    .stack-toolbar { display: flex; align-items: center; justify-content: space-between; padding: 0 2px 6px; font-size: 10.5px; color: var(--text-muted); }
+    .depth-pills { display: inline-flex; gap: 3px; }
+    .depth-pill { padding: 1px 6px; border-radius: 3px; font-size: 10px; color: var(--text-muted); border: 1px solid var(--border-subtle); }
+    .depth-pill:hover { color: var(--text-primary); border-color: var(--border-default); }
+    .depth-pill.active { color: var(--accent); border-color: var(--hex-focus-border); background: var(--accent-soft); }
+
+    .cascade-wrap { display: flex; flex-direction: column; }
+    .cascade-branch { position: relative; padding-left: 14px; margin-left: 8px; border-left: 1px solid var(--border-default); margin-top: 4px; }
+    .cascade-branch::before { content: ""; position: absolute; left: 0; top: 13px; width: 10px; height: 1px; background: var(--border-default); }
+    .layer-node { border: 1px solid var(--border-subtle); border-radius: 5px; background: var(--bg-elevated); overflow: hidden; }
+    .layer-head { width: 100%; display: flex; align-items: center; justify-content: space-between; padding: 5px 8px; font-size: 11.5px; text-align: left; gap: 6px; }
+    .layer-head:hover { background: var(--bg-hover); }
+    .layer-head.active-field { background: var(--accent-soft); }
+    .layer-head-left { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .layer-badge { font-size: 9.5px; font-weight: 600; color: var(--text-secondary); background: var(--bg-surface); border: 1px solid var(--border-default); border-radius: 3px; padding: 0 4px; line-height: 15px; width: 23px; text-align: center; flex-shrink: 0; }
+    .layer-badge.top-layer { color: var(--accent); border-color: var(--hex-focus-border); }
+    .layer-title { font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .layer-range { font-size: 10px; color: var(--text-muted); flex-shrink: 0; }
+    .layer-fields { border-top: 1px solid var(--border-subtle); padding: 3px 6px 4px 28px; display: flex; flex-direction: column; gap: 1px; background: var(--bg-surface); }
+    .field-row { display: flex; align-items: center; justify-content: space-between; padding: 2.5px 6px; border-radius: 3px; font-size: 11px; color: var(--text-secondary); cursor: pointer; gap: 8px; }
+    .field-row:hover, .field-row.active-field { background: var(--accent-soft); color: var(--text-primary); }
+    .field-val { color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .hex-dock { height: 196px; min-height: 155px; border-top: 1px solid var(--border-default); background: var(--bg-input); display: flex; flex-direction: column; flex-shrink: 0; }
+    .hex-bar { height: 25px; min-height: 25px; padding: 0 10px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--text-muted); gap: 8px; }
+    .hex-focus-text { color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hex-grid { flex: 1; overflow: auto; padding: 6px 10px; font-size: 11px; line-height: 1.66; }
+    .hex-row { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+    .hex-addr { color: var(--text-muted); width: 32px; flex-shrink: 0; }
+    .hex-bytes { display: flex; gap: 3.5px; }
+    .hex-byte { padding: 0 1.5px; border-radius: 2px; cursor: pointer; color: var(--text-secondary); border: 1px solid transparent; }
+    .hex-byte:hover { color: var(--text-primary); }
+    .hex-byte.focused { background: var(--hex-focus); border-color: var(--hex-focus-border); color: var(--text-primary); font-weight: 600; }
+    .hex-ascii { color: var(--text-muted); border-left: 1px solid var(--border-subtle); padding-left: 7px; display: flex; }
+    .hex-char { width: 6.8px; text-align: center; border-radius: 2px; }
+    .hex-char.focused { background: var(--hex-focus); color: var(--text-primary); font-weight: 600; }
+
+    /* RIGHT 2: AI Assistant */
+    .ai-pane {
+      width: 364px; min-width: 295px; max-width: 520px;
+      background: var(--bg-surface); border-left: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; flex-shrink: 0; overflow: hidden;
+    }
+    .ai-pane.closed { display: none; }
+    .ai-head { height: 46px; min-height: 46px; padding: 0 12px; border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .ai-title { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; }
+
+    .ai-ctx-panel { padding: 8px 12px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-window); display: flex; flex-direction: column; gap: 7px; }
+    .ai-scope-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .ai-pills { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .ctx-pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px; border-radius: 4px;
+      border: 1px solid var(--border-default); background: var(--bg-elevated);
+      font-size: 10.5px; color: var(--text-secondary); max-width: 100%;
+    }
+    .ctx-pill.auto { border-style: dashed; }
+    .ctx-pill-x { color: var(--text-muted); font-size: 10px; line-height: 1; }
+    .ctx-pill-x:hover { color: var(--text-primary); }
+
+    .ai-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .ai-msg { display: flex; flex-direction: column; gap: 4px; user-select: text; }
+    .ai-msg-role { font-size: 10.5px; font-weight: 600; color: var(--text-muted); display: flex; align-items: center; justify-content: space-between; }
+    .ai-tool-trace { font-size: 10.5px; color: var(--text-muted); padding: 3px 7px; border-left: 1.5px solid var(--border-strong); margin-bottom: 2px; }
+    .ai-bubble { padding: 8px 10px; border-radius: 6px; font-size: 12px; line-height: 1.55; color: var(--text-primary); background: var(--bg-elevated); border: 1px solid var(--border-subtle); white-space: pre-wrap; word-break: break-word; }
+    .ai-msg.user .ai-bubble { background: var(--bg-selected); border-color: var(--border-default); }
+    .ai-code-inline { margin-top: 6px; padding: 6px 8px; border-radius: 4px; background: var(--bg-input); border: 1px solid var(--border-subtle); font-size: 11px; color: var(--text-primary); }
+
+    .ai-prompts { padding: 6px 12px 2px; display: flex; flex-wrap: wrap; gap: 5px; }
+    .ai-prompt-btn { padding: 3px 8px; border-radius: 4px; border: 1px solid var(--border-default); background: var(--bg-elevated); font-size: 11px; color: var(--text-secondary); }
+    .ai-prompt-btn:hover { background: var(--bg-hover); color: var(--text-primary); border-color: var(--border-strong); }
+
+    .ai-input-area { padding: 8px 12px 10px; border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 6px; }
+    .ai-textarea { width: 100%; min-height: 52px; max-height: 108px; resize: none; background: var(--bg-input); border: 1px solid var(--border-default); border-radius: 6px; padding: 7px 9px; color: var(--text-primary); font-family: inherit; font-size: 12px; line-height: 1.45; }
+    .ai-textarea::placeholder { color: var(--text-muted); }
+    .ai-textarea:focus { border-color: var(--accent); outline: none; }
+    .ai-input-footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10.5px; color: var(--text-muted); }
+    .engine-select { height: 24px; background: var(--bg-input); border: 1px solid var(--border-default); border-radius: 4px; color: var(--text-secondary); font-size: 10.5px; padding: 0 6px; font-family: var(--font-mono); cursor: pointer; max-width: 195px; }
+
+    /* KV & Code */
+    .kv-list { display: flex; flex-direction: column; border: 1px solid var(--border-subtle); border-radius: 5px; overflow: hidden; }
+    .kv-row { display: grid; grid-template-columns: 92px 1fr; padding: 5.5px 9px; border-bottom: 1px solid var(--border-subtle); font-size: 11.5px; gap: 8px; }
+    .kv-row:last-child { border-bottom: none; }
+    .kv-k { color: var(--text-muted); }
+    .kv-v { color: var(--text-primary); word-break: break-all; user-select: text; }
+    .code-box { background: var(--bg-input); border: 1px solid var(--border-subtle); border-radius: 5px; padding: 8px 10px; font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; user-select: text; color: var(--text-primary); }
+
+    /* Status Bar */
+    .statusbar {
+      height: 24px; min-height: 24px; background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle); padding: 0 12px;
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 10.5px; color: var(--text-muted);
+    }
+    .sb-group { display: flex; align-items: center; gap: 12px; }
+
+    /* Modals */
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.54); backdrop-filter: blur(3px); display: none; align-items: center; justify-content: center; z-index: 120; }
+    .modal-backdrop.open { display: flex; }
+    .modal { width: 500px; max-width: 92vw; background: var(--bg-elevated); border: 1px solid var(--border-default); border-radius: 9px; box-shadow: var(--shadow-modal); overflow: hidden; }
+    .modal.settings-modal { width: 740px; height: 520px; max-height: 88vh; display: flex; flex-direction: column; }
+    .modal-head { height: 42px; min-height: 42px; padding: 0 14px; border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; font-weight: 600; font-size: 13px; }
+    .modal-body { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+    .settings-layout { flex: 1; min-height: 0; display: flex; }
+    .settings-nav { width: 170px; background: var(--bg-surface); border-right: 1px solid var(--border-subtle); padding: 8px 6px; display: flex; flex-direction: column; gap: 2px; }
+    .snav-btn { width: 100%; text-align: left; padding: 6px 9px; border-radius: 5px; font-size: 12px; color: var(--text-secondary); }
+    .snav-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .snav-btn.active { background: var(--bg-selected); color: var(--text-primary); font-weight: 500; }
+    .settings-content { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
+    .setting-section-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); margin-top: 4px; }
+    .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding-bottom: 11px; border-bottom: 1px solid var(--border-subtle); }
+    .setting-row:last-child { border-bottom: none; }
+    .setting-label { font-size: 12px; font-weight: 500; }
+    .setting-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+    .setting-input { height: 27px; width: 225px; background: var(--bg-input); border: 1px solid var(--border-default); border-radius: 5px; padding: 0 8px; color: var(--text-primary); font-size: 11.5px; }
+    .provider-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+    .provider-card { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-default); background: var(--bg-surface); display: flex; align-items: center; justify-content: space-between; cursor: pointer; font-size: 11.5px; text-align: left; }
+    .provider-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+    .provider-card.active { border-color: var(--hex-focus-border); background: var(--accent-soft); }
+    .sample-row { display: flex; align-items: center; justify-content: space-between; padding: 9px 11px; border-radius: 6px; border: 1px solid var(--border-default); background: var(--bg-surface); cursor: pointer; }
+    .sample-row:hover { border-color: var(--accent); background: var(--bg-hover); }
+
+    .toast {
+      position: fixed; bottom: 34px; left: 50%; transform: translateX(-50%) translateY(8px);
+      background: var(--bg-elevated); border: 1px solid var(--border-strong); color: var(--text-primary);
+      padding: 6px 12px; border-radius: 6px; font-size: 11.5px; box-shadow: var(--shadow-pop);
+      opacity: 0; pointer-events: none; transition: opacity 150ms, transform 150ms; z-index: 200;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-default); border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="tb-left">
+        <div class="tl-group" aria-hidden="true">
+          <span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span>
+        </div>
+        <div class="brand">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 17c4-1 7-6 9-12 2 5 4 9 7 12"/><path d="M3 19h18"/>
+          </svg>
+          <span>Wirefin</span>
+        </div>
+
+        <nav class="menubar" id="menubar">
+          <div style="position:relative;">
+            <button class="menu-trigger" data-menu="file" onclick="toggleMenu('file', event)">File</button>
+            <div class="menu-dropdown" id="menu-file">
+              <button class="menu-item" onclick="closeMenus(); openModal('pcapModal')"><span>Open .pcap / .pcapng...</span><span class="menu-kbd">⌘O</span></button>
+              <button class="menu-item" onclick="closeMenus(); showToast('Exported selected flow (.pcapng)')"><span>Export Selected Flow...</span><span class="menu-kbd">⌘E</span></button>
+              <button class="menu-item" onclick="closeMenus(); showToast('Saved capture')"><span>Save Capture As...</span><span class="menu-kbd">⇧⌘S</span></button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" onclick="closeMenus(); openSettings('general')"><span>Settings...</span><span class="menu-kbd">⌘,</span></button>
+            </div>
+          </div>
+          <div style="position:relative;">
+            <button class="menu-trigger" data-menu="capture" onclick="toggleMenu('capture', event)">Capture</button>
+            <div class="menu-dropdown" id="menu-capture">
+              <button class="menu-item" onclick="closeMenus(); toggleCapture()"><span>Start / Pause Capture</span><span class="menu-kbd">Space</span></button>
+              <button class="menu-item" onclick="closeMenus(); openSettings('capture')"><span>Interface &amp; BPF Filter...</span><span class="menu-kbd">⌘I</span></button>
+              <button class="menu-item" onclick="closeMenus(); openSettings('protocols')"><span>TLS Keylog (SSLKEYLOG)...</span></button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" onclick="closeMenus(); openSettings('capture')"><span>Permissions (BPF / Npcap)</span></button>
+            </div>
+          </div>
+          <div style="position:relative;">
+            <button class="menu-trigger" data-menu="view" onclick="toggleMenu('view', event)">View</button>
+            <div class="menu-dropdown" id="menu-view">
+              <button class="menu-item" onclick="closeMenus(); toggleAllStages()"><span>Expand / Collapse Stages</span></button>
+              <button class="menu-item" onclick="closeMenus(); toggleAiPane()"><span>Toggle AI Assistant</span><span class="menu-kbd">⌘K</span></button>
+              <div class="menu-sep"></div>
+              <button class="menu-item" onclick="closeMenus(); toggleTimeMode()"><span>Time: <strong id="menuTimeModeLabel" class="mono">Relative</strong></span></button>
+              <button class="menu-item" onclick="closeMenus(); toggleTheme()"><span>Toggle Dark / Light</span><span class="menu-kbd">T</span></button>
+            </div>
+          </div>
+          <div style="position:relative;">
+            <button class="menu-trigger" data-menu="tools" onclick="toggleMenu('tools', event)">Tools</button>
+            <div class="menu-dropdown" id="menu-tools">
+              <button class="menu-item" onclick="closeMenus(); openSettings('ai')"><span>AI Models &amp; Agent CLI...</span></button>
+              <button class="menu-item" onclick="closeMenus(); openSettings('mcp')"><span>Standalone MCP Server...</span></button>
+              <button class="menu-item" onclick="closeMenus(); openSettings('protocols')"><span>Protocol Dissectors...</span></button>
+              <button class="menu-item" onclick="closeMenus(); openSettings('shortcuts')"><span>Keyboard Shortcuts</span><span class="menu-kbd">?</span></button>
+            </div>
+          </div>
+        </nav>
+
+        <div class="seg" style="margin-left: 4px;">
+          <button id="modeLiveBtn" class="seg-btn active" onclick="setSourceMode('live')">Live</button>
+          <button id="modePcapBtn" class="seg-btn" onclick="setSourceMode('pcap')">.pcapng</button>
+        </div>
+      </div>
+
+      <div class="tb-center">
+        <button id="captureBtn" class="btn" onclick="toggleCapture()">
+          <span id="captureDot" class="live-dot"></span>
+          <span id="captureText">Capturing</span>
+        </button>
+      </div>
+
+      <div class="tb-right">
+        <div class="search-wrap">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="searchInput" class="search-input" type="text" placeholder="Filter host, app, proto..." oninput="onSearch(this.value)" />
+          <span class="search-kbd">/</span>
+        </div>
+
+        <button id="aiToggleBtn" class="btn" onclick="toggleAiPane()" title="AI Assistant (⌘K / A)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
+          <span>AI</span>
+        </button>
+
+        <button class="btn btn-icon btn-ghost" title="Settings (⌘,)" onclick="openSettings('ai')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+
+        <button class="btn btn-icon btn-ghost" title="Toggle Theme (T)" onclick="toggleTheme()">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Workspace -->
+    <div class="workspace">
+      <!-- LEFT: Chains (Pure Pin-to-Top + Right-Click Context Menu) -->
+      <aside class="left-pane" id="leftPane">
+        <div class="left-controls">
+          <div class="left-ctrl-row">
+            <div class="seg" style="padding:1px;">
+              <button id="sortTimeBtn" class="seg-btn active" style="padding:2px 6px;font-size:11px;" onclick="setOrder('time')">Time</button>
+              <button id="sortGroupBtn" class="seg-btn" style="padding:2px 6px;font-size:11px;" onclick="setOrder('group')">App</button>
+              <button id="sortErrBtn" class="seg-btn" style="padding:2px 6px;font-size:11px;" onclick="setOrder('err')">Err</button>
+            </div>
+            <select id="appSelect" class="mini-select" onchange="setAppFilter(this.value)"></select>
+          </div>
+          <div class="filter-tabs" id="filterTabs"></div>
+        </div>
+
+        <div id="excludedBarSlot"></div>
+        <div class="chain-list" id="chainList"></div>
+
+        <div class="left-footer mono" onclick="openSettings('capture')">
+          <span id="ifaceLabel">en0 · BPF</span>
+          <span>Configure</span>
+        </div>
+      </aside>
+
+      <div class="resizer" id="resizerLeft"></div>
+
+      <!-- CENTER: Hierarchical Sequence & Timeline (Right-Click Packet Menu Supported) -->
+      <main class="center-pane">
+        <div class="center-header" id="centerHeader"></div>
+        <div class="seq-head">
+          <div>Time</div>
+          <div>Dir</div>
+          <div>#</div>
+          <div>Exchange / Packet</div>
+          <div>Timeline</div>
+          <div style="text-align:right;">Size</div>
+        </div>
+        <div class="seq-body" id="seqBody"></div>
+      </main>
+
+      <!-- RIGHT 1: Packet Inspector (Cascading Top-Down: L7 -> L4 -> L3 -> L2 -> L1) -->
+      <div class="resizer" id="resizerPacket" style="display:none;"></div>
+      <aside class="drawer closed" id="packetDrawer">
+        <div class="drawer-head" id="drawerHead"></div>
+        <div class="drawer-tabs">
+          <div class="tab-group">
+            <button id="tabPacket" class="tab-btn active" onclick="setDrawerTab('packet')">L7 → L1 Stack &amp; Hex</button>
+            <button id="tabPayload" class="tab-btn" onclick="setDrawerTab('payload')">Payload</button>
+          </div>
+          <button class="btn btn-ghost" style="height:22px;padding:0 5px;font-size:10.5px;" onclick="addCurrentPacketToAi()" title="Add packet to AI context">+ AI</button>
+        </div>
+        <div class="drawer-body" id="drawerBody"></div>
+      </aside>
+
+      <!-- RIGHT 2: AI Assistant Panel -->
+      <div class="resizer" id="resizerAi" style="display:none;"></div>
+      <aside class="ai-pane closed" id="aiPane">
+        <div class="ai-head">
+          <div class="ai-title">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>
+            <span>AI Assistant</span>
+          </div>
+          <div style="display:flex;gap:4px;">
+            <button class="btn btn-ghost" style="height:22px;padding:0 6px;font-size:11px;" onclick="openSettings('ai')">Models</button>
+            <button class="btn btn-ghost" style="height:22px;padding:0 6px;font-size:11px;" onclick="clearAiChat()">Clear</button>
+            <button class="btn btn-icon btn-ghost" onclick="toggleAiPane()" title="Close AI">✕</button>
+          </div>
+        </div>
+
+        <div class="ai-ctx-panel">
+          <div class="ai-scope-row">
+            <div class="seg" style="padding:1px;">
+              <button id="scopeFlowBtn" class="seg-btn active" style="padding:2px 7px;font-size:10.5px;" onclick="setAiScope('flow')">Current</button>
+              <button id="scopeAttachedBtn" class="seg-btn" style="padding:2px 7px;font-size:10.5px;" onclick="setAiScope('attached')">Attached (<span id="attCountSpan">0</span>)</button>
+              <button id="scopeAllBtn" class="seg-btn" style="padding:2px 7px;font-size:10.5px;" onclick="setAiScope('all')">All Flows</button>
+            </div>
+            <button class="mono" style="font-size:10px;color:var(--ok);" onclick="openSettings('mcp')" title="Headless MCP Server">MCP stdio</button>
+          </div>
+          <div class="ai-pills mono" id="aiContextPills"></div>
+        </div>
+
+        <div class="ai-messages" id="aiMessages"></div>
+        <div class="ai-prompts" id="aiPrompts"></div>
+
+        <div class="ai-input-area">
+          <textarea id="aiInput" class="ai-textarea" placeholder="Right-click any flow or packet → Add to AI, or ask directly..." onkeydown="onAiKeydown(event)"></textarea>
+          <div class="ai-input-footer">
+            <select id="aiEngineSelect" class="engine-select" onchange="setAiEngine(this.value)">
+              <optgroup label="Local Agent CLI (via MCP)">
+                <option value="cli:claude">CLI · Claude Code</option>
+                <option value="cli:codex">CLI · Codex CLI</option>
+                <option value="cli:gemini">CLI · Gemini CLI</option>
+                <option value="cli:opencode">CLI · OpenCode</option>
+              </optgroup>
+              <optgroup label="Cloud LLM API">
+                <option value="api:anthropic">API · Claude Sonnet 4.6</option>
+                <option value="api:openai">API · GPT-5.2</option>
+                <option value="api:gemini">API · Gemini 2.5 Pro</option>
+                <option value="api:deepseek">API · DeepSeek-R1</option>
+                <option value="api:qwen">API · Qwen3-Coder</option>
+                <option value="api:kimi">API · Kimi K2</option>
+                <option value="api:openrouter">API · OpenRouter</option>
+              </optgroup>
+              <optgroup label="Local Offline">
+                <option value="local:ollama">Local · Ollama (qwen3)</option>
+              </optgroup>
+            </select>
+            <button class="btn" onclick="sendAiInput()">Send ↵</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Status Bar -->
+    <footer class="statusbar mono">
+      <div class="sb-group">
+        <span id="sbCounts">5 flows · 21 packets</span>
+        <span>·</span>
+        <span style="cursor:pointer;" onclick="openSettings('mcp')">wirefin mcp (headless)</span>
+        <span>·</span>
+        <span>26 MB · 120fps</span>
+      </div>
+      <div class="sb-group">
+        <span>Right-click flow / packet</span>
+        <span>·</span>
+        <span>/ filter</span>
+        <span>A AI</span>
+        <span>⌘, settings</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Native Right-Click Context Menu -->
+  <div class="ctx-menu" id="ctxMenu" role="menu"></div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settingsModal" onclick="if(event.target===this) closeModal('settingsModal')">
+    <div class="modal settings-modal">
+      <div class="modal-head">
+        <span>Settings</span>
+        <button class="btn btn-icon btn-ghost" onclick="closeModal('settingsModal')">✕</button>
+      </div>
+      <div class="settings-layout">
+        <nav class="settings-nav" id="settingsNav">
+          <button class="snav-btn active" data-sec="general" onclick="renderSettings('general')">General</button>
+          <button class="snav-btn" data-sec="capture" onclick="renderSettings('capture')">Capture &amp; NIC</button>
+          <button class="snav-btn" data-sec="protocols" onclick="renderSettings('protocols')">Protocols &amp; TLS</button>
+          <button class="snav-btn" data-sec="ai" onclick="renderSettings('ai')">AI &amp; Agent CLI</button>
+          <button class="snav-btn" data-sec="mcp" onclick="renderSettings('mcp')">MCP Server</button>
+          <button class="snav-btn" data-sec="shortcuts" onclick="renderSettings('shortcuts')">Shortcuts</button>
+        </nav>
+        <div class="settings-content" id="settingsContent"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Open Capture Modal -->
+  <div class="modal-backdrop" id="pcapModal" onclick="if(event.target===this) closeModal('pcapModal')">
+    <div class="modal">
+      <div class="modal-head">
+        <span>Open Capture (.pcap / .pcapng)</span>
+        <button class="btn btn-icon btn-ghost" onclick="closeModal('pcapModal')">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="sample-row" onclick="loadSample('pcap')">
+          <div>
+            <div style="font-weight:600;">prod-server-tcpdump.pcapng</div>
+            <div style="font-size:11px;color:var(--text-muted);">External capture · grouped by host</div>
+          </div>
+          <span class="proto-tag mono">pcapng</span>
+        </div>
+        <div class="sample-row" onclick="loadSample('live')">
+          <div>
+            <div style="font-weight:600;">macbook-local-capture.pcapng</div>
+            <div style="font-size:11px;color:var(--text-muted);">Wirefin capture · with PID attribution</div>
+          </div>
+          <span class="proto-tag mono">live</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    // ---------- Top-Down TCP/IP Stack Builders (L7 -> L4 -> L3 -> L2 -> L1) ----------
+    function makeTcpIpStackTopDown(meta, sport, dport, flags, seq, ack, srcIp, dstIp, l7Layer) {
+      const stack = [];
+      if (l7Layer) stack.push(l7Layer);
+      stack.push({
+        id: 'l4', level: 'L4', title: `TCP (${sport} → ${dport})`, range: [34, 54],
+        fields: [
+          { name: 'Source Port', val: sport, range: [34, 36] },
+          { name: 'Destination Port', val: dport, range: [36, 38] },
+          { name: 'Seq / Ack', val: `${seq} / ${ack}`, range: [38, 46] },
+          { name: 'TCP Flags', val: flags, range: [47, 48] },
+          { name: 'Window Size', val: '65535', range: [48, 50] },
+          { name: 'Checksum', val: '0x7c31', range: [50, 52] }
+        ]
+      });
+      stack.push({
+        id: 'l3', level: 'L3', title: `IPv4 (${srcIp} → ${dstIp})`, range: [14, 34],
+        fields: [
+          { name: 'Version / IHL', val: '4 / 20B', range: [14, 15] },
+          { name: 'Total Length', val: `${Math.max(40, meta.wireLen - 14)}B`, range: [16, 18] },
+          { name: 'TTL / Proto', val: '64 / TCP (6)', range: [22, 24] },
+          { name: 'Source IP', val: srcIp, range: [26, 30] },
+          { name: 'Destination IP', val: dstIp, range: [30, 34] }
+        ]
+      });
+      stack.push({
+        id: 'l2', level: 'L2', title: 'Ethernet II (Data Link)', range: [0, 14],
+        fields: [
+          { name: 'Dst MAC', val: 'a4:83:e7:12:4b:90', range: [0, 6] },
+          { name: 'Src MAC', val: 'f0:18:98:3c:7a:01', range: [6, 12] },
+          { name: 'EtherType', val: '0x0800 (IPv4)', range: [12, 14] }
+        ]
+      });
+      stack.push({
+        id: 'l1', level: 'L1', title: `Frame #${meta.no} (${meta.wireLen}B on wire)`, range: [0, meta.wireLen],
+        fields: [
+          { name: 'Arrival Time', val: meta.clock, range: [0, meta.wireLen] },
+          { name: 'Interface', val: meta.iface || 'en0', range: [0, meta.wireLen] },
+          { name: 'Wire Length', val: `${meta.wireLen} bytes`, range: [0, meta.wireLen] }
+        ]
+      });
+      return stack;
+    }
+
+    function makeUdpDnsStackTopDown(meta, domain, isResp, srcIp, dstIp) {
+      return [
+        {
+          id: 'l7', level: 'L7', title: isResp ? 'DNS (Response)' : 'DNS (Query)', range: [42, meta.wireLen],
+          fields: [
+            { name: 'TxID', val: '0x7a42', range: [42, 44] },
+            { name: 'Flags', val: isResp ? '0x8180 (NOERROR)' : '0x0100 (Standard Query)', range: [44, 46] },
+            { name: 'QNAME', val: domain, range: [54, meta.wireLen] }
+          ]
+        },
+        {
+          id: 'l4', level: 'L4', title: isResp ? 'UDP (53 → 61032)' : 'UDP (61032 → 53)', range: [34, 42],
+          fields: [
+            { name: 'Source Port', val: isResp ? '53' : '61032', range: [34, 36] },
+            { name: 'Destination Port', val: isResp ? '61032' : '53', range: [36, 38] },
+            { name: 'Length', val: '44B', range: [38, 40] }
+          ]
+        },
+        {
+          id: 'l3', level: 'L3', title: `IPv4 (${srcIp} → ${dstIp})`, range: [14, 34],
+          fields: [
+            { name: 'TTL / Proto', val: '64 / UDP (17)', range: [22, 24] },
+            { name: 'Source IP', val: srcIp, range: [26, 30] },
+            { name: 'Destination IP', val: dstIp, range: [30, 34] }
+          ]
+        },
+        {
+          id: 'l2', level: 'L2', title: 'Ethernet II (Data Link)', range: [0, 14],
+          fields: [
+            { name: 'Dst MAC', val: 'a4:83:e7:12:4b:90', range: [0, 6] },
+            { name: 'Src MAC', val: 'f0:18:98:3c:7a:01', range: [6, 12] },
+            { name: 'EtherType', val: '0x0800 (IPv4)', range: [12, 14] }
+          ]
+        },
+        {
+          id: 'l1', level: 'L1', title: `Frame #${meta.no} (${meta.wireLen}B on wire)`, range: [0, meta.wireLen],
+          fields: [
+            { name: 'Arrival Time', val: meta.clock, range: [0, meta.wireLen] },
+            { name: 'Interface', val: meta.iface || 'en0', range: [0, meta.wireLen] }
+          ]
+        }
+      ];
+    }
+
+    const HEX_SYN = 'a4 83 e7 12 4b 90 f0 18 98 3c 7a 01 08 00 45 00 00 3c 1c 46 40 00 40 06 b1 e6 c0 a8 01 0f 0a 00 04 15 d6 1c 20 fb 8a 12 00 01 00 00 00 00 a0 02 ff ff 7c 31 00 00';
+    const HEX_SYNACK = 'f0 18 98 3c 7a 01 a4 83 e7 12 4b 90 08 00 45 00 00 3c 00 00 40 00 40 06 ce 2c 0a 00 04 15 c0 a8 01 0f 20 fb d6 1c 11 00 00 01 8a 12 00 02 a0 12 ff ff 44 10 00 00';
+    const HEX_ACK = 'a4 83 e7 12 4b 90 f0 18 98 3c 7a 01 08 00 45 00 00 28 1c 47 40 00 40 06 b1 f9 c0 a8 01 0f 0a 00 04 15 d6 1c 20 fb 8a 12 00 02 11 00 00 02 50 10 ff ff 12 09 00 00';
+    const HEX_RST = 'f0 18 98 3c 7a 01 a4 83 e7 12 4b 90 08 00 45 00 00 28 00 00 40 00 40 06 ce 40 0a 00 04 15 c0 a8 01 0f 20 fb d6 1c 00 00 00 01 8a 12 00 02 50 14 00 00 9a 2e 00 00';
+    const HEX_HTTP_REQ = '00 00 00 00 00 00 00 00 00 00 00 00 08 00 45 00 00 80 00 01 40 00 40 06 3c 71 7f 00 00 01 7f 00 00 01 e7 4a 0b b8 00 00 10 00 00 00 20 00 50 18 ff ff 1a 2b 00 00 47 45 54 20 2f 61 70 69 2f 76 31 2f 6f 72 64 65 72 73 20 48 54 54 50 2f 31 2e 31 0d 0a';
+    const HEX_HTTP_RESP = '00 00 00 00 00 00 00 00 00 00 00 00 08 00 45 00 01 10 00 02 40 00 40 06 3b e0 7f 00 00 01 7f 00 00 01 0b b8 e7 4a 00 00 20 00 00 00 10 52 50 18 ff ff 7e 11 00 00 48 54 54 50 2f 31 2e 31 20 32 30 30 20 4f 4b 0d 0a 7b 22 74 6f 74 61 6c 22 3a 32 7d 0a';
+    const HEX_TLS_CH = 'a4 83 e7 12 4b 90 f0 18 98 3c 7a 01 08 00 45 00 01 f7 21 0a 40 00 40 06 58 55 c0 a8 01 0f 8c 52 79 06 d6 75 01 bb 11 22 33 45 99 88 77 66 80 18 08 00 4c 10 00 00 16 03 01 02 00 01 00 01 fc 03 03 61 70 69 2e 67 69 74 68 75 62 2e 63 6f 6d';
+    const HEX_TLS_SH = 'f0 18 98 3c 7a 01 a4 83 e7 12 4b 90 08 00 45 00 00 a0 21 0b 40 00 40 06 59 ac 8c 52 79 06 c0 a8 01 0f 01 bb d6 75 99 88 77 66 11 22 35 45 80 18 08 00 2b 90 00 00 16 03 03 00 7a 02 00 00 76 03 03 54 4c 53 31 2e 33 20 53 65 72 76 65 72 48';
+    const HEX_TLS_ALERT = 'f0 18 98 3c 7a 01 a4 83 e7 12 4b 90 08 00 45 00 00 2f 12 35 40 00 40 06 11 21 34 54 13 58 c0 a8 01 0f 01 bb d7 46 00 04 05 06 00 01 02 83 50 18 02 00 7b 11 00 00 15 03 03 00 02 02 28';
+    const HEX_DNS_Q = 'a4 83 e7 12 4b 90 f0 18 98 3c 7a 01 08 00 45 00 00 40 9c 10 00 00 40 11 5c 20 c0 a8 01 0f c0 a8 01 01 ee 68 00 35 00 2c 81 9f 7a 42 01 00 00 01 00 00 00 00 00 00 0c 61 75 74 68 2d 73 74 61 67 69 6e 67 04 63 6f 72 70 08 69 6e 74 65 72 6e 61 6c 00';
+    const HEX_DNS_A = 'f0 18 98 3c 7a 01 a4 83 e7 12 4b 90 08 00 45 00 00 50 9c 11 00 00 40 11 5c 0f c0 a8 01 01 c0 a8 01 0f 00 35 ee 68 00 3c 11 22 7a 42 81 80 00 01 00 01 00 00 00 00 03 61 70 69 06 67 69 74 68 75 62 03 63 6f 6d 00 00 01 00 01 8c 52 79 06';
+
+    const BASE_CHAINS = [
+      {
+        id: 'c1', tsEpoch: 1797675601104, startClock: '18:20:01.104',
+        process: { name: 'node', pid: 41822 }, service: 'localhost:3000', title: 'localhost:3000',
+        src: '127.0.0.1:59210', dst: '127.0.0.1:3000', protocol: 'HTTP', severity: 'err', flagText: 'RST',
+        totalMs: 148, txCount: 4, rxCount: 3,
+        aiSummary: 'HTTP #1 GET /api/v1/orders returned 200 OK (24ms). On the reused Keep-Alive socket, HTTP #2 POST /api/v1/orders/pay was sent at +112ms, and the backend sent TCP [RST, ACK] at +148ms without an HTTP response.',
+        stages: [
+          {
+            id: 's1', name: 'TCP Handshake', startMs: 0, durMs: 2, status: 'ok', note: '2.0ms',
+            packets: [
+              { id: 'p1', no: 1, relMs: 0.0, clock: '18:20:01.104', dir: 'out', pairId: 'hs1', summary: 'TCP 59210 → 3000 [SYN] Seq=0', len: 54, readable: 'TCP SYN\n127.0.0.1:59210 → 127.0.0.1:3000', bytes: HEX_SYN, layers: makeTcpIpStackTopDown({ no:1, wireLen:54, clock:'18:20:01.104', iface:'lo0' }, '59210', '3000', 'SYN (0x002)', 0, 0, '127.0.0.1', '127.0.0.1') },
+              { id: 'p2', no: 2, relMs: 1.1, clock: '18:20:01.105', dir: 'in', pairId: 'hs1', summary: 'TCP 3000 → 59210 [SYN, ACK] Seq=0 Ack=1', len: 54, readable: 'TCP SYN, ACK (RTT 1.1ms)', bytes: HEX_SYNACK, layers: makeTcpIpStackTopDown({ no:2, wireLen:54, clock:'18:20:01.105', iface:'lo0' }, '3000', '59210', 'SYN, ACK (0x012)', 0, 1, '127.0.0.1', '127.0.0.1') },
+              { id: 'p3', no: 3, relMs: 2.0, clock: '18:20:01.106', dir: 'out', pairId: 'hs1', summary: 'TCP 59210 → 3000 [ACK] Seq=1 Ack=1', len: 54, readable: 'TCP ACK · ESTABLISHED', bytes: HEX_ACK, layers: makeTcpIpStackTopDown({ no:3, wireLen:54, clock:'18:20:01.106', iface:'lo0' }, '59210', '3000', 'ACK (0x010)', 1, 1, '127.0.0.1', '127.0.0.1') }
+            ]
+          },
+          {
+            id: 's2', name: 'HTTP #1 · GET /api/v1/orders', startMs: 4, durMs: 24, status: 'ok', note: '200 OK',
+            packets: [
+              { id: 'p4', no: 4, relMs: 4.0, clock: '18:20:01.108', dir: 'out', pairId: 'tx1', curl: "curl -X GET 'http://localhost:3000/api/v1/orders?status=pending' -H 'Accept: application/json'", summary: 'GET /api/v1/orders?status=pending HTTP/1.1', len: 83, readable: 'GET /api/v1/orders?status=pending HTTP/1.1\nHost: localhost:3000', bytes: HEX_HTTP_REQ, layers: makeTcpIpStackTopDown({ no:4, wireLen:83, clock:'18:20:01.108', iface:'lo0' }, '59210', '3000', 'PSH, ACK (0x018)', 1, 1, '127.0.0.1', '127.0.0.1', { id:'l7', level:'L7', title:'HTTP/1.1 (Request)', range:[54, 83], fields:[ { name:'Method', val:'GET', range:[54, 57] }, { name:'Request URI', val:'/api/v1/orders', range:[58, 72] }, { name:'Version', val:'HTTP/1.1', range:[73, 81] } ] }) },
+              { id: 'p5', no: 5, relMs: 28.0, clock: '18:20:01.132', dir: 'in', pairId: 'tx1', summary: 'HTTP/1.1 200 OK (application/json)', len: 83, readable: 'HTTP/1.1 200 OK\nContent-Type: application/json\n\n{ "total": 2, "items": [...] }', bytes: HEX_HTTP_RESP, layers: makeTcpIpStackTopDown({ no:5, wireLen:83, clock:'18:20:01.132', iface:'lo0' }, '3000', '59210', 'PSH, ACK (0x018)', 1, 84, '127.0.0.1', '127.0.0.1', { id:'l7', level:'L7', title:'HTTP/1.1 (Response)', range:[54, 83], fields:[ { name:'Status Line', val:'HTTP/1.1 200 OK', range:[54, 69] }, { name:'Body', val:'{"total":2}', range:[71, 82] } ] }) }
+            ]
+          },
+          {
+            id: 's3', name: 'HTTP #2 · POST /api/v1/orders/pay', startMs: 112, durMs: 36, status: 'err', note: 'RST',
+            packets: [
+              { id: 'p6', no: 6, relMs: 112.0, clock: '18:20:01.216', dir: 'out', pairId: 'tx2', curl: "curl -X POST 'http://localhost:3000/api/v1/orders/pay' -H 'Content-Type: application/json' -d '{\"order_id\":\"ord_9012\"}'", summary: 'POST /api/v1/orders/pay HTTP/1.1', len: 83, readable: 'POST /api/v1/orders/pay HTTP/1.1\n\n{ "order_id": "ord_9012" }', bytes: HEX_HTTP_REQ, layers: makeTcpIpStackTopDown({ no:6, wireLen:83, clock:'18:20:01.216', iface:'lo0' }, '59210', '3000', 'PSH, ACK (0x018)', 84, 84, '127.0.0.1', '127.0.0.1', { id:'l7', level:'L7', title:'HTTP/1.1 (Request)', range:[54, 83], fields:[ { name:'Method', val:'POST', range:[54, 57] }, { name:'Request URI', val:'/api/v1/orders/pay', range:[58, 72] }, { name:'Version', val:'HTTP/1.1', range:[73, 81] } ] }) },
+              { id: 'p7', no: 7, relMs: 148.0, clock: '18:20:01.252', dir: 'err', pairId: 'tx2', summary: 'TCP 3000 → 59210 [RST, ACK]', len: 54, readable: 'TCP RST, ACK — peer reset connection before HTTP response.', bytes: HEX_RST, layers: makeTcpIpStackTopDown({ no:7, wireLen:54, clock:'18:20:01.252', iface:'lo0' }, '3000', '59210', 'RST, ACK (0x014)', 84, 167, '127.0.0.1', '127.0.0.1') }
+            ],
+            breakText: 'Connection reset by peer (RST) before HTTP response',
+            breakAt: '+148.0ms'
+          }
+        ]
+      },
+      {
+        id: 'c2', tsEpoch: 1797675603420, startClock: '18:20:03.420',
+        process: { name: 'Cursor', pid: 8821 }, service: 'auth-staging.corp.internal', title: 'auth-staging.corp.internal',
+        src: '192.168.1.15:61032', dst: '192.168.1.1:53', protocol: 'DNS', severity: 'err', flagText: 'TIMEOUT',
+        totalMs: 2004, txCount: 3, rxCount: 0,
+        aiSummary: 'Sent 3 UDP DNS queries (0ms, +802ms, +1604ms) for auth-staging.corp.internal to 192.168.1.1:53 with 0 replies. Likely VPN disconnected or split-DNS missing.',
+        stages: [
+          {
+            id: 'd1', name: 'DNS Lookup · A auth-staging.corp.internal', startMs: 0, durMs: 2004, status: 'err', note: '0 resp',
+            packets: [
+              { id: 'dp1', no: 1, relMs: 0.0, clock: '18:20:03.420', dir: 'out', pairId: 'dns1', summary: 'DNS Query 0x7a42 A auth-staging.corp.internal', len: 82, readable: 'DNS Query TxID=0x7a42 QNAME=auth-staging.corp.internal', bytes: HEX_DNS_Q, layers: makeUdpDnsStackTopDown({ no:1, wireLen:82, clock:'18:20:03.420', iface:'en0' }, 'auth-staging.corp.internal', false, '192.168.1.15', '192.168.1.1') },
+              { id: 'dp2', no: 2, relMs: 802.0, clock: '18:20:04.222', dir: 'retrans', pairId: 'dns1', summary: '[Retry #1] DNS Query 0x7a42 A auth-staging.corp.internal', len: 82, readable: 'DNS Retry #1 (+802ms)', bytes: HEX_DNS_Q, layers: makeUdpDnsStackTopDown({ no:2, wireLen:82, clock:'18:20:04.222', iface:'en0' }, 'auth-staging.corp.internal', false, '192.168.1.15', '192.168.1.1') },
+              { id: 'dp3', no: 3, relMs: 1604.0, clock: '18:20:05.024', dir: 'retrans', pairId: 'dns1', summary: '[Retry #2] DNS Query 0x7a42 A auth-staging.corp.internal', len: 82, readable: 'DNS Retry #2 (+1604ms)', bytes: HEX_DNS_Q, layers: makeUdpDnsStackTopDown({ no:3, wireLen:82, clock:'18:20:05.024', iface:'en0' }, 'auth-staging.corp.internal', false, '192.168.1.15', '192.168.1.1') }
+            ],
+            breakText: 'DNS Timeout — no response from 192.168.1.1:53',
+            breakAt: '+2004ms'
+          }
+        ]
+      },
+      {
+        id: 'c3', tsEpoch: 1797675605890, startClock: '18:20:05.890',
+        process: { name: 'node', pid: 41822 }, service: 'pay.gateway.internal:8443', title: 'pay.gateway.internal:8443',
+        src: '192.168.1.15:54812', dst: '10.0.4.21:8443', protocol: 'TCP', severity: 'err', flagText: 'RST',
+        totalMs: 18, txCount: 2, rxCount: 2,
+        aiSummary: 'DNS resolved in 4ms (10.0.4.21), but L4 TCP handshake failed: SYN at +4.2ms immediately met [RST, ACK] at +18.0ms. Port 8443 is closed/refused.',
+        stages: [
+          {
+            id: 'r1', name: 'DNS Lookup', startMs: 0, durMs: 4, status: 'ok', note: '10.0.4.21',
+            packets: [
+              { id: 'rp0', no: 1, relMs: 0.0, clock: '18:20:05.890', dir: 'out', pairId: 'rdns', summary: 'DNS Query A pay.gateway.internal', len: 82, readable: 'DNS Query: pay.gateway.internal', bytes: HEX_DNS_Q, layers: makeUdpDnsStackTopDown({ no:1, wireLen:82, clock:'18:20:05.890', iface:'en0' }, 'pay.gateway.internal', false, '192.168.1.15', '192.168.1.1') },
+              { id: 'rp1', no: 2, relMs: 4.0, clock: '18:20:05.894', dir: 'in', pairId: 'rdns', summary: 'DNS Response A 10.0.4.21 (TTL 60)', len: 78, readable: 'DNS Answer → 10.0.4.21', bytes: HEX_DNS_A, layers: makeUdpDnsStackTopDown({ no:2, wireLen:78, clock:'18:20:05.894', iface:'en0' }, 'pay.gateway.internal', true, '192.168.1.1', '192.168.1.15') }
+            ]
+          },
+          {
+            id: 'r2', name: 'TCP Handshake', startMs: 4, durMs: 14, status: 'err', note: 'RST',
+            packets: [
+              { id: 'rp2', no: 3, relMs: 4.2, clock: '18:20:05.894', dir: 'out', pairId: 'rtcp', summary: 'TCP 54812 → 8443 [SYN] Seq=0', len: 54, readable: 'TCP SYN → 10.0.4.21:8443', bytes: HEX_SYN, layers: makeTcpIpStackTopDown({ no:3, wireLen:54, clock:'18:20:05.894', iface:'en0' }, '54812', '8443', 'SYN (0x002)', 0, 0, '192.168.1.15', '10.0.4.21') },
+              { id: 'rp3', no: 4, relMs: 18.0, clock: '18:20:05.908', dir: 'err', pairId: 'rtcp', summary: 'TCP 8443 → 54812 [RST, ACK]', len: 54, readable: 'TCP RST, ACK ← 10.0.4.21:8443', bytes: HEX_RST, layers: makeTcpIpStackTopDown({ no:4, wireLen:54, clock:'18:20:05.908', iface:'en0' }, '8443', '54812', 'RST, ACK (0x014)', 1, 1, '10.0.4.21', '192.168.1.15') }
+            ],
+            breakText: 'Handshake refused — RST received from 10.0.4.21:8443',
+            breakAt: '+18.0ms'
+          }
+        ]
+      },
+      {
+        id: 'c4', tsEpoch: 1797675608210, startClock: '18:20:08.210',
+        process: { name: 'Chrome', pid: 1024 }, service: 'api.github.com', title: 'api.github.com',
+        src: '192.168.1.15:54901', dst: '140.82.121.6:443', protocol: 'HTTPS', severity: 'warn', flagText: 'RETRANS',
+        totalMs: 1480, txCount: 5, rxCount: 4,
+        aiSummary: 'Completed in 1.48s. Primary bottleneck is L4 packet loss during TLS ClientHello (+193ms → retransmitted at +605ms, +411ms RTO penalty).',
+        stages: [
+          {
+            id: 'g1', name: 'DNS Lookup', startMs: 0, durMs: 28, status: 'ok', note: '28ms',
+            packets: [
+              { id: 'gp1', no: 1, relMs: 0.0, clock: '18:20:08.210', dir: 'out', pairId: 'gdns', summary: 'DNS Query A api.github.com', len: 82, readable: 'DNS Query: api.github.com', bytes: HEX_DNS_Q, layers: makeUdpDnsStackTopDown({ no:1, wireLen:82, clock:'18:20:08.210', iface:'en0' }, 'api.github.com', false, '192.168.1.15', '192.168.1.1') },
+              { id: 'gp2', no: 2, relMs: 28.0, clock: '18:20:08.238', dir: 'in', pairId: 'gdns', summary: 'DNS Response A 140.82.121.6', len: 78, readable: 'DNS Answer → 140.82.121.6', bytes: HEX_DNS_A, layers: makeUdpDnsStackTopDown({ no:2, wireLen:78, clock:'18:20:08.238', iface:'en0' }, 'api.github.com', true, '192.168.1.1', '192.168.1.15') }
+            ]
+          },
+          {
+            id: 'g2', name: 'TCP Handshake', startMs: 28, durMs: 165, status: 'ok', note: '165ms',
+            packets: [
+              { id: 'gp3', no: 3, relMs: 28.5, clock: '18:20:08.238', dir: 'out', pairId: 'gtcp', summary: 'TCP 54901 → 443 [SYN]', len: 54, readable: 'TCP SYN', bytes: HEX_SYN, layers: makeTcpIpStackTopDown({ no:3, wireLen:54, clock:'18:20:08.238', iface:'en0' }, '54901', '443', 'SYN (0x002)', 0, 0, '192.168.1.15', '140.82.121.6') },
+              { id: 'gp4', no: 4, relMs: 192.0, clock: '18:20:08.402', dir: 'in', pairId: 'gtcp', summary: 'TCP 443 → 54901 [SYN, ACK]', len: 54, readable: 'TCP SYN, ACK', bytes: HEX_SYNACK, layers: makeTcpIpStackTopDown({ no:4, wireLen:54, clock:'18:20:08.402', iface:'en0' }, '443', '54901', 'SYN, ACK (0x012)', 0, 1, '140.82.121.6', '192.168.1.15') },
+              { id: 'gp5', no: 5, relMs: 193.0, clock: '18:20:08.403', dir: 'out', pairId: 'gtcp', summary: 'TCP 54901 → 443 [ACK]', len: 54, readable: 'TCP ACK', bytes: HEX_ACK, layers: makeTcpIpStackTopDown({ no:5, wireLen:54, clock:'18:20:08.403', iface:'en0' }, '54901', '443', 'ACK (0x010)', 1, 1, '192.168.1.15', '140.82.121.6') }
+            ]
+          },
+          {
+            id: 'g3', name: 'TLS 1.3 Handshake', startMs: 193, durMs: 620, status: 'warn', note: '1× Retrans',
+            packets: [
+              { id: 'gp6', no: 6, relMs: 193.5, clock: '18:20:08.403', dir: 'out', pairId: 'gtls', summary: 'TLSv1.3 ClientHello (SNI=api.github.com, ALPN=h2)', len: 79, readable: 'TLS 1.3 ClientHello', bytes: HEX_TLS_CH, layers: makeTcpIpStackTopDown({ no:6, wireLen:79, clock:'18:20:08.403', iface:'en0' }, '54901', '443', 'PSH, ACK (0x018)', 1, 1, '192.168.1.15', '140.82.121.6', { id:'l7', level:'L7', title:'TLS 1.3 (ClientHello)', range:[54, 79], fields:[ { name:'Content Type', val:'Handshake (22)', range:[54, 55] }, { name:'Version', val:'0x0301', range:[55, 57] }, { name:'SNI', val:'api.github.com', range:[65, 79] } ] }) },
+              { id: 'gp7', no: 7, relMs: 605.0, clock: '18:20:08.815', dir: 'retrans', pairId: 'gtls', summary: '[TCP Retransmission] TLSv1.3 ClientHello (+411ms RTO)', len: 79, readable: 'TCP Retransmission · RTO 411.5ms', bytes: HEX_TLS_CH, layers: makeTcpIpStackTopDown({ no:7, wireLen:79, clock:'18:20:08.815', iface:'en0' }, '54901', '443', 'PSH, ACK (0x018)', 1, 1, '192.168.1.15', '140.82.121.6', { id:'l7', level:'L7', title:'TLS 1.3 (ClientHello · Retrans)', range:[54, 79], fields:[ { name:'Content Type', val:'Handshake (22)', range:[54, 55] }, { name:'SNI', val:'api.github.com', range:[65, 79] } ] }) },
+              { id: 'gp8', no: 8, relMs: 813.0, clock: '18:20:09.023', dir: 'in', pairId: 'gtls', summary: 'TLSv1.3 ServerHello + Cert + Finished', len: 79, readable: 'TLS 1.3 ServerHello', bytes: HEX_TLS_SH, layers: makeTcpIpStackTopDown({ no:8, wireLen:79, clock:'18:20:09.023', iface:'en0' }, '443', '54901', 'PSH, ACK (0x018)', 1, 518, '140.82.121.6', '192.168.1.15', { id:'l7', level:'L7', title:'TLS 1.3 (ServerHello)', range:[54, 79], fields:[ { name:'Content Type', val:'Handshake (22)', range:[54, 55] }, { name:'Cipher', val:'TLS_AES_256_GCM_SHA384', range:[65, 79] } ] }) }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'c5', tsEpoch: 1797675611005, startClock: '18:20:11.005',
+        process: { name: 'curl', pid: 45102 }, service: 'legacy-tls.partner.io', title: 'legacy-tls.partner.io:443',
+        src: '192.168.1.15:55110', dst: '52.84.19.88:443', protocol: 'TLS', severity: 'err', flagText: 'ALERT 40',
+        totalMs: 92, txCount: 3, rxCount: 2,
+        aiSummary: 'L4 TCP handshake succeeded (58ms), but L7 TLS negotiation aborted with Fatal Alert 40 (handshake_failure). Verify cipher suite overlap or mTLS requirement.',
+        stages: [
+          {
+            id: 't1', name: 'TCP Handshake', startMs: 0, durMs: 58, status: 'ok', note: '58ms',
+            packets: [
+              { id: 'tp1', no: 1, relMs: 0.0, clock: '18:20:11.005', dir: 'out', pairId: 'ttcp', summary: 'TCP 55110 → 443 [SYN]', len: 54, readable: 'TCP SYN', bytes: HEX_SYN, layers: makeTcpIpStackTopDown({ no:1, wireLen:54, clock:'18:20:11.005', iface:'en0' }, '55110', '443', 'SYN (0x002)', 0, 0, '192.168.1.15', '52.84.19.88') },
+              { id: 'tp2', no: 2, relMs: 57.0, clock: '18:20:11.062', dir: 'in', pairId: 'ttcp', summary: 'TCP 443 → 55110 [SYN, ACK]', len: 54, readable: 'TCP SYN, ACK', bytes: HEX_SYNACK, layers: makeTcpIpStackTopDown({ no:2, wireLen:54, clock:'18:20:11.062', iface:'en0' }, '443', '55110', 'SYN, ACK (0x012)', 0, 1, '52.84.19.88', '192.168.1.15') }
+            ]
+          },
+          {
+            id: 't2', name: 'TLS Handshake', startMs: 58, durMs: 34, status: 'err', note: 'Alert 40',
+            packets: [
+              { id: 'tp3', no: 3, relMs: 58.2, clock: '18:20:11.063', dir: 'out', pairId: 'ttls', summary: 'TLSv1.3 ClientHello (SNI=legacy-tls.partner.io)', len: 79, readable: 'TLS ClientHello', bytes: HEX_TLS_CH, layers: makeTcpIpStackTopDown({ no:3, wireLen:79, clock:'18:20:11.063', iface:'en0' }, '55110', '443', 'PSH, ACK (0x018)', 1, 1, '192.168.1.15', '52.84.19.88', { id:'l7', level:'L7', title:'TLS 1.3 (ClientHello)', range:[54, 79], fields:[ { name:'Content Type', val:'Handshake (22)', range:[54, 55] }, { name:'SNI', val:'legacy-tls.partner.io', range:[65, 79] } ] }) },
+              { id: 'tp4', no: 4, relMs: 92.0, clock: '18:20:11.097', dir: 'err', pairId: 'ttls', summary: 'TLSv1.2 Alert (Fatal, handshake_failure 40)', len: 61, readable: 'TLS Fatal Alert (40: handshake_failure)', bytes: HEX_TLS_ALERT, layers: makeTcpIpStackTopDown({ no:4, wireLen:61, clock:'18:20:11.097', iface:'en0' }, '443', '55110', 'PSH, ACK (0x018)', 1, 211, '52.84.19.88', '192.168.1.15', { id:'l7', level:'L7', title:'TLS (Alert Protocol)', range:[54, 61], fields:[ { name:'Content Type', val:'Alert (21)', range:[54, 55] }, { name:'Level', val:'Fatal (2)', range:[59, 60] }, { name:'Description', val:'handshake_failure (40)', range:[60, 61] } ] }) }
+            ],
+            breakText: 'TLS Fatal Alert (40: handshake_failure)',
+            breakAt: '+92.0ms'
+          }
+        ]
+      }
+    ];
+
+    // ---------- App State ----------
+    const state = {
+      sourceMode: 'live',
+      capturing: true,
+      order: 'time',
+      appFilter: 'ALL',
+      tabFilter: 'ALL',
+      excludedHosts: new Set(),
+      search: '',
+      timeMode: 'relative',
+      chains: structuredClone(BASE_CHAINS),
+      pinnedFlows: new Set(['c1']), // Pure UI Pin-to-Top! Independent from AI context.
+      selectedChainId: 'c1',
+      collapsedStages: new Set(),
+      selectedPacketId: null,
+      drawerTab: 'packet',
+      layerExpandDepth: 2,
+      openLayers: new Set(),
+      focusedRange: null,
+      focusedLabel: '',
+      // AI & Agent CLI State (Attached via Right-Click Context Menu)
+      aiOpen: false,
+      aiScope: 'flow', // 'flow' | 'attached' | 'all'
+      aiEngine: 'cli:claude',
+      aiSettingsMode: 'cli',
+      selectedCliAgent: 'claude',
+      selectedApiProvider: 'anthropic',
+      aiAttached: [], // [{ type:'flow'|'packet', key, flowId, pktId?, label }]
+      aiMessages: [
+        { role: 'assistant', text: 'Right-click any flow on the left or packet in the center → "Add to AI Context" to analyze or compare them here.' }
+      ],
+      ctxTarget: null // { kind:'flow'|'packet', id }
+    };
+
+    // ---------- Utils ----------
+    function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+    function escAttr(s) { return String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'"); }
+    function fmtMs(ms) { return ms >= 1000 ? (ms / 1000).toFixed(2) + 's' : (Number.isInteger(ms) ? ms + 'ms' : ms.toFixed(1) + 'ms'); }
+    function groupKey(c) { return c.process ? c.process.name : c.service; }
+
+    function aiSparkleSvg(filled) {
+      return `<svg width="12" height="12" viewBox="0 0 24 24" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>`;
+    }
+    function dirSvg(dir) {
+      // Outbound = Downward (L7 -> Wire), Inbound = Upward (Wire -> L7)
+      if (dir === 'out') return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>';
+      if (dir === 'in') return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>';
+      if (dir === 'retrans') return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+      return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+    }
+
+    function getFilteredChains() {
+      const q = state.search.trim().toLowerCase();
+      let list = state.chains.filter(c => {
+        if (state.excludedHosts.has(c.service)) return false;
+        if (state.appFilter !== 'ALL' && groupKey(c) !== state.appFilter) return false;
+        if (state.tabFilter === 'ERR' && c.severity !== 'err') return false;
+        if (['HTTP', 'HTTPS', 'DNS', 'TCP', 'TLS'].includes(state.tabFilter) && c.protocol !== state.tabFilter) return false;
+        if (q) {
+          const hay = [c.title, c.service, c.protocol, c.flagText, c.src, c.dst, c.process ? c.process.name : ''].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      const sortFn = (a, b) => {
+        if (state.order === 'err') {
+          const r = { err: 0, warn: 1, ok: 2 };
+          return r[a.severity] - r[b.severity] || a.tsEpoch - b.tsEpoch;
+        }
+        if (state.order === 'group') return groupKey(a).localeCompare(groupKey(b)) || a.tsEpoch - b.tsEpoch;
+        return a.tsEpoch - b.tsEpoch;
+      };
+      // Pinned flows always stay on top
+      list.sort((a, b) => {
+        const pa = state.pinnedFlows.has(a.id) ? 0 : 1;
+        const pb = state.pinnedFlows.has(b.id) ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+        return sortFn(a, b);
+      });
+      return list;
+    }
+
+    function currentChain() { return state.chains.find(c => c.id === state.selectedChainId) || null; }
+    function findPacket(chain, pktId) {
+      if (!chain || !pktId) return null;
+      for (const s of chain.stages) for (const p of s.packets) if (p.id === pktId) return p;
+      return null;
+    }
+    function findPeer(chain, pkt) {
+      if (!chain || !pkt || !pkt.pairId) return null;
+      for (const s of chain.stages) for (const p of s.packets) if (p.pairId === pkt.pairId && p.id !== pkt.id) return p;
+      return null;
+    }
+    function copyText(text, msg) {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => {});
+      showToast(msg);
+    }
+
+    // ---------- Top Menus & Native Right-Click Context Menu ----------
+    function toggleMenu(name, ev) {
+      ev.stopPropagation();
+      closeCtxMenu();
+      const target = document.getElementById('menu-' + name);
+      const wasOpen = target.classList.contains('open');
+      closeMenus();
+      if (!wasOpen) {
+        target.classList.add('open');
+        document.querySelector(`.menu-trigger[data-menu="${name}"]`).classList.add('open');
+      }
+    }
+    function closeMenus() {
+      document.querySelectorAll('.menu-dropdown.open').forEach(el => el.classList.remove('open'));
+      document.querySelectorAll('.menu-trigger.open').forEach(el => el.classList.remove('open'));
+    }
+
+    function openContextMenu(ev, items, targetRef) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeMenus();
+      clearCtxTargetDOM();
+      state.ctxTarget = targetRef;
+
+      const menu = document.getElementById('ctxMenu');
+      menu.innerHTML = items.map((it, idx) => {
+        if (it.sep) return '<div class="menu-sep"></div>';
+        return `
+          <button class="menu-item ${it.danger ? 'danger' : ''} ${it.disabled ? 'disabled' : ''}" data-ctx-idx="${idx}">
+            <span class="menu-item-left">
+              ${it.icon ? `<span class="menu-item-icon">${it.icon}</span>` : ''}
+              <span>${esc(it.label)}</span>
+            </span>
+            ${it.kbd ? `<span class="menu-kbd">${esc(it.kbd)}</span>` : ''}
+          </button>
+        `;
+      }).join('');
+
+      menu.querySelectorAll('[data-ctx-idx]').forEach(btn => {
+        const item = items[Number(btn.dataset.ctxIdx)];
+        btn.onclick = () => { closeCtxMenu(); item.action(); };
+      });
+
+      menu.classList.add('open');
+      // Viewport edge clamping
+      const rect = menu.getBoundingClientRect();
+      const x = Math.min(ev.clientX, window.innerWidth - rect.width - 8);
+      const y = Math.min(ev.clientY, window.innerHeight - rect.height - 8);
+      menu.style.left = Math.max(6, x) + 'px';
+      menu.style.top = Math.max(6, y) + 'px';
+
+      if (targetRef?.el) targetRef.el.classList.add('ctx-target');
+    }
+
+    function closeCtxMenu() {
+      document.getElementById('ctxMenu').classList.remove('open');
+      clearCtxTargetDOM();
+      state.ctxTarget = null;
+    }
+    function clearCtxTargetDOM() {
+      document.querySelectorAll('.ctx-target').forEach(el => el.classList.remove('ctx-target'));
+    }
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('#menubar')) closeMenus();
+      if (!e.target.closest('#ctxMenu')) closeCtxMenu();
+    });
+    document.addEventListener('contextmenu', (e) => {
+      if (!e.target.closest('.chain-item') && !e.target.closest('.pkt-row')) closeCtxMenu();
+    });
+
+    // Flow Right-Click Context Menu
+    function onFlowContextMenu(flowId, ev, el) {
+      const c = state.chains.find(x => x.id === flowId);
+      if (!c) return;
+      const isPinned = state.pinnedFlows.has(flowId);
+      const isAtt = state.aiAttached.some(x => x.key === `flow:${flowId}`);
+      const items = [
+        {
+          label: isPinned ? 'Unpin Flow' : 'Pin Flow to Top',
+          kbd: 'P',
+          action: () => togglePinTop(flowId)
+        },
+        { sep: true },
+        {
+          label: isAtt ? 'Remove from AI Context' : 'Add to AI Context',
+          action: () => toggleAttachFlowToAi(flowId)
+        },
+        {
+          label: 'Ask AI: Explain Flow',
+          action: () => { selectChain(flowId); state.aiScope = 'flow'; askAi('Explain failure root cause and timeline'); }
+        },
+        { sep: true },
+        {
+          label: `Filter Only "${c.service}"`,
+          action: () => { state.search = c.service; document.getElementById('searchInput').value = c.service; renderAll(); }
+        },
+        ...(c.process ? [{
+          label: `Filter Only App "${c.process.name}"`,
+          action: () => { state.appFilter = c.process.name; renderAll(); }
+        }] : []),
+        {
+          label: `Hide Host "${c.service}"`,
+          action: () => { state.excludedHosts.add(c.service); renderAll(); showToast(`Hidden ${c.service}`); }
+        },
+        { sep: true },
+        {
+          label: 'Copy Endpoints (src ⇄ dst)',
+          action: () => copyText(`${c.src} <-> ${c.dst}`, 'Copied endpoints')
+        },
+        {
+          label: 'Copy Flow Summary (Markdown)',
+          action: () => copyText(`**${c.title}** (${c.protocol} · ${c.flagText || 'OK'} · ${fmtMs(c.totalMs)})\n${c.src} <-> ${c.dst}\n${c.aiSummary}`, 'Copied flow summary')
+        },
+        {
+          label: 'Export Flow (.pcapng)',
+          action: () => showToast(`Exported ${c.title}.pcapng`)
+        },
+        { sep: true },
+        {
+          label: 'Delete Flow',
+          danger: true,
+          action: () => {
+            state.chains = state.chains.filter(x => x.id !== flowId);
+            state.pinnedFlows.delete(flowId);
+            state.aiAttached = state.aiAttached.filter(x => x.flowId !== flowId);
+            renderAll();
+            showToast(`Removed ${c.title}`);
+          }
+        }
+      ];
+      openContextMenu(ev, items, { kind: 'flow', id: flowId, el });
+    }
+
+    // Packet Right-Click Context Menu
+    function onPacketContextMenu(pktId, ev, el) {
+      const c = currentChain();
+      const p = findPacket(c, pktId);
+      if (!c || !p) return;
+      const peer = findPeer(c, p);
+      const attKey = `pkt:${c.id}:${p.id}`;
+      const isAtt = state.aiAttached.some(x => x.key === attKey);
+
+      const items = [
+        {
+          label: 'Inspect Packet (L7 → L1)',
+          action: () => selectPacket(pktId)
+        },
+        {
+          label: peer ? `Jump to Paired Packet (#${peer.no})` : 'No Paired Packet',
+          disabled: !peer,
+          action: () => { if (peer) selectPacket(peer.id); }
+        },
+        { sep: true },
+        {
+          label: isAtt ? 'Remove Packet from AI Context' : 'Add Packet to AI Context',
+          action: () => toggleAttachPacketToAi(c, p)
+        },
+        {
+          label: `Ask AI: Inspect Packet #${p.no}`,
+          action: () => { selectPacket(pktId); state.aiScope = 'flow'; askAi(`Inspect L7→L1 headers of packet #${p.no}`); }
+        },
+        { sep: true },
+        {
+          label: 'Copy Packet Summary',
+          action: () => copyText(`#${p.no} +${p.relMs.toFixed(1)}ms ${p.summary}`, 'Copied summary')
+        },
+        ...(p.curl ? [{
+          label: 'Copy as cURL',
+          action: () => copyText(p.curl, 'Copied cURL command')
+        }] : []),
+        {
+          label: 'Copy Raw Hex',
+          action: () => copyText(p.bytes, 'Copied raw hex')
+        },
+        {
+          label: 'Export Packet (.pcapng)',
+          action: () => showToast(`Exported packet #${p.no}.pcapng`)
+        }
+      ];
+      openContextMenu(ev, items, { kind: 'packet', id: pktId, el });
+    }
+
+    // ---------- Rendering ----------
+    function renderAll() {
+      renderLeft();
+      renderCenter();
+      renderDrawer();
+      renderAiPane();
+      updateStatusBar();
+    }
+
+    function renderLeft() {
+      const hasProc = state.chains.some(c => c.process);
+      document.getElementById('sortGroupBtn').textContent = hasProc ? 'App' : 'Host';
+      document.getElementById('sortTimeBtn').classList.toggle('active', state.order === 'time');
+      document.getElementById('sortGroupBtn').classList.toggle('active', state.order === 'group');
+      document.getElementById('sortErrBtn').classList.toggle('active', state.order === 'err');
+
+      const groups = Array.from(new Set(state.chains.map(groupKey)));
+      document.getElementById('appSelect').innerHTML =
+        `<option value="ALL">${hasProc ? 'All Apps' : 'All Hosts'}</option>` +
+        groups.map(g => `<option value="${escAttr(g)}" ${state.appFilter === g ? 'selected' : ''}>${esc(g)}</option>`).join('');
+
+      const errCnt = state.chains.filter(c => c.severity === 'err' && !state.excludedHosts.has(c.service)).length;
+      const tabs = [
+        { id: 'ALL', label: `All (${state.chains.length - state.excludedHosts.size})` },
+        { id: 'ERR', label: `Err (${errCnt})` },
+        { id: 'HTTP', label: 'HTTP' },
+        { id: 'HTTPS', label: 'HTTPS' },
+        { id: 'DNS', label: 'DNS' }
+      ];
+      document.getElementById('filterTabs').innerHTML = tabs.map(t =>
+        `<button class="ftab ${state.tabFilter === t.id ? 'active' : ''}" onclick="setTabFilter('${t.id}')">${t.label}</button>`
+      ).join('');
+
+      const exSlot = document.getElementById('excludedBarSlot');
+      if (state.excludedHosts.size > 0) {
+        exSlot.innerHTML = `<div class="excluded-bar mono"><span>Hidden: ${state.excludedHosts.size} host</span><button style="color:var(--accent);" onclick="state.excludedHosts.clear(); renderAll()">Restore</button></div>`;
+      } else {
+        exSlot.innerHTML = '';
+      }
+
+      const list = getFilteredChains();
+      const container = document.getElementById('chainList');
+      if (!list.length) {
+        container.innerHTML = '<div style="padding:28px;text-align:center;color:var(--text-muted);font-size:11.5px;">No matching flows</div>';
+        return;
+      }
+      if (!list.some(c => c.id === state.selectedChainId)) {
+        state.selectedChainId = list[0].id;
+        state.selectedPacketId = null;
+      }
+
+      let html = '';
+      let renderedPinnedHeader = false;
+      let renderedNormalHeader = false;
+      let lastG = null;
+      const hasPinned = list.some(c => state.pinnedFlows.has(c.id));
+
+      for (const c of list) {
+        const pinned = state.pinnedFlows.has(c.id);
+        if (hasPinned && pinned && !renderedPinnedHeader) {
+          renderedPinnedHeader = true;
+          html += `<div class="group-label"><span>Pinned</span></div>`;
+        }
+        if (hasPinned && !pinned && !renderedNormalHeader) {
+          renderedNormalHeader = true;
+          html += `<div class="group-label"><span>Flows</span></div>`;
+        }
+        if (!pinned && state.order === 'group') {
+          const g = groupKey(c);
+          if (g !== lastG) { lastG = g; html += `<div class="group-label">${esc(g)}</div>`; }
+        }
+
+        const attachedToAi = state.aiAttached.some(x => x.key === `flow:${c.id}`);
+        const meta = [c.startClock, c.process ? c.process.name : null, c.protocol, `↓${c.txCount} ↑${c.rxCount}`].filter(Boolean).join(' · ');
+        html += `
+          <div class="chain-item ${c.id === state.selectedChainId ? 'selected' : ''}"
+            onclick="selectChain('${c.id}')"
+            oncontextmenu="onFlowContextMenu('${c.id}', event, this)">
+            <div class="ci-row1">
+              <div class="ci-title-wrap">
+                <span class="dot ${c.severity}"></span>
+                <span class="ci-title">${esc(c.title)}</span>
+              </div>
+              <div class="ci-right-top">
+                <button class="flow-ai-btn ${attachedToAi ? 'attached' : ''}"
+                  title="${attachedToAi ? 'Remove from AI Context' : 'Add to AI Context'}"
+                  onclick="toggleAttachFlowToAi('${c.id}', event)">${aiSparkleSvg(attachedToAi)}</button>
+                <span class="ci-dur mono ${c.severity !== 'ok' ? c.severity : ''}">${fmtMs(c.totalMs)}</span>
+              </div>
+            </div>
+            <div class="ci-row2 mono">
+              <span class="ci-meta">${esc(meta)}</span>
+              ${c.flagText ? `<span class="ci-flag ${c.severity}">${esc(c.flagText)}</span>` : ''}
+            </div>
+          </div>
+        `;
+      }
+      container.innerHTML = html;
+      document.getElementById('ifaceLabel').textContent = state.sourceMode === 'live' ? 'en0 · BPF' : 'prod-tcpdump.pcapng';
+    }
+
+    function renderCenter() {
+      const chain = currentChain();
+      const head = document.getElementById('centerHeader');
+      const body = document.getElementById('seqBody');
+      if (!chain) { head.innerHTML = ''; body.innerHTML = ''; return; }
+
+      head.innerHTML = `
+        <div class="ch-left">
+          <div class="ch-title">
+            <span class="proto-tag mono">${chain.protocol}</span>
+            <span class="ch-title-text">${esc(chain.title)}</span>
+          </div>
+          <div class="ch-sub mono">
+            <span>${chain.startClock}</span>
+            <span>·</span>
+            <span>${esc(chain.src)} ⇄ ${esc(chain.dst)}</span>
+            ${chain.process ? `<span>·</span><span>${esc(chain.process.name)} (${chain.process.pid})</span>` : ''}
+            <span>·</span>
+            <span>${fmtMs(chain.totalMs)}</span>
+          </div>
+        </div>
+        <div style="display:flex;gap:5px;flex-shrink:0;">
+          <button class="btn btn-ghost" onclick="toggleAllStages()">Collapse</button>
+        </div>
+      `;
+
+      const total = Math.max(1, chain.totalMs);
+      const selPkt = findPacket(chain, state.selectedPacketId);
+      const selPair = selPkt ? selPkt.pairId : null;
+
+      body.innerHTML = chain.stages.map(stage => {
+        const collapsed = state.collapsedStages.has(stage.id);
+        const sLeft = (stage.startMs / total) * 100;
+        const sWidth = Math.max(2.5, (stage.durMs / total) * 100);
+
+        const stageClock = stage.packets[0] ? stage.packets[0].clock : chain.startClock;
+        const pktsHtml = stage.packets.map(p => {
+          const isSel = p.id === state.selectedPacketId;
+          const isPaired = !isSel && selPair && p.pairId === selPair;
+          const posPct = Math.min(98, Math.max(2, (p.relMs / total) * 100));
+          const dirTitle = p.dir === 'out' ? 'Outbound (↓ TX)' : (p.dir === 'in' ? 'Inbound (↑ RX)' : (p.dir === 'retrans' ? 'Retransmission' : 'Reset / Alert'));
+          const primaryTime = state.timeMode === 'absolute' ? p.clock : p.clock;
+          const secondaryTime = `+${p.relMs.toFixed(1)}ms`;
+
+          return `
+            <div class="pkt-row ${isSel ? 'selected' : ''} ${isPaired ? 'pair-highlight' : ''}"
+              data-pkt-id="${p.id}" data-pair="${p.pairId || ''}"
+              onclick="selectPacket('${p.id}')"
+              oncontextmenu="onPacketContextMenu('${p.id}', event, this)"
+              onmouseenter="highlightPairDOM('${p.pairId || ''}', '${p.id}')"
+              onmouseleave="clearPairDOM()">
+              <div class="pkt-time-col mono">
+                <span class="pkt-clock">${primaryTime}</span>
+                <span class="pkt-rel">${secondaryTime}</span>
+              </div>
+              <div><span class="dir-icon ${p.dir}" title="${dirTitle}">${dirSvg(p.dir)}</span></div>
+              <div class="pkt-no mono">#${p.no}</div>
+              <div class="pkt-summary mono ${p.dir === 'err' ? 'err' : (p.dir === 'retrans' ? 'retrans' : '')}">${esc(p.summary)}</div>
+              <div class="tl-cell" title="${p.clock} (+${p.relMs}ms)">
+                <div class="tl-rail"><div class="tl-dot ${p.dir}" style="left:${posPct}%;"></div></div>
+              </div>
+              <div class="pkt-len mono">${p.len} B</div>
+            </div>
+          `;
+        }).join('');
+
+        const breakHtml = stage.breakText ? `
+          <div class="break-row mono">
+            <span>✕ ${esc(stage.breakText)}</span>
+            <span>${esc(stage.breakAt)}</span>
+          </div>
+        ` : '';
+
+        return `
+          <div class="stage-block">
+            <button class="stage-row" onclick="toggleStage('${stage.id}')">
+              <span class="pkt-clock mono" style="color:var(--text-muted);">${stageClock}</span>
+              <div class="stage-label">
+                <span class="chevron">${collapsed ? '▸' : '▾'}</span>
+                <span class="stage-name">${esc(stage.name)}</span>
+                <span class="stage-note mono ${stage.status !== 'ok' ? stage.status : ''}">${esc(stage.note)}</span>
+              </div>
+              <div class="tl-cell"><div class="tl-rail"><div class="tl-span ${stage.status}" style="left:${sLeft}%;width:${sWidth}%;"></div></div></div>
+              <span class="pkt-len mono">${fmtMs(stage.durMs)}</span>
+            </button>
+            ${collapsed ? '' : `<div class="stage-children">${pktsHtml}${breakHtml}</div>`}
+          </div>
+        `;
+      }).join('');
+    }
+
+    function highlightPairDOM(pairId, selfId) {
+      if (!pairId) return;
+      document.querySelectorAll('#seqBody .pkt-row').forEach(el => {
+        if (el.dataset.pair === pairId && el.dataset.pktId !== selfId && !el.classList.contains('selected')) el.classList.add('pair-highlight');
+      });
+    }
+    function clearPairDOM() {
+      const selPkt = findPacket(currentChain(), state.selectedPacketId);
+      const keep = selPkt ? selPkt.pairId : null;
+      document.querySelectorAll('#seqBody .pkt-row').forEach(el => {
+        el.classList.toggle('pair-highlight', Boolean(keep && el.dataset.pair === keep && !el.classList.contains('selected')));
+      });
+    }
+
+    // ---------- Packet Inspector (L7 -> L1 Cascading) ----------
+    function renderDrawer() {
+      const drawer = document.getElementById('packetDrawer');
+      const resizerP = document.getElementById('resizerPacket');
+      const chain = currentChain();
+      const pkt = findPacket(chain, state.selectedPacketId);
+
+      if (!pkt) { drawer.classList.add('closed'); resizerP.style.display = 'none'; return; }
+
+      drawer.classList.remove('closed');
+      resizerP.style.display = 'block';
+
+      const peer = findPeer(chain, pkt);
+      document.getElementById('drawerHead').innerHTML = `
+        <div class="dh-left">
+          <span class="dir-icon ${pkt.dir}" style="background:transparent;">${dirSvg(pkt.dir)}</span>
+          <span class="dh-title mono">#${pkt.no} · +${pkt.relMs.toFixed(1)}ms · ${pkt.len}B</span>
+        </div>
+        <div class="dh-actions">
+          ${peer ? `<button class="btn" onclick="selectPacket('${peer.id}')" title="Jump to paired packet">↔ #${peer.no}</button>` : ''}
+          <button class="btn btn-icon btn-ghost" onclick="closeDrawer()" title="Close (Esc)">✕</button>
+        </div>
+      `;
+
+      document.getElementById('tabPacket').classList.toggle('active', state.drawerTab === 'packet');
+      document.getElementById('tabPayload').classList.toggle('active', state.drawerTab === 'payload');
+
+      const body = document.getElementById('drawerBody');
+      if (state.drawerTab === 'payload') {
+        body.innerHTML = `
+          <div class="drawer-scroll">
+            <div class="kv-list mono">
+              <div class="kv-row"><div class="kv-k">Frame</div><div class="kv-v">#${pkt.no} · ${pkt.len}B · ${pkt.clock}</div></div>
+              <div class="kv-row"><div class="kv-k">Flow</div><div class="kv-v">${pkt.dir === 'out' || pkt.dir === 'retrans' ? `${esc(chain.src)} → ${esc(chain.dst)}` : `${esc(chain.dst)} → ${esc(chain.src)}`}</div></div>
+              ${peer ? `<div class="kv-row"><div class="kv-k">Pair</div><div class="kv-v"><button style="color:var(--accent);" onclick="selectPacket('${peer.id}')">#${peer.no} (Δ ${Math.abs(peer.relMs - pkt.relMs).toFixed(1)}ms)</button></div></div>` : ''}
+            </div>
+            <pre class="code-box mono">${esc(pkt.readable)}</pre>
+          </div>
+        `;
+      } else {
+        renderCascadingStack(pkt, body);
+      }
+    }
+
+    function buildCascadeHtml(pkt, layers, idx) {
+      if (idx >= layers.length) return '';
+      const layer = layers[idx];
+      const key = `${pkt.id}:${layer.id}`;
+      const isOpen = state.openLayers.has(key);
+      const childHtml = buildCascadeHtml(pkt, layers, idx + 1);
+
+      const nodeHtml = `
+        <div class="layer-node">
+          <button class="layer-head"
+            data-start="${layer.range[0]}" data-end="${layer.range[1]}"
+            onclick="toggleLayer('${key}'); setFocusRange(${layer.range[0]}, ${layer.range[1]}, '${escAttr(layer.level + ' · ' + layer.title)}')"
+            onmouseenter="setFocusRange(${layer.range[0]}, ${layer.range[1]}, '${escAttr(layer.level + ' · ' + layer.title)}')">
+            <div class="layer-head-left">
+              <span class="chevron">${isOpen ? '▾' : '▸'}</span>
+              <span class="layer-badge mono ${idx === 0 ? 'top-layer' : ''}">${layer.level}</span>
+              <span class="layer-title">${esc(layer.title)}</span>
+            </div>
+            <span class="layer-range mono">${layer.range[0]}..${layer.range[1]}</span>
+          </button>
+          ${isOpen ? `
+            <div class="layer-fields">
+              ${layer.fields.map(f => `
+                <div class="field-row"
+                  data-start="${f.range[0]}" data-end="${f.range[1]}"
+                  onmouseenter="setFocusRange(${f.range[0]}, ${f.range[1]}, '${escAttr(layer.level + ' · ' + f.name + ': ' + f.val)}')"
+                  onclick="setFocusRange(${f.range[0]}, ${f.range[1]}, '${escAttr(layer.level + ' · ' + f.name + ': ' + f.val)}')">
+                  <span>${esc(f.name)}</span>
+                  <span class="field-val mono">${esc(f.val)}</span>
+                </div>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+        ${childHtml ? `<div class="cascade-branch">${childHtml}</div>` : ''}
+      `;
+      return idx === 0 ? `<div class="cascade-root">${nodeHtml}</div>` : nodeHtml;
+    }
+
+    function renderCascadingStack(pkt, container) {
+      const byteList = pkt.bytes.trim().split(/\s+/);
+      const stackPath = pkt.layers.map(l => l.level).join(' › ');
+      const cascadeTree = buildCascadeHtml(pkt, pkt.layers, 0);
+
+      const hexRows = [];
+      for (let off = 0; off < byteList.length; off += 16) {
+        const addr = off.toString(16).padStart(4, '0');
+        let bHtml = '', aHtml = '';
+        for (let j = 0; j < 16; j++) {
+          const idx = off + j;
+          if (idx < byteList.length) {
+            const hex = byteList[idx];
+            const code = parseInt(hex, 16);
+            const ch = (code >= 32 && code <= 126) ? esc(String.fromCharCode(code)) : '.';
+            bHtml += `<span class="hex-byte" data-idx="${idx}" onmouseenter="hoverHex(${idx})">${hex}</span>`;
+            aHtml += `<span class="hex-char" data-idx="${idx}">${ch}</span>`;
+          } else {
+            bHtml += `<span class="hex-byte" style="visibility:hidden">00</span>`;
+            aHtml += `<span class="hex-char"> </span>`;
+          }
+        }
+        hexRows.push(`<div class="hex-row"><span class="hex-addr">${addr}</span><div class="hex-bytes">${bHtml}</div><div class="hex-ascii">${aHtml}</div></div>`);
+      }
+
+      container.innerHTML = `
+        <div class="drawer-scroll">
+          <div class="stack-toolbar mono">
+            <span>${stackPath}</span>
+            <div class="depth-pills">
+              <button class="depth-pill ${state.layerExpandDepth===1?'active':''}" onclick="setLayerDepth(1)">Top</button>
+              <button class="depth-pill ${state.layerExpandDepth===2?'active':''}" onclick="setLayerDepth(2)">L7–L4</button>
+              <button class="depth-pill ${state.layerExpandDepth===5?'active':''}" onclick="setLayerDepth(5)">All</button>
+            </div>
+          </div>
+          <div class="cascade-wrap">${cascadeTree}</div>
+        </div>
+        <div class="hex-dock">
+          <div class="hex-bar mono">
+            <span class="hex-focus-text" id="hexFocusText">Hex (${byteList.length} B)</span>
+            <span id="hexOffsetSpan"></span>
+          </div>
+          <div class="hex-grid mono">${hexRows.join('')}</div>
+        </div>
+      `;
+      applyHexFocusDOM();
+    }
+
+    function applyDepthToPacket(pkt) {
+      if (!pkt) return;
+      pkt.layers.forEach((l, idx) => {
+        const key = `${pkt.id}:${l.id}`;
+        if (idx < state.layerExpandDepth) state.openLayers.add(key);
+        else state.openLayers.delete(key);
+      });
+    }
+    function setLayerDepth(d) { state.layerExpandDepth = d; applyDepthToPacket(findPacket(currentChain(), state.selectedPacketId)); renderDrawer(); }
+    function setFocusRange(start, end, label) { state.focusedRange = [start, end]; state.focusedLabel = label; applyHexFocusDOM(); }
+    function applyHexFocusDOM() {
+      const r = state.focusedRange;
+      const focusEl = document.getElementById('hexFocusText');
+      const offEl = document.getElementById('hexOffsetSpan');
+      if (focusEl && r) {
+        focusEl.textContent = state.focusedLabel;
+        offEl.textContent = `0x${r[0].toString(16).padStart(2,'0')}..0x${r[1].toString(16).padStart(2,'0')}`;
+      }
+      document.querySelectorAll('#drawerBody .hex-byte, #drawerBody .hex-char').forEach(el => {
+        const i = Number(el.dataset.idx);
+        el.classList.toggle('focused', Boolean(r && i >= r[0] && i < r[1]));
+      });
+      document.querySelectorAll('#drawerBody .field-row, #drawerBody .layer-head').forEach(el => {
+        const s = Number(el.dataset.start), e = Number(el.dataset.end);
+        el.classList.toggle('active-field', Boolean(r && s === r[0] && e === r[1]));
+      });
+    }
+    function hoverHex(idx) {
+      const pkt = findPacket(currentChain(), state.selectedPacketId);
+      if (!pkt) return;
+      for (let i = 0; i < pkt.layers.length - 1; i++) {
+        const l = pkt.layers[i];
+        for (const f of l.fields) {
+          if (idx >= f.range[0] && idx < f.range[1]) { setFocusRange(f.range[0], f.range[1], `${l.level} · ${f.name}: ${f.val}`); return; }
+        }
+        if (idx >= l.range[0] && idx < l.range[1]) { setFocusRange(l.range[0], l.range[1], `${l.level} · ${l.title}`); return; }
+      }
+    }
+
+    // ---------- Pure Pin-to-Top (Decoupled from AI!) ----------
+    function togglePinTop(flowId, ev) {
+      if (ev) ev.stopPropagation();
+      const c = state.chains.find(x => x.id === flowId);
+      if (!c) return;
+      if (state.pinnedFlows.has(flowId)) {
+        state.pinnedFlows.delete(flowId);
+        showToast(`Unpinned ${c.title}`);
+      } else {
+        state.pinnedFlows.add(flowId);
+        showToast(`Pinned ${c.title} to top`);
+      }
+      renderLeft();
+    }
+
+    // ---------- AI Context Attachment (Left Sparkle Button or Right-Click Menu) ----------
+    function toggleAttachFlowToAi(flowId, ev) {
+      if (ev) ev.stopPropagation();
+      const c = state.chains.find(x => x.id === flowId);
+      if (!c) return;
+      const key = `flow:${flowId}`;
+      const idx = state.aiAttached.findIndex(x => x.key === key);
+      if (idx >= 0) {
+        state.aiAttached.splice(idx, 1);
+        showToast(`Removed ${c.title} from AI context`);
+      } else {
+        state.aiAttached.push({ type: 'flow', key, flowId, label: `${c.title}${c.flagText ? ' (' + c.flagText + ')' : ''}` });
+        state.aiOpen = true;
+        state.aiScope = 'attached';
+        showToast(`Added ${c.title} to AI context`);
+      }
+      renderLeft();
+      renderAiPane();
+    }
+
+    function toggleAttachPacketToAi(chain, pkt) {
+      const key = `pkt:${chain.id}:${pkt.id}`;
+      const idx = state.aiAttached.findIndex(x => x.key === key);
+      if (idx >= 0) {
+        state.aiAttached.splice(idx, 1);
+        showToast(`Removed #${pkt.no} from AI context`);
+      } else {
+        state.aiAttached.push({ type: 'packet', key, flowId: chain.id, pktId: pkt.id, label: `${chain.title} #${pkt.no}` });
+        state.aiOpen = true;
+        state.aiScope = 'attached';
+        showToast(`Added #${pkt.no} to AI context`);
+      }
+      renderAiPane();
+    }
+
+    function addCurrentPacketToAi() {
+      const c = currentChain();
+      const p = findPacket(c, state.selectedPacketId);
+      if (c && p) toggleAttachPacketToAi(c, p);
+    }
+
+    function removeAttached(idx) {
+      state.aiAttached.splice(idx, 1);
+      renderLeft();
+      renderAiPane();
+    }
+
+    // ---------- AI Assistant ----------
+    function toggleAiPane() { state.aiOpen = !state.aiOpen; renderAiPane(); }
+    function setAiScope(scope) { state.aiScope = scope; renderAiPane(); }
+    function setAiEngine(val) { state.aiEngine = val; showToast(`Switched AI engine to ${val}`); }
+
+    function renderAiPane() {
+      const pane = document.getElementById('aiPane');
+      const resizer = document.getElementById('resizerAi');
+      const btn = document.getElementById('aiToggleBtn');
+      pane.classList.toggle('closed', !state.aiOpen);
+      resizer.style.display = state.aiOpen ? 'block' : 'none';
+      btn.classList.toggle('active', state.aiOpen);
+      if (!state.aiOpen) return;
+
+      document.getElementById('attCountSpan').textContent = state.aiAttached.length;
+      document.getElementById('scopeFlowBtn').classList.toggle('active', state.aiScope === 'flow');
+      document.getElementById('scopeAttachedBtn').classList.toggle('active', state.aiScope === 'attached');
+      document.getElementById('scopeAllBtn').classList.toggle('active', state.aiScope === 'all');
+      document.getElementById('aiEngineSelect').value = state.aiEngine;
+
+      const chain = currentChain();
+      const pkt = findPacket(chain, state.selectedPacketId);
+      const pillsEl = document.getElementById('aiContextPills');
+      const promptsEl = document.getElementById('aiPrompts');
+
+      if (state.aiScope === 'flow') {
+        const flowPill = chain ? `<span class="ctx-pill auto">@flow: ${esc(chain.title)}</span>` : '';
+        const pktPill = pkt ? `<span class="ctx-pill auto">@pkt: #${pkt.no}</span>` : '';
+        pillsEl.innerHTML = flowPill + pktPill;
+        promptsEl.innerHTML = `
+          <button class="ai-prompt-btn" onclick="askAi('Explain failure root cause')">Explain failure</button>
+          <button class="ai-prompt-btn" onclick="askAi('Break down stage latency')">Latency</button>
+          <button class="ai-prompt-btn" onclick="askAi('Inspect L7→L1 stack')">Inspect L7→L1</button>
+        `;
+      } else if (state.aiScope === 'attached') {
+        const html = state.aiAttached.map((it, idx) => `
+          <span class="ctx-pill">
+            <span>@${it.type === 'packet' ? 'pkt' : 'flow'}: ${esc(it.label)}</span>
+            <button class="ctx-pill-x" onclick="removeAttached(${idx})">✕</button>
+          </span>
+        `).join('');
+        pillsEl.innerHTML = html || '<span style="font-size:10.5px;color:var(--text-muted);">Right-click any flow or packet → Add to AI Context</span>';
+        promptsEl.innerHTML = `
+          <button class="ai-prompt-btn" onclick="askAi('Compare attached items for shared root cause')">Compare attached</button>
+          <button class="ai-prompt-btn" onclick="askAi('Diff handshakes across attached flows')">Diff handshakes</button>
+        `;
+      } else {
+        const filtered = getFilteredChains();
+        const errCnt = filtered.filter(c => c.severity === 'err').length;
+        pillsEl.innerHTML = `<span class="ctx-pill auto">@capture: ${filtered.length} flows (${errCnt} err) · MCP on-demand</span>`;
+        promptsEl.innerHTML = `
+          <button class="ai-prompt-btn" onclick="askAi('Summarize all failed flows in capture')">Summarize errors</button>
+          <button class="ai-prompt-btn" onclick="askAi('Find slowest bottlenecks')">Bottlenecks</button>
+        `;
+      }
+
+      const list = document.getElementById('aiMessages');
+      list.innerHTML = state.aiMessages.map(m => `
+        <div class="ai-msg ${m.role}">
+          <div class="ai-msg-role mono">
+            <span>${m.role === 'user' ? 'You' : esc(m.engine || 'Wirefin AI')}</span>
+            ${m.scope ? `<span>${esc(m.scope)}</span>` : ''}
+          </div>
+          ${m.trace ? `<div class="ai-tool-trace mono">▸ ${esc(m.trace)}</div>` : ''}
+          <div class="ai-bubble">${esc(m.text)}${m.cmd ? `<div class="ai-code-inline mono">$ ${esc(m.cmd)}</div>` : ''}</div>
+        </div>
+      `).join('');
+      list.scrollTop = list.scrollHeight;
+    }
+
+    function askAi(prompt) {
+      if (!state.aiOpen) state.aiOpen = true;
+      const chain = currentChain();
+      const pkt = findPacket(chain, state.selectedPacketId);
+      const scopeTag = state.aiScope === 'flow' ? 'Current' : (state.aiScope === 'attached' ? `Attached (${state.aiAttached.length})` : 'All Flows');
+      const engineLabel = document.querySelector(`#aiEngineSelect option[value="${state.aiEngine}"]`)?.textContent || state.aiEngine;
+
+      state.aiMessages.push({ role: 'user', text: prompt, scope: scopeTag });
+
+      const isCli = state.aiEngine.startsWith('cli:');
+      const cliPrefix = isCli ? `${state.aiEngine.split(':')[1]} --mcp wirefin → ` : '';
+      let reply = '', trace = '', cmd = '';
+
+      if (state.aiScope === 'all') {
+        const all = getFilteredChains();
+        const errs = all.filter(c => c.severity === 'err');
+        trace = `${cliPrefix}mcp.list_flows(${all.length}) → mcp.filter(severity=err)`;
+        reply = `Global capture scan (${all.length} flows, ${errs.length} interrupted):\n` +
+          errs.map(c => `• [${c.flagText}] ${c.title} (${c.process ? c.process.name : c.dst}) — ${c.stages[c.stages.length - 1].breakText}`).join('\n');
+      } else if (state.aiScope === 'attached') {
+        const attFlows = state.aiAttached.map(it => state.chains.find(c => c.id === it.flowId)).filter(Boolean);
+        trace = `${cliPrefix}mcp.compare_items([${state.aiAttached.map(x => x.key).join(', ')}])`;
+        reply = attFlows.length
+          ? `Attached context analysis (${state.aiAttached.length} items):\n` + attFlows.map(f => `• ${f.title} [${f.flagText || 'OK'} · ${fmtMs(f.totalMs)}]: ${f.aiSummary}`).join('\n\n')
+          : 'No items attached yet. Right-click any flow or packet → "Add to AI Context".';
+      } else {
+        trace = `${cliPrefix}mcp.get_flow("${chain?.id}")${pkt ? ` + get_packet(#${pkt.no})` : ''}`;
+        if (!chain) reply = 'Select a flow on the left.';
+        else if (prompt.toLowerCase().includes('latency')) {
+          reply = `Stage latency (${fmtMs(chain.totalMs)}):\n` + chain.stages.map(s => `• ${s.name}: ${fmtMs(s.durMs)} (${s.note})`).join('\n');
+        } else if (prompt.toLowerCase().includes('l7')) {
+          reply = pkt
+            ? `Packet #${pkt.no} L7 → L1:\n` + pkt.layers.map(l => `${l.level} ${l.title} [${l.range[0]}..${l.range[1]}]`).join('\n')
+            : 'Click any packet row in the center timeline to inspect its L7→L1 stack.';
+        } else {
+          reply = chain.aiSummary;
+          if (chain.protocol === 'DNS') cmd = `dig @192.168.1.1 ${chain.service} +time=2`;
+          else if (chain.flagText === 'RST') cmd = `nc -zv ${chain.dst.replace(':', ' ')}`;
+          else if (chain.flagText === 'ALERT 40') cmd = `openssl s_client -connect ${chain.dst} -servername ${chain.service}`;
+        }
+      }
+
+      state.aiMessages.push({ role: 'assistant', engine: engineLabel, text: reply, trace, cmd });
+      renderAiPane();
+    }
+
+    function sendAiInput() { const el = document.getElementById('aiInput'); const v = el.value.trim(); if (!v) return; el.value = ''; askAi(v); }
+    function onAiKeydown(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendAiInput(); } }
+    function clearAiChat() { state.aiMessages = [{ role: 'assistant', text: 'Conversation cleared.' }]; renderAiPane(); }
+
+    // ---------- Settings Modal ----------
+    function openSettings(sec) { openModal('settingsModal'); renderSettings(sec || 'general'); }
+
+    function renderSettings(sec) {
+      document.querySelectorAll('#settingsNav .snav-btn').forEach(b => b.classList.toggle('active', b.dataset.sec === sec));
+      const el = document.getElementById('settingsContent');
+
+      if (sec === 'ai') {
+        const cliAgents = [
+          { id: 'claude', name: 'Claude Code', bin: 'claude', status: 'detected' },
+          { id: 'codex', name: 'Codex CLI', bin: 'codex', status: 'detected' },
+          { id: 'gemini', name: 'Gemini CLI', bin: 'gemini', status: 'detected' },
+          { id: 'opencode', name: 'OpenCode / Custom', bin: 'opencode', status: 'manual' }
+        ];
+        const apiProviders = [
+          { id: 'anthropic', name: 'Anthropic (Claude)', model: 'claude-sonnet-4-6' },
+          { id: 'openai', name: 'OpenAI (GPT / o-series)', model: 'gpt-5.2' },
+          { id: 'gemini', name: 'Google Gemini', model: 'gemini-2.5-pro' },
+          { id: 'deepseek', name: 'DeepSeek', model: 'deepseek-reasoner' },
+          { id: 'qwen', name: 'Qwen / DashScope', model: 'qwen3-coder-plus' },
+          { id: 'kimi', name: 'Moonshot / Kimi', model: 'kimi-k2' },
+          { id: 'openrouter', name: 'OpenRouter / Custom', model: 'openai-compatible' },
+          { id: 'ollama', name: 'Ollama / LM Studio', model: 'local offline' }
+        ];
+        el.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <div class="seg">
+              <button class="seg-btn ${state.aiSettingsMode==='cli'?'active':''}" onclick="state.aiSettingsMode='cli'; renderSettings('ai')">Agent CLI (Zero API Key)</button>
+              <button class="seg-btn ${state.aiSettingsMode==='api'?'active':''}" onclick="state.aiSettingsMode='api'; renderSettings('ai')">LLM API &amp; Local</button>
+            </div>
+            <span class="mono" style="font-size:10.5px;color:var(--ok);">Secret Redaction: ON</span>
+          </div>
+          ${state.aiSettingsMode === 'cli' ? `
+            <div class="setting-section-title">Local Agent CLIs (auto-attach Wirefin MCP)</div>
+            <div class="provider-grid">
+              ${cliAgents.map(a => `
+                <button class="provider-card ${state.selectedCliAgent===a.id?'active':''}" onclick="state.selectedCliAgent='${a.id}'; state.aiEngine='cli:${a.id}'; renderSettings('ai'); renderAiPane()">
+                  <div><div style="font-weight:600;">${a.name}</div><div class="mono" style="font-size:10.5px;color:var(--text-muted);">${a.bin}</div></div>
+                  <span class="mono" style="font-size:10px;color:${a.status==='detected'?'var(--ok)':'var(--text-muted)'};">${a.status}</span>
+                </button>
+              `).join('')}
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-label">Binary Path &amp; Flags</div><div class="setting-sub">Spawned with --mcp-config pointing to wirefin-mcp</div></div>
+              <input class="setting-input mono" value="${state.selectedCliAgent} -p --mcp-config wirefin" />
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-label">Workspace Code Access</div><div class="setting-sub">Allow CLI agent to correlate packets with local repo</div></div>
+              <input class="setting-input mono" placeholder="/path/to/your/backend-repo" />
+            </div>
+          ` : `
+            <div class="setting-section-title">Cloud &amp; Local Providers</div>
+            <div class="provider-grid">
+              ${apiProviders.map(p => `
+                <button class="provider-card ${state.selectedApiProvider===p.id?'active':''}" onclick="state.selectedApiProvider='${p.id}'; renderSettings('ai')">
+                  <div><div style="font-weight:600;">${p.name}</div><div class="mono" style="font-size:10.5px;color:var(--text-muted);">${p.model}</div></div>
+                </button>
+              `).join('')}
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-label">Base URL</div><div class="setting-sub">Supports OpenAI-compatible proxies &amp; Ollama</div></div>
+              <input class="setting-input mono" value="${state.selectedApiProvider==='ollama'?'http://127.0.0.1:11434/v1':'https://api.' + state.selectedApiProvider + '.com/v1'}" />
+            </div>
+            <div class="setting-row">
+              <div><div class="setting-label">API Key</div><div class="setting-sub">Stored in OS Keychain / Credential Manager</div></div>
+              <input class="setting-input mono" type="password" value="${state.selectedApiProvider==='ollama'?'':'sk-••••••••••••'}" placeholder="${state.selectedApiProvider==='ollama'?'Not required':'Enter key'}" />
+            </div>
+          `}
+        `;
+      } else if (sec === 'mcp') {
+        const mcpCfg = JSON.stringify({ mcpServers: { wirefin: { command: "wirefin", args: ["mcp", "--stdio"] } } }, null, 2);
+        el.innerHTML = `
+          <div class="setting-row">
+            <div><div class="setting-label">Headless Standalone Mode (No GUI Required)</div><div class="setting-sub">wirefin mcp runs directly via stdio to analyze .pcap/.pcapng or bounded live capture</div></div>
+            <span class="mono" style="color:var(--ok);">Ready</span>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">GUI Live Bridge (Auto-detect)</div><div class="setting-sub">When desktop app is open, wirefin mcp attaches to live GUI session via IPC socket</div></div>
+            <span class="mono" style="color:var(--ok);">Auto</span>
+          </div>
+          <div class="setting-section-title">Claude Code / Cursor / Codex MCP Config</div>
+          <pre class="code-box mono">${esc(mcpCfg)}</pre>
+          <div style="display:flex;justify-content:flex-end;">
+            <button class="btn" onclick="copyText(${JSON.stringify(mcpCfg)}, 'Copied MCP JSON config')">Copy MCP Config</button>
+          </div>
+        `;
+      } else if (sec === 'general') {
+        el.innerHTML = `
+          <div class="setting-row">
+            <div><div class="setting-label">Appearance</div><div class="setting-sub">Dark / Light theme</div></div>
+            <button class="btn" onclick="toggleTheme()">Toggle Theme</button>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">Timestamp Format</div><div class="setting-sub">Relative (+ms) or Wall Clock</div></div>
+            <select class="setting-input" onchange="state.timeMode=this.value; renderCenter()">
+              <option value="relative" ${state.timeMode==='relative'?'selected':''}>Relative (+ms)</option>
+              <option value="absolute" ${state.timeMode==='absolute'?'selected':''}>Absolute (HH:mm:ss.SSS)</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">TCP/IP Layer Stack</div><div class="setting-sub">Default packet dissection orientation</div></div>
+            <select class="setting-input"><option selected>Top-Down Cascading (L7 → L1)</option><option>Bottom-Up (L1 → L7)</option></select>
+          </div>
+        `;
+      } else if (sec === 'capture') {
+        el.innerHTML = `
+          <div class="setting-row">
+            <div><div class="setting-label">Capture Interface</div><div class="setting-sub">macOS BPF / Windows Npcap</div></div>
+            <select class="setting-input mono"><option>en0 (Wi-Fi)</option><option>lo0 (Loopback)</option><option>any</option></select>
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">BPF Filter</div><div class="setting-sub">Kernel-level capture filter</div></div>
+            <input class="setting-input mono" value="not port 5353" />
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">Process Attribution</div><div class="setting-sub">libproc (macOS) / IPHelper (Windows)</div></div>
+            <span class="mono" style="color:var(--ok);">Enabled</span>
+          </div>
+        `;
+      } else if (sec === 'protocols') {
+        el.innerHTML = `
+          <div class="setting-row">
+            <div><div class="setting-label">TLS Keylog (SSLKEYLOGFILE)</div><div class="setting-sub">Passive TLS 1.2 / 1.3 decryption</div></div>
+            <input class="setting-input mono" placeholder="/tmp/sslkeys.log" />
+          </div>
+          <div class="setting-row">
+            <div><div class="setting-label">TCP Stream Reassembly</div><div class="setting-sub">Auto-pair HTTP/1.1, HTTP/2, DNS exchanges</div></div>
+            <span class="mono" style="color:var(--ok);">Enabled</span>
+          </div>
+        `;
+      } else {
+        el.innerHTML = `
+          <div class="kv-list mono">
+            <div class="kv-row"><div class="kv-k">Right-click</div><div class="kv-v">Flow / Packet context actions (Add to AI, Copy cURL, Hide Host...)</div></div>
+            <div class="kv-row"><div class="kv-k">P</div><div class="kv-v">Pin / Unpin selected flow to top</div></div>
+            <div class="kv-row"><div class="kv-k">/</div><div class="kv-v">Focus filter</div></div>
+            <div class="kv-row"><div class="kv-k">A / ⌘K</div><div class="kv-v">Toggle AI Assistant</div></div>
+            <div class="kv-row"><div class="kv-k">⌘ ,</div><div class="kv-v">Settings</div></div>
+            <div class="kv-row"><div class="kv-k">Esc</div><div class="kv-v">Close menu / drawer / modal</div></div>
+          </div>
+        `;
+      }
+    }
+
+    // ---------- Actions ----------
+    function selectChain(id) { state.selectedChainId = id; state.selectedPacketId = null; state.focusedRange = null; renderAll(); }
+    function selectPacket(pktId) {
+      state.selectedPacketId = pktId; state.focusedRange = null;
+      applyDepthToPacket(findPacket(currentChain(), pktId));
+      renderCenter(); renderDrawer(); renderAiPane();
+    }
+    function closeDrawer() { state.selectedPacketId = null; renderCenter(); renderDrawer(); renderAiPane(); }
+    function setDrawerTab(tab) { state.drawerTab = tab; renderDrawer(); }
+    function toggleLayer(key) { state.openLayers.has(key) ? state.openLayers.delete(key) : state.openLayers.add(key); renderDrawer(); }
+    function toggleStage(id) { state.collapsedStages.has(id) ? state.collapsedStages.delete(id) : state.collapsedStages.add(id); renderCenter(); }
+    function toggleAllStages() {
+      const c = currentChain(); if (!c) return;
+      const allOpen = c.stages.every(s => !state.collapsedStages.has(s.id));
+      for (const s of c.stages) allOpen ? state.collapsedStages.add(s.id) : state.collapsedStages.delete(s.id);
+      renderCenter();
+    }
+    function toggleTimeMode() {
+      state.timeMode = state.timeMode === 'relative' ? 'absolute' : 'relative';
+      document.getElementById('menuTimeModeLabel').textContent = state.timeMode === 'relative' ? 'Relative' : 'Absolute';
+      renderCenter();
+    }
+    function setOrder(o) { state.order = o; renderLeft(); }
+    function setAppFilter(v) { state.appFilter = v; renderAll(); }
+    function setTabFilter(t) { state.tabFilter = t; renderAll(); }
+    function onSearch(v) { state.search = v; renderAll(); }
+
+    function setSourceMode(mode) {
+      state.sourceMode = mode;
+      document.getElementById('modeLiveBtn').classList.toggle('active', mode === 'live');
+      document.getElementById('modePcapBtn').classList.toggle('active', mode === 'pcap');
+      state.appFilter = 'ALL'; state.selectedPacketId = null; state.excludedHosts.clear();
+      state.chains = mode === 'live' ? structuredClone(BASE_CHAINS) : BASE_CHAINS.map(c => ({ ...structuredClone(c), process: null }));
+      state.selectedChainId = state.chains[0].id;
+      updateCaptureUI(); renderAll();
+    }
+    function toggleCapture() {
+      if (state.sourceMode !== 'live') { setSourceMode('live'); state.capturing = true; }
+      else state.capturing = !state.capturing;
+      updateCaptureUI();
+    }
+    function updateCaptureUI() {
+      const on = state.sourceMode === 'live' && state.capturing;
+      document.getElementById('captureDot').classList.toggle('paused', !on);
+      document.getElementById('captureText').textContent = on ? 'Capturing' : 'Start';
+    }
+    function toggleTheme() {
+      const html = document.documentElement;
+      html.setAttribute('data-theme', html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+    }
+    function openModal(id) { document.getElementById(id).classList.add('open'); }
+    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+    function loadSample(m) { closeModal('pcapModal'); setSourceMode(m); }
+    function updateStatusBar() {
+      const list = getFilteredChains();
+      const pkts = list.reduce((a, c) => a + c.txCount + c.rxCount, 0);
+      document.getElementById('sbCounts').textContent = `${list.length} flows · ${pkts} packets`;
+    }
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg; el.classList.add('show');
+      clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+    }
+
+    // ---------- Keyboard ----------
+    document.addEventListener('keydown', (e) => {
+      const tag = document.activeElement ? document.activeElement.tagName : '';
+      const inInput = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); toggleAiPane(); return; }
+      if ((e.metaKey || e.ctrlKey) && e.key === ',') { e.preventDefault(); openSettings('general'); return; }
+      if (e.key === '/' && !inInput) { e.preventDefault(); document.getElementById('searchInput').focus(); return; }
+      if (e.key === 'Escape') {
+        closeMenus();
+        closeCtxMenu();
+        const modals = document.querySelectorAll('.modal-backdrop.open');
+        if (modals.length) modals.forEach(m => m.classList.remove('open'));
+        else if (state.selectedPacketId) closeDrawer();
+        else if (state.aiOpen) toggleAiPane();
+        else if (inInput) document.activeElement.blur();
+        return;
+      }
+      if (inInput) return;
+      if (e.key === 't' || e.key === 'T') toggleTheme();
+      else if (e.key === 'a' || e.key === 'A') toggleAiPane();
+      else if ((e.key === 'p' || e.key === 'P') && state.selectedChainId) togglePinTop(state.selectedChainId);
+      else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const list = getFilteredChains();
+        const idx = list.findIndex(c => c.id === state.selectedChainId);
+        if (idx === -1) return;
+        const next = e.key === 'ArrowDown' ? Math.min(list.length - 1, idx + 1) : Math.max(0, idx - 1);
+        if (next !== idx) selectChain(list[next].id);
+      }
+    });
+
+    // ---------- Resizers ----------
+    function setupResizer(handleId, targetId, isLeft) {
+      const handle = document.getElementById(handleId);
+      const target = document.getElementById(targetId);
+      let sx = 0, sw = 0;
+      handle.addEventListener('mousedown', (e) => {
+        sx = e.clientX; sw = target.getBoundingClientRect().width;
+        handle.classList.add('dragging');
+        const onMove = (ev) => { target.style.width = Math.max(220, Math.min(600, isLeft ? sw + (ev.clientX - sx) : sw - (ev.clientX - sx))) + 'px'; };
+        const onUp = () => { handle.classList.remove('dragging'); window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+        window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
+      });
+    }
+    setupResizer('resizerLeft', 'leftPane', true);
+    setupResizer('resizerPacket', 'packetDrawer', false);
+    setupResizer('resizerAi', 'aiPane', false);
+
+    renderAll();
+  </script>
+</body>
+</html>

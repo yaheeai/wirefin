@@ -1,0 +1,23 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local secrets / env / capture dumps
+.env
+.env.*
+*.pcap
+*.pcapng
+!fixtures/*.pcapng
+*.keylog
+sslkeys.log
