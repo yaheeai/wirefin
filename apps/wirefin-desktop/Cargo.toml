@@ -1,0 +1,17 @@
+[package]
+name = "wirefin-desktop"
+description = "Wirefin 原生桌面端（GPUI）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wirefin-desktop"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true

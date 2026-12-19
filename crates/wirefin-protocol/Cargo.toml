@@ -1,0 +1,12 @@
+[package]
+name = "wirefin-protocol"
+description = "Wirefin 的 L1-L7 协议解析器"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

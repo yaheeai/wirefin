@@ -1,0 +1,12 @@
+[package]
+name = "wirefin-ai"
+description = "Wirefin 的 LLM / Agent CLI 适配与脱敏"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

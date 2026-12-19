@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/wirefin-core",
+    "crates/wirefin-protocol",
+    "crates/wirefin-analyzer",
+    "crates/wirefin-capture",
+    "crates/wirefin-ai",
+    "crates/wirefin-mcp",
+    "apps/wirefin-cli",
+    "apps/wirefin-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.100"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
