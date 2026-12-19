@@ -8144,6 +8144,9 @@ dependencies = [
 [[package]]
 name = "wirefin-ai"
 version = "0.1.0"
+dependencies = [
+ "wirefin-core",
+]
 
 [[package]]
 name = "wirefin-analyzer"
@@ -8156,6 +8159,9 @@ dependencies = [
 [[package]]
 name = "wirefin-capture"
 version = "0.1.0"
+dependencies = [
+ "wirefin-core",
+]
 
 [[package]]
 name = "wirefin-cli"
@@ -8163,6 +8169,8 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "wirefin-analyzer",
+ "wirefin-capture",
+ "wirefin-mcp",
 ]
 
 [[package]]
@@ -8181,6 +8189,11 @@ dependencies = [
 [[package]]
 name = "wirefin-mcp"
 version = "0.1.0"
+dependencies = [
+ "wirefin-ai",
+ "wirefin-analyzer",
+ "wirefin-core",
+]
 
 [[package]]
 name = "wirefin-protocol"

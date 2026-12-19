@@ -6,8 +6,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+# Only wirefin-capture talks directly to OS capture libraries (libpcap / Npcap).
+unsafe_code = "allow"
 
 [dependencies]
 wirefin-core = { path = "../wirefin-core" }

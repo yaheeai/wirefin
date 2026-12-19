@@ -16,4 +16,5 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 wirefin-analyzer = { path = "../../crates/wirefin-analyzer" }
+wirefin-capture = { path = "../../crates/wirefin-capture" }
 wirefin-mcp = { path = "../../crates/wirefin-mcp" }

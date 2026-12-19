@@ -1,9 +1,17 @@
-//! Cross-platform packet capture abstraction, replay source, and UI batch coalescing.
+//! Cross-platform packet capture abstraction, native live backends, replay source, and batch coalescing.
 
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod platform;
+#[cfg(target_os = "macos")]
+pub mod proc_macos;
 pub mod replay;
 pub mod source;
 
+#[cfg(target_os = "macos")]
+pub use macos::{LibpcapSource, list_live_interfaces};
+#[cfg(target_os = "macos")]
+pub use proc_macos::ProcessIndex;
 pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
 pub use replay::ReplaySource;
 pub use source::{
@@ -84,5 +92,41 @@ mod tests {
             assert!(state.hint().is_some());
         }
         assert!(!default_interfaces().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn libpcap_lists_interfaces_or_reports_error_cleanly() {
+        match list_live_interfaces() {
+            Ok(ifaces) => {
+                // On macOS lo0/en0 usually appear unless sandbox hides BPF devices.
+                for i in &ifaces {
+                    assert!(!i.name.is_empty());
+                }
+            }
+            Err(err) => {
+                assert!(!err.to_string().is_empty());
+            }
+        }
+        let src = LibpcapSource::new(CaptureConfig::default());
+        assert_eq!(src.status(), &CaptureStatus::Idle);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn libproc_resolves_bound_udp_socket_to_current_pid() {
+        let sock = match std::net::UdpSocket::bind("127.0.0.1:0") {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("bind ephemeral udp port: {err}"),
+        };
+        let port = sock.local_addr().expect("local addr").port();
+        let mut idx = ProcessIndex::default();
+        idx.refresh();
+        let hit = idx
+            .lookup(17, port, 53)
+            .expect("libproc should attribute bound UDP socket to current process");
+        assert_eq!(hit.pid, std::process::id());
+        assert!(!hit.name.is_empty());
     }
 }

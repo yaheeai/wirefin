@@ -44,14 +44,21 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             let id = FlowId(next_flow_id);
             next_flow_id += 1;
             order.push(canonical);
+            let is_syn_only = parsed.tcp_flags.is_some_and(|f| f.syn() && !f.ack());
+            // Mid-stream captures may start on a server reply; prefer the lower port as server.
+            let (client, server) = if !is_syn_only && src.port < dst.port {
+                (dst, src)
+            } else {
+                (src, dst)
+            };
             FlowBuilder {
                 id,
                 key: FlowKey {
                     proto,
-                    client: src,
-                    server: dst,
+                    client,
+                    server,
                 },
-                client: src,
+                client,
                 packets: Vec::new(),
                 process: None,
             }
@@ -247,8 +254,12 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                         timestamp_ns: ts,
                         rel_ns: pkt.decoded.rel_ns,
                     });
+                    StageKind::TlsHandshake
+                } else if pkt.decoded.summary.starts_with("TLS Application Data") {
+                    StageKind::DataTransfer
+                } else {
+                    StageKind::TlsHandshake
                 }
-                StageKind::TlsHandshake
             } else if pkt.app_proto == AppProto::Http1 {
                 if pkt.l7_meta.http_method.is_some() {
                     http_index += 1;

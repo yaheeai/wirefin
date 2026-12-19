@@ -1,0 +1,357 @@
+//! Native macOS `libpcap` live packet capture backend (no external `tcpdump` subprocess).
+
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint};
+use std::ptr;
+use std::sync::Arc;
+
+use wirefin_core::{CoreError, LinkType, PacketId, RawPacket};
+
+use crate::platform::{InterfaceInfo, check_capture_permission};
+use crate::proc_macos::ProcessIndex;
+use crate::source::{CaptureConfig, CaptureStatus, PacketSource};
+
+const PCAP_ERRBUF_SIZE: usize = 256;
+const PCAP_IF_LOOPBACK: c_uint = 0x0000_0001;
+const PCAP_NETMASK_UNKNOWN: c_uint = 0xffff_ffff;
+const READ_TIMEOUT_MS: c_int = 50;
+
+#[repr(C)]
+struct PcapT {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PcapIf {
+    next: *mut PcapIf,
+    name: *mut c_char,
+    description: *mut c_char,
+    addresses: *mut std::ffi::c_void,
+    flags: c_uint,
+}
+
+#[repr(C)]
+struct TimeVal {
+    tv_sec: c_long,
+    tv_usec: c_int,
+}
+
+#[repr(C)]
+struct PcapPkthdr {
+    ts: TimeVal,
+    caplen: c_uint,
+    len: c_uint,
+}
+
+#[repr(C)]
+struct BpfProgram {
+    bf_len: c_uint,
+    bf_insns: *mut std::ffi::c_void,
+}
+
+#[link(name = "pcap")]
+unsafe extern "C" {
+    fn pcap_findalldevs(alldevsp: *mut *mut PcapIf, errbuf: *mut c_char) -> c_int;
+    fn pcap_freealldevs(alldevs: *mut PcapIf);
+    fn pcap_open_live(
+        device: *const c_char,
+        snaplen: c_int,
+        promisc: c_int,
+        to_ms: c_int,
+        errbuf: *mut c_char,
+    ) -> *mut PcapT;
+    fn pcap_setnonblock(p: *mut PcapT, nonblock: c_int, errbuf: *mut c_char) -> c_int;
+    fn pcap_datalink(p: *mut PcapT) -> c_int;
+    fn pcap_compile(
+        p: *mut PcapT,
+        fp: *mut BpfProgram,
+        str: *const c_char,
+        optimize: c_int,
+        netmask: c_uint,
+    ) -> c_int;
+    fn pcap_setfilter(p: *mut PcapT, fp: *mut BpfProgram) -> c_int;
+    fn pcap_freecode(fp: *mut BpfProgram);
+    fn pcap_next_ex(
+        p: *mut PcapT,
+        pkt_header: *mut *mut PcapPkthdr,
+        pkt_data: *mut *const c_uchar,
+    ) -> c_int;
+    fn pcap_geterr(p: *mut PcapT) -> *mut c_char;
+    fn pcap_close(p: *mut PcapT);
+}
+
+fn cstr_from_buf(buf: &[c_char]) -> String {
+    // SAFETY: `libpcap` writes a NUL-terminated error string into `errbuf`.
+    unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
+}
+
+/// Enumerates live capture interfaces directly via `libpcap::pcap_findalldevs`.
+pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
+    let mut alldevs: *mut PcapIf = ptr::null_mut();
+    let mut errbuf = [0 as c_char; PCAP_ERRBUF_SIZE];
+    // SAFETY: `alldevs` and `errbuf` are valid writable pointers owned by this function.
+    let rc = unsafe { pcap_findalldevs(&mut alldevs, errbuf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(CoreError::Io(std::io::Error::other(format!(
+            "pcap_findalldevs failed: {}",
+            cstr_from_buf(&errbuf)
+        ))));
+    }
+
+    let mut out = Vec::new();
+    let mut cur = alldevs;
+    // SAFETY: `pcap_findalldevs` returns a linked list valid until `pcap_freealldevs`.
+    unsafe {
+        while !cur.is_null() {
+            let dev = &*cur;
+            if !dev.name.is_null() {
+                let name = CStr::from_ptr(dev.name).to_string_lossy().into_owned();
+                let is_loopback = (dev.flags & PCAP_IF_LOOPBACK) != 0;
+                let desc = if !dev.description.is_null() {
+                    CStr::from_ptr(dev.description)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    String::new()
+                };
+                let label = if !desc.is_empty() {
+                    format!("{name} ({desc})")
+                } else if is_loopback {
+                    format!("{name} (Loopback)")
+                } else {
+                    name.clone()
+                };
+                out.push(InterfaceInfo {
+                    name,
+                    label,
+                    is_loopback,
+                });
+            }
+            cur = dev.next;
+        }
+        pcap_freealldevs(alldevs);
+    }
+    Ok(out)
+}
+
+/// Native macOS `libpcap` live packet source implementing [`PacketSource`].
+pub struct LibpcapSource {
+    config: CaptureConfig,
+    status: CaptureStatus,
+    handle: *mut PcapT,
+    link_type: LinkType,
+    next_id: u64,
+    proc_index: ProcessIndex,
+}
+
+// SAFETY: `pcap_t` is only accessed through `&mut self` (never shared across threads concurrently).
+unsafe impl Send for LibpcapSource {}
+
+impl LibpcapSource {
+    pub fn new(config: CaptureConfig) -> Self {
+        Self {
+            config,
+            status: CaptureStatus::Idle,
+            handle: ptr::null_mut(),
+            link_type: LinkType::Ethernet,
+            next_id: 1,
+            proc_index: ProcessIndex::default(),
+        }
+    }
+
+    pub fn config(&self) -> &CaptureConfig {
+        &self.config
+    }
+
+    pub fn link_type(&self) -> LinkType {
+        self.link_type
+    }
+
+    fn apply_bpf_filter(&mut self, filter: &str) -> Result<(), CoreError> {
+        let trimmed = filter.trim();
+        if trimmed.is_empty() || self.handle.is_null() {
+            return Ok(());
+        }
+        let c_filter = CString::new(trimmed).map_err(|_| {
+            CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "BPF filter contains NUL byte",
+            ))
+        })?;
+        let mut prog = BpfProgram {
+            bf_len: 0,
+            bf_insns: ptr::null_mut(),
+        };
+        // SAFETY: `self.handle` is an open `pcap_t`; `c_filter` is NUL-terminated.
+        unsafe {
+            if pcap_compile(self.handle, &mut prog, c_filter.as_ptr(), 1, PCAP_NETMASK_UNKNOWN) != 0
+            {
+                let msg = CStr::from_ptr(pcap_geterr(self.handle))
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid BPF filter '{trimmed}': {msg}"),
+                )));
+            }
+            let set_rc = pcap_setfilter(self.handle, &mut prog);
+            pcap_freecode(&mut prog);
+            if set_rc != 0 {
+                let msg = CStr::from_ptr(pcap_geterr(self.handle))
+                    .to_string_lossy()
+                    .into_owned();
+                return Err(CoreError::Io(std::io::Error::other(format!(
+                    "pcap_setfilter failed: {msg}"
+                ))));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PacketSource for LibpcapSource {
+    fn name(&self) -> &str {
+        &self.config.iface
+    }
+
+    fn start(&mut self) -> Result<(), CoreError> {
+        if !self.handle.is_null() {
+            self.status = CaptureStatus::Running;
+            return Ok(());
+        }
+
+        let c_iface = CString::new(self.config.iface.as_str()).map_err(|_| {
+            CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "interface name contains NUL byte",
+            ))
+        })?;
+        let mut errbuf = [0 as c_char; PCAP_ERRBUF_SIZE];
+        let snaplen = self.config.snaplen.min(i32::MAX as u32) as c_int;
+        let promisc = if self.config.promisc { 1 } else { 0 };
+
+        // SAFETY: `c_iface` is NUL-terminated and `errbuf` has `PCAP_ERRBUF_SIZE` bytes.
+        let handle = unsafe {
+            pcap_open_live(
+                c_iface.as_ptr(),
+                snaplen,
+                promisc,
+                READ_TIMEOUT_MS,
+                errbuf.as_mut_ptr(),
+            )
+        };
+        if handle.is_null() {
+            let msg = cstr_from_buf(&errbuf);
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("permission") || lower.contains("/dev/bpf") || lower.contains("denied")
+            {
+                let hint = check_capture_permission()
+                    .hint()
+                    .unwrap_or("Grant read access to /dev/bpf* (e.g. ChmodBPF) to capture without sudo.")
+                    .to_string();
+                self.status = CaptureStatus::PermissionRequired { hint: hint.clone() };
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{msg} ({hint})"),
+                )));
+            }
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "pcap_open_live({}) failed: {msg}",
+                self.config.iface
+            ))));
+        }
+
+        // SAFETY: `handle` was just returned non-null by `pcap_open_live`.
+        unsafe {
+            let _ = pcap_setnonblock(handle, 1, errbuf.as_mut_ptr());
+            let dlt = pcap_datalink(handle);
+            self.link_type = LinkType::from_dlt(dlt.max(0) as u32);
+        }
+        self.handle = handle;
+
+        if let Err(err) = self.apply_bpf_filter(&self.config.bpf_filter.clone()) {
+            self.stop();
+            return Err(err);
+        }
+
+        self.status = CaptureStatus::Running;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is valid and nulled out immediately after closing.
+            unsafe {
+                pcap_close(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+        self.status = CaptureStatus::Stopped;
+    }
+
+    fn status(&self) -> &CaptureStatus {
+        &self.status
+    }
+
+    fn poll_batch(&mut self, max_packets: usize) -> Vec<RawPacket> {
+        if self.handle.is_null() || self.status != CaptureStatus::Running || max_packets == 0 {
+            return Vec::new();
+        }
+
+        self.proc_index.refresh_if_stale();
+        let mut batch = Vec::new();
+        while batch.len() < max_packets {
+            let mut hdr_ptr: *mut PcapPkthdr = ptr::null_mut();
+            let mut data_ptr: *const c_uchar = ptr::null();
+            // SAFETY: `self.handle` is open in non-blocking mode.
+            let rc = unsafe { pcap_next_ex(self.handle, &mut hdr_ptr, &mut data_ptr) };
+            match rc {
+                1 => {
+                    if hdr_ptr.is_null() || data_ptr.is_null() {
+                        break;
+                    }
+                    // SAFETY: When `pcap_next_ex` returns 1, `hdr_ptr` and `data_ptr` are valid
+                    // for `caplen` bytes until the next `pcap_*` call.
+                    let (ts_ns, wire_len, bytes) = unsafe {
+                        let hdr = &*hdr_ptr;
+                        let sec = hdr.ts.tv_sec.max(0) as u64;
+                        let usec = hdr.ts.tv_usec.max(0) as u64;
+                        let ts_ns = sec
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(usec.saturating_mul(1_000));
+                        let caplen = hdr.caplen as usize;
+                        let slice = std::slice::from_raw_parts(data_ptr, caplen);
+                        (ts_ns, hdr.len, Arc::<[u8]>::from(slice))
+                    };
+                    let id = PacketId(self.next_id);
+                    self.next_id += 1;
+                    let process = self.proc_index.lookup_for_frame(&bytes, self.link_type);
+                    batch.push(RawPacket {
+                        id,
+                        timestamp_ns: ts_ns,
+                        link_type: self.link_type,
+                        wire_len,
+                        data: bytes,
+                        process,
+                        iface: Some(self.config.iface.clone()),
+                    });
+                }
+                0 => break, // No packet ready right now (non-blocking timeout).
+                -2 => {
+                    self.stop();
+                    break;
+                }
+                _ => {
+                    self.stop();
+                    break;
+                }
+            }
+        }
+        batch
+    }
+}
+
+impl Drop for LibpcapSource {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
