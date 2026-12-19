@@ -120,9 +120,13 @@ impl ProcessIndex {
                     continue;
                 }
                 if fport != 0 {
-                    exact.entry((proto, lport, fport)).or_insert_with(|| info.clone());
+                    exact
+                        .entry((proto, lport, fport))
+                        .or_insert_with(|| info.clone());
                 }
-                by_local.entry((proto, lport)).or_insert_with(|| info.clone());
+                by_local
+                    .entry((proto, lport))
+                    .or_insert_with(|| info.clone());
             }
         }
 
@@ -248,7 +252,10 @@ fn read_process_info(pid: c_int) -> Option<ProcessInfo> {
         )
     };
     let name = if n > 0 {
-        let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+        let end = name_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_buf.len());
         CStr::from_bytes_with_nul(&name_buf[..=end.min(name_buf.len() - 1)])
             .ok()
             .map(|c| c.to_string_lossy().into_owned())
@@ -267,7 +274,10 @@ fn read_process_info(pid: c_int) -> Option<ProcessInfo> {
         )
     };
     let exe_path = if pn > 0 {
-        let end = path_buf.iter().position(|&b| b == 0).unwrap_or(path_buf.len());
+        let end = path_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(path_buf.len());
         let s = String::from_utf8_lossy(&path_buf[..end]).into_owned();
         if s.is_empty() { None } else { Some(s) }
     } else {
@@ -354,4 +364,3 @@ fn extract_ports(frame: &[u8], link_type: LinkType) -> Option<(u8, u16, u16)> {
     let dport = u16::from_be_bytes([l4[2], l4[3]]);
     Some((proto, sport, dport))
 }
-

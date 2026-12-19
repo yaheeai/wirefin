@@ -59,7 +59,11 @@ impl McpServer {
         let req = match parse_json(line) {
             Ok(v) => v,
             Err(err) => {
-                return Some(json_rpc_error("null", -32700, &format!("parse error: {err}")));
+                return Some(json_rpc_error(
+                    "null",
+                    -32700,
+                    &format!("parse error: {err}"),
+                ));
             }
         };
         let id = req.get("id").map(JsonValue::to_json);
@@ -87,7 +91,10 @@ impl McpServer {
     }
 
     fn handle_tool_call(&mut self, id_str: &str, params: Option<&JsonValue>) -> String {
-        let Some(name) = params.and_then(|p| p.get("name")).and_then(JsonValue::as_str) else {
+        let Some(name) = params
+            .and_then(|p| p.get("name"))
+            .and_then(JsonValue::as_str)
+        else {
             return json_rpc_error(id_str, -32602, "missing tool name");
         };
         let args = params.and_then(|p| p.get("arguments"));
@@ -150,7 +157,11 @@ impl McpServer {
             if !filter.is_empty()
                 && !flow.service_name.to_ascii_lowercase().contains(&filter)
                 && !flow.title.to_ascii_lowercase().contains(&filter)
-                && !flow.app_proto.label().to_ascii_lowercase().contains(&filter)
+                && !flow
+                    .app_proto
+                    .label()
+                    .to_ascii_lowercase()
+                    .contains(&filter)
             {
                 continue;
             }
@@ -230,7 +241,12 @@ impl McpServer {
     fn tool_get_packet_hex(&self, args: Option<&JsonValue>) -> Result<String, String> {
         let pkt = self.find_packet(args)?;
         let mut out = String::new();
-        let _ = writeln!(out, "Packet #{} Hex ({} bytes):", pkt.frame_no, pkt.raw_bytes.len());
+        let _ = writeln!(
+            out,
+            "Packet #{} Hex ({} bytes):",
+            pkt.frame_no,
+            pkt.raw_bytes.len()
+        );
         for (row_idx, chunk) in pkt.raw_bytes.chunks(16).enumerate() {
             let offset = row_idx * 16;
             let _ = write!(out, "{offset:04x}  ");

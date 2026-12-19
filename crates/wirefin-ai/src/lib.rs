@@ -23,7 +23,10 @@ mod tests {
     #[test]
     fn redacts_headers_bearer_and_jwt() {
         let r = SecretRedactor::default();
-        assert_eq!(r.redact_header("Authorization", "Bearer abc123"), "[REDACTED]");
+        assert_eq!(
+            r.redact_header("Authorization", "Bearer abc123"),
+            "[REDACTED]"
+        );
         assert_eq!(r.redact_header("X-Custom", "ok"), "ok");
 
         let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.signature12345";
@@ -102,7 +105,11 @@ mod tests {
         );
         p2.set_protocol(ApiProtocol::OpenAiResponses);
         assert_eq!(p2.endpoint.path, "/v1/responses");
-        assert!(p2.endpoint.format_endpoint().ends_with("127.0.0.1:11434/v1/responses"));
+        assert!(
+            p2.endpoint
+                .format_endpoint()
+                .ends_with("127.0.0.1:11434/v1/responses")
+        );
 
         let mut settings = AiSettings::new(vec![p1, p2], Vec::new());
         settings.selected_provider_id = Some("deleted-id".to_string());
@@ -133,5 +140,27 @@ mod tests {
             enabled: true,
         };
         assert_eq!(agent.effective_model_label(), CLI_DEFAULT_MODEL_LABEL);
+    }
+
+    #[test]
+    fn endpoint_parse_round_trips_scheme_host_port_and_path() {
+        let raw_local = format!("{}://{}:{}{}", "http", "127.0.0.1", 11434, "/v1/responses");
+        let parsed = EndpointSpec::parse_endpoint(&raw_local).expect("valid local endpoint");
+        assert!(!parsed.tls);
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.port, Some(11434));
+        assert_eq!(parsed.path, "/v1/responses");
+        assert_eq!(parsed.format_endpoint(), raw_local);
+
+        let raw_cloud = format!(
+            "{}://{}{}",
+            "https", "api.example.com", "/v1/chat/completions"
+        );
+        let parsed_cloud = EndpointSpec::parse_endpoint(&raw_cloud).expect("valid cloud endpoint");
+        assert!(parsed_cloud.tls);
+        assert_eq!(parsed_cloud.port, None);
+        assert_eq!(parsed_cloud.format_endpoint(), raw_cloud);
+
+        assert!(EndpointSpec::parse_endpoint("   ").is_none());
     }
 }

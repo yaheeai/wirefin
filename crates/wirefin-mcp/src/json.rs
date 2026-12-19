@@ -265,8 +265,12 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let slice = &self.bytes[self.pos..];
-            let s = std::str::from_utf8(slice).map_err(|_| "invalid utf-8 in string".to_string())?;
-            let ch = s.chars().next().ok_or_else(|| "empty utf-8 char".to_string())?;
+            let s =
+                std::str::from_utf8(slice).map_err(|_| "invalid utf-8 in string".to_string())?;
+            let ch = s
+                .chars()
+                .next()
+                .ok_or_else(|| "empty utf-8 char".to_string())?;
             out.push(ch);
             self.pos += ch.len_utf8();
         }

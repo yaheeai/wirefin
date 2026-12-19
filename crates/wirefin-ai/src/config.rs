@@ -88,9 +88,7 @@ impl ProviderPreset {
     pub fn default_endpoint(self) -> EndpointSpec {
         match self {
             Self::OpenAi => EndpointSpec::new(true, "api.openai.com", None, "/v1/chat/completions"),
-            Self::Anthropic => {
-                EndpointSpec::new(true, "api.anthropic.com", None, "/v1/messages")
-            }
+            Self::Anthropic => EndpointSpec::new(true, "api.anthropic.com", None, "/v1/messages"),
             Self::GoogleGemini => EndpointSpec::new(
                 true,
                 "generativelanguage.googleapis.com",
@@ -118,7 +116,12 @@ pub struct EndpointSpec {
 }
 
 impl EndpointSpec {
-    pub fn new(tls: bool, host: impl Into<String>, port: Option<u16>, path: impl Into<String>) -> Self {
+    pub fn new(
+        tls: bool,
+        host: impl Into<String>,
+        port: Option<u16>,
+        path: impl Into<String>,
+    ) -> Self {
         Self {
             tls,
             host: host.into(),
@@ -140,6 +143,46 @@ impl EndpointSpec {
             None => format!("{scheme}://{}{path}", self.host),
         }
     }
+
+    /// Parses a user-edited endpoint string (`scheme://host[:port]/path`) into structured fields.
+    pub fn parse_endpoint(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (tls, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = trimmed.strip_prefix("http://") {
+            (false, r)
+        } else {
+            (true, trimmed)
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+            None => (rest, String::new()),
+        };
+        if authority.is_empty() {
+            return None;
+        }
+        let (host, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+            if let Ok(port) = p_str.parse::<u16>() {
+                (h.trim().to_string(), Some(port))
+            } else {
+                (authority.trim().to_string(), None)
+            }
+        } else {
+            (authority.trim().to_string(), None)
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(Self {
+            tls,
+            host,
+            port,
+            path,
+        })
+    }
 }
 
 /// Configuration for a direct HTTP LLM provider.
@@ -156,11 +199,7 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
-    pub fn from_preset(
-        id: impl Into<String>,
-        preset: ProviderPreset,
-        models: Vec<String>,
-    ) -> Self {
+    pub fn from_preset(id: impl Into<String>, preset: ProviderPreset, models: Vec<String>) -> Self {
         let protocol = preset.default_protocol();
         Self {
             id: id.into(),

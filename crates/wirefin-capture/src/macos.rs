@@ -183,7 +183,13 @@ impl LibpcapSource {
         };
         // SAFETY: `self.handle` is an open `pcap_t`; `c_filter` is NUL-terminated.
         unsafe {
-            if pcap_compile(self.handle, &mut prog, c_filter.as_ptr(), 1, PCAP_NETMASK_UNKNOWN) != 0
+            if pcap_compile(
+                self.handle,
+                &mut prog,
+                c_filter.as_ptr(),
+                1,
+                PCAP_NETMASK_UNKNOWN,
+            ) != 0
             {
                 let msg = CStr::from_ptr(pcap_geterr(self.handle))
                     .to_string_lossy()
@@ -242,11 +248,15 @@ impl PacketSource for LibpcapSource {
         if handle.is_null() {
             let msg = cstr_from_buf(&errbuf);
             let lower = msg.to_ascii_lowercase();
-            if lower.contains("permission") || lower.contains("/dev/bpf") || lower.contains("denied")
+            if lower.contains("permission")
+                || lower.contains("/dev/bpf")
+                || lower.contains("denied")
             {
                 let hint = check_capture_permission()
                     .hint()
-                    .unwrap_or("Grant read access to /dev/bpf* (e.g. ChmodBPF) to capture without sudo.")
+                    .unwrap_or(
+                        "Grant read access to /dev/bpf* (e.g. ChmodBPF) to capture without sudo.",
+                    )
                     .to_string();
                 self.status = CaptureStatus::PermissionRequired { hint: hint.clone() };
                 return Err(CoreError::Io(std::io::Error::new(

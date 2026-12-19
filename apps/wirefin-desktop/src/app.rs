@@ -13,6 +13,10 @@ use gpui_kit::{
     App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Render,
     SharedString, Window, actions, div, hsla, px,
 };
+use wirefin_ai::{
+    AiContextScope, AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
+    ProviderPreset, SecretRedactor, build_flow_digest,
+};
 use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture};
 use wirefin_core::{
     AppProto, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange, LayerLevel,
@@ -66,13 +70,28 @@ pub(crate) struct WirefinApp {
     toggled_layers: BTreeSet<LayerLevel>,
     selection: SelectionState,
     ai_open: bool,
+    ai_scope: AiContextScope,
+    ai_settings: AiSettings,
+    ai_endpoint_input: Entity<InputState>,
+    ai_env_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    ai_custom_counter: usize,
+    settings_status: Option<String>,
     settings_open: bool,
+    settings_tab: &'static str,
+    open_menu: Option<&'static str>,
 }
 
 impl WirefinApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Host / 协议 / 端口"));
+        let ai_endpoint_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的 Endpoint 后点保存"));
+        let ai_env_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 OPENAI_API_KEY（留空清除）"));
+        let ai_model_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
         let (flows, source_label) = load_initial_flows();
         let mut selection = SelectionState::new();
         selection.selected_flow = flows.first().map(|f| f.id);
@@ -90,7 +109,16 @@ impl WirefinApp {
             toggled_layers: BTreeSet::new(),
             selection,
             ai_open: false,
+            ai_scope: AiContextScope::Current,
+            ai_settings: default_ai_settings(),
+            ai_endpoint_input,
+            ai_env_input,
+            ai_model_input,
+            ai_custom_counter: 1,
+            settings_status: None,
             settings_open: false,
+            settings_tab: "providers",
+            open_menu: None,
         }
     }
 
@@ -105,7 +133,44 @@ impl WirefinApp {
         self.toggled_layers.clear();
         self.selection = SelectionState::new();
         self.selection.selected_flow = self.flows.first().map(|f| f.id);
+        self.open_menu = None;
         cx.notify();
+    }
+
+    fn load_capture_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        match fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| read_capture(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(packets) => {
+                self.flows = analyze_packets(&packets);
+                self.source_label = format!("本地抓包 · {path}");
+                self.collapsed_stages.clear();
+                self.toggled_layers.clear();
+                self.selection = SelectionState::new();
+                self.selection.selected_flow = self.flows.first().map(|f| f.id);
+            }
+            Err(err) => {
+                self.source_label = format!("打开失败 · {path} ({err})");
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_menu(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.open_menu = if self.open_menu == Some(name) {
+            None
+        } else {
+            Some(name)
+        };
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open_menu.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn current_flow(&self) -> Option<&FlowChain> {
@@ -276,8 +341,10 @@ impl WirefinApp {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _window: &mut Window, cx: &mut Context<Self>) {
-        // Esc 关闭优先级：右键菜单（待补）> 模态弹窗 > 锁定 Hex 焦点 > 单包抽屉
-        if self.settings_open {
+        // Esc 关闭优先级：顶部下拉菜单 > 模态弹窗 > 锁定 Hex 焦点 > 单包抽屉
+        if self.open_menu.take().is_some() {
+            cx.notify();
+        } else if self.settings_open {
             self.settings_open = false;
             cx.notify();
         } else if self.selection.handle_escape_in_drawer() {
@@ -306,9 +373,17 @@ impl WirefinApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Wirefin"),
                     )
-                    .child(div().text_xs().text_color(muted).child("会话链网络检查器"))
+                    .child(div().w(px(1.)).h(px(14.)).mx_1().bg(border))
+                    .child(
+                        h_flex()
+                            .gap(px(2.))
+                            .child(self.menu_trigger("file", "文件", cx))
+                            .child(self.menu_trigger("view", "视图", cx))
+                            .child(self.menu_trigger("tools", "工具", cx)),
+                    )
                     .child(
                         div()
+                            .ml_1()
                             .px(px(5.))
                             .py(px(1.))
                             .rounded(px(3.))
@@ -316,7 +391,7 @@ impl WirefinApp {
                             .border_color(border)
                             .text_xs()
                             .text_color(muted)
-                            .child("M3"),
+                            .child("M4/M5"),
                     ),
             )
             .child(
@@ -355,6 +430,224 @@ impl WirefinApp {
                             ),
                     ),
             )
+    }
+
+    fn menu_trigger(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.open_menu == Some(id);
+        let active_bg = cx.theme().accent;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+
+        div()
+            .id(SharedString::from(format!("menu-trigger-{id}")))
+            .h(px(24.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(if open { fg } else { muted })
+            .when(open, |el| el.bg(active_bg))
+            .hover(|s| s.bg(active_bg).text_color(fg))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                this.toggle_menu(id, cx);
+            }))
+            .child(label)
+    }
+
+    fn menu_item(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_bg = cx.theme().accent;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+
+        h_flex()
+            .id(SharedString::from(format!("menu-item-{id}")))
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(4.))
+            .justify_between()
+            .gap_4()
+            .cursor_pointer()
+            .hover(|s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_menu = None;
+                action(this, window, cx);
+                cx.notify();
+            }))
+            .child(div().text_xs().child(label))
+            .when_some(shortcut, |el, kbd| {
+                el.child(
+                    div()
+                        .font_family(mono)
+                        .text_xs()
+                        .text_color(muted)
+                        .child(kbd),
+                )
+            })
+    }
+
+    fn menu_sep(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().h(px(1.)).my(px(4.)).mx(px(2.)).bg(cx.theme().border)
+    }
+
+    fn render_menu_overlay(
+        &self,
+        menu_id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let border = cx.theme().border;
+        let bg = cx.theme().popover;
+        let left_px = match menu_id {
+            "file" => 152.0,
+            "view" => 196.0,
+            "tools" => 240.0,
+            _ => 152.0,
+        };
+
+        let mut panel = v_flex()
+            .absolute()
+            .top(px(34.))
+            .left(px(left_px))
+            .min_w(px(232.))
+            .p(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .shadow_md();
+
+        match menu_id {
+            "file" => {
+                panel = panel
+                    .child(self.menu_item(
+                        "m-open-demo",
+                        "加载示例 (demo.pcapng)",
+                        None,
+                        |this, _, cx| this.load_demo(cx),
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-open-live-proc",
+                        "打开抓包 (wirefin-live-proc)",
+                        None,
+                        |this, _, cx| this.load_capture_path("pcapng/wirefin-live-proc.pcapng", cx),
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-open-live",
+                        "打开抓包 (wirefin-live)",
+                        None,
+                        |this, _, cx| this.load_capture_path("pcapng/wirefin-live.pcapng", cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(cx))
+                    .child(self.menu_item(
+                        "m-settings",
+                        "设置...",
+                        Some("⌘,"),
+                        |this, window, cx| this.open_settings(window, cx),
+                        cx,
+                    ));
+            }
+            "view" => {
+                panel = panel
+                    .child(self.menu_item(
+                        "m-toggle-stages",
+                        "展开 / 折叠所有阶段",
+                        None,
+                        |this, _, cx| this.toggle_all_stages(cx),
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-time-mode",
+                        "切换时间格式",
+                        None,
+                        |this, _, _| {
+                            this.time_mode = next_time_mode(this.time_mode);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-toggle-ai",
+                        "切换 AI 助手面板",
+                        Some("A"),
+                        |this, _, cx| this.toggle_ai(cx),
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-toggle-theme",
+                        "切换明暗主题",
+                        Some("T"),
+                        |this, window, cx| this.toggle_theme(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(cx))
+                    .child(self.menu_item(
+                        "m-focus-search",
+                        "聚焦搜索框",
+                        Some("/"),
+                        |this, window, cx| {
+                            let handle = this.search_input.read(cx).focus_handle(cx);
+                            handle.focus(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-clear-filters",
+                        "清除全部筛选",
+                        None,
+                        |this, _, _| {
+                            this.filter.clear_all();
+                            this.reconcile_selection();
+                        },
+                        cx,
+                    ));
+            }
+            "tools" => {
+                panel = panel
+                    .child(self.menu_item(
+                        "m-ai-settings",
+                        "AI 模型与 Agent CLI 设置...",
+                        None,
+                        |this, window, cx| this.open_settings(window, cx),
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-mcp-hint",
+                        "MCP Server (stdio) 启动提示",
+                        None,
+                        |this, _, _| {
+                            this.source_label =
+                                "MCP · 运行: wirefin mcp --stdio --file fixtures/demo.pcapng"
+                                    .to_string();
+                        },
+                        cx,
+                    ));
+            }
+            _ => {}
+        }
+
+        div()
+            .id("menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.close_menu(cx);
+            }))
+            .child(panel)
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1450,36 +1743,191 @@ impl WirefinApp {
 
     fn render_ai(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().sidebar;
+        let card_bg = cx.theme().background;
+        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
+
+        let model_badge = if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
+            let pname = self
+                .ai_settings
+                .providers
+                .iter()
+                .find(|p| p.id == *pid)
+                .map(|p| p.display_name.as_str())
+                .unwrap_or(pid.as_str());
+            format!("★ {pname} · {model}")
+        } else {
+            self.ai_settings
+                .resolved_selected_provider_id()
+                .and_then(|id| self.ai_settings.providers.iter().find(|p| p.id == id))
+                .map(|p| {
+                    let m = p.models.first().map(|s| s.as_str()).unwrap_or("未设模型");
+                    format!("{} · {m}", p.display_name)
+                })
+                .unwrap_or_else(|| "未配置模型".to_string())
+        };
+
+        let digest_text = match self.ai_scope {
+            AiContextScope::Current => self
+                .current_flow()
+                .map(|f| build_flow_digest(f, &redactor))
+                .unwrap_or_else(|| "请先在左栏选择一条会话链。".to_string()),
+            AiContextScope::Attached => {
+                let attached: Vec<_> = self
+                    .flows
+                    .iter()
+                    .filter(|f| self.pinned_flows.contains(&f.id))
+                    .collect();
+                if attached.is_empty() {
+                    "暂无已置顶（★）的会话链，点击左栏星标或按 P 挂载上下文。".to_string()
+                } else {
+                    attached
+                        .into_iter()
+                        .map(|f| build_flow_digest(f, &redactor))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
+            AiContextScope::AllFlows => {
+                if self.flows.is_empty() {
+                    "当前没有可分析的会话链。".to_string()
+                } else {
+                    self.flows
+                        .iter()
+                        .take(12)
+                        .map(|f| build_flow_digest(f, &redactor))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
+        };
+
+        let scope_btn = |id: &'static str,
+                         label: &'static str,
+                         scope: AiContextScope,
+                         active: bool,
+                         cx: &mut Context<Self>| {
+            let mut b = Button::new(id).small().label(label);
+            b = if active { b.outline() } else { b.ghost() };
+            b.on_click(cx.listener(move |this, _, _window, cx| {
+                this.ai_scope = scope;
+                cx.notify();
+            }))
+        };
 
         v_flex()
             .size_full()
             .bg(bg)
-            .child(Self::panel_header("AI ASSISTANT", "M5 接入", cx))
+            .child(Self::panel_header("AI ASSISTANT", "M5", cx))
             .child(
                 v_flex()
+                    .p_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(SharedString::from(model_badge)),
+                            )
+                            .child(
+                                Button::new("ai-open-settings")
+                                    .ghost()
+                                    .small()
+                                    .label("配置")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings_tab = "providers";
+                                        this.open_settings(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(scope_btn(
+                                "ai-scope-cur",
+                                "当前",
+                                AiContextScope::Current,
+                                self.ai_scope == AiContextScope::Current,
+                                cx,
+                            ))
+                            .child(scope_btn(
+                                "ai-scope-att",
+                                "置顶",
+                                AiContextScope::Attached,
+                                self.ai_scope == AiContextScope::Attached,
+                                cx,
+                            ))
+                            .child(scope_btn(
+                                "ai-scope-all",
+                                "全部",
+                                AiContextScope::AllFlows,
+                                self.ai_scope == AiContextScope::AllFlows,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(div().text_xs().text_color(muted).child(
+                                if self.ai_settings.redaction_enabled {
+                                    "敏感头脱敏：已开启"
+                                } else {
+                                    "敏感头脱敏：已关闭"
+                                },
+                            ))
+                            .child(
+                                Button::new("ai-toggle-redact")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.ai_settings.redaction_enabled {
+                                        "关闭"
+                                    } else {
+                                        "开启"
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ai_settings.redaction_enabled =
+                                            !this.ai_settings.redaction_enabled;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("ai-digest-scroll")
                     .flex_1()
                     .min_h_0()
-                    .items_center()
-                    .justify_center()
+                    .overflow_y_scroll()
+                    .p_3()
                     .gap_2()
-                    .px_8()
-                    .child(div().text_2xl().text_color(muted).child("✦"))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("AI 面板占位"),
-                    )
-                    .child(div().text_xs().text_color(muted).text_center().child(
-                        "协议驱动 LLM Provider、独立 Agent CLI 与 MCP 工具将在 Milestone 5 接入。",
-                    ))
-                    .child(
-                        div()
-                            .mt_2()
                             .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(muted)
-                            .child("按 A 收起此面板"),
+                            .child("将注入模型的脱敏上下文摘要（不含 raw Hex）"),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .font_family(mono)
+                            .text_xs()
+                            .child(SharedString::from(digest_text)),
                     ),
             )
     }
@@ -1487,7 +1935,11 @@ impl WirefinApp {
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let popover = cx.theme().popover;
+        let sidebar = cx.theme().sidebar;
+        let card_bg = cx.theme().background;
+        let active_bg = cx.theme().accent;
         let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
         let dark = cx.theme().mode.is_dark();
         let backdrop = if dark {
             hsla(0., 0., 0., 0.55)
@@ -1495,54 +1947,586 @@ impl WirefinApp {
             hsla(0., 0., 0., 0.25)
         };
 
-        div()
-            .id("settings-overlay")
-            .absolute()
-            .top_0()
-            .left_0()
-            .w_full()
-            .h_full()
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(backdrop)
-            .child(
-                v_flex()
-                    .w(px(460.))
-                    .p(px(22.))
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(popover)
-                    .child(
-                        h_flex()
-                            .justify_between()
+        let nav_item =
+            |id: &'static str, label: &'static str, active: bool, cx: &mut Context<Self>| {
+                div()
+                    .id(SharedString::from(format!("settings-nav-{id}")))
+                    .h(px(30.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .bg(if active { active_bg } else { sidebar })
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.settings_tab = id;
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+
+        let mut content = v_flex()
+            .id("settings-content-scroll")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_3();
+
+        match self.settings_tab {
+            "providers" => {
+                let resolved_id = self
+                    .ai_settings
+                    .resolved_selected_provider_id()
+                    .map(str::to_string);
+                let mut master = v_flex().w(px(184.)).flex_shrink_0().gap_1();
+                master = master.child(
+                    h_flex()
+                        .justify_between()
+                        .mb_1()
+                        .child(div().text_xs().text_color(muted).child("Providers"))
+                        .child(
+                            Button::new("prov-add-custom")
+                                .outline()
+                                .small()
+                                .label("+ 新增")
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    let n = this.ai_custom_counter;
+                                    this.ai_custom_counter += 1;
+                                    let id = format!("custom-{n}");
+                                    let mut prov = ProviderConfig::from_preset(
+                                        id.clone(),
+                                        ProviderPreset::Custom,
+                                        Vec::new(),
+                                    );
+                                    prov.display_name = format!("Custom #{n}");
+                                    this.ai_settings.providers.push(prov);
+                                    this.ai_settings.inspect_provider(&id);
+                                    this.settings_status = Some(format!("已新增 Custom #{n}"));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+                for prov in &self.ai_settings.providers {
+                    let pid = prov.id.clone();
+                    let is_sel = resolved_id.as_deref() == Some(prov.id.as_str());
+                    let state_tag = if prov.enabled { "" } else { "（禁用）" };
+                    master = master.child(
+                        div()
+                            .id(SharedString::from(format!("prov-item-{}", prov.id)))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(if is_sel {
+                                hsla(210. / 360., 0.75, 0.55, 0.7)
+                            } else {
+                                border
+                            })
+                            .bg(if is_sel { active_bg } else { card_bg })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.ai_settings.inspect_provider(&pid);
+                                this.settings_status = None;
+                                cx.notify();
+                            }))
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("设置"),
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if prov.enabled {
+                                        cx.theme().foreground
+                                    } else {
+                                        muted
+                                    })
+                                    .child(SharedString::from(format!(
+                                        "{}{}",
+                                        prov.display_name, state_tag
+                                    ))),
                             )
                             .child(
-                                Button::new("settings-close")
-                                    .ghost()
-                                    .small()
-                                    .label("关闭")
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.settings_open = false;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(prov.protocol.label()),
                             ),
-                    )
+                    );
+                }
+
+                let mut detail = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg);
+
+                if let Some(sel_id) = resolved_id.as_deref()
+                    && let Some(prov) = self.ai_settings.providers.iter().find(|p| p.id == sel_id)
+                {
+                    let supported = prov.preset.supported_protocols();
+                    let mut proto_row = h_flex().flex_wrap().gap_1();
+                    for (idx, &proto) in supported.iter().enumerate() {
+                        let pid = prov.id.clone();
+                        let active_proto = prov.protocol == proto;
+                        let mut btn = Button::new(("proto-opt", idx)).small().label(proto.label());
+                        btn = if active_proto {
+                            btn.outline()
+                        } else {
+                            btn.ghost()
+                        };
+                        proto_row = proto_row.child(btn.on_click(cx.listener(
+                            move |this, _, _window, cx| {
+                                if let Some(p) =
+                                    this.ai_settings.providers.iter_mut().find(|x| x.id == pid)
+                                {
+                                    p.set_protocol(proto);
+                                    this.settings_status =
+                                        Some(format!("已切换协议为 {}", proto.label()));
+                                }
+                                cx.notify();
+                            },
+                        )));
+                    }
+
+                    let endpoint_text = prov.endpoint.format_endpoint();
+                    let env_key = prov
+                        .api_key_env
+                        .as_deref()
+                        .unwrap_or("无需 API Key（本地）");
+                    let prov_id_actions = prov.id.clone();
+                    let prov_id_del = prov.id.clone();
+                    let prov_id_save = prov.id.clone();
+                    let prov_id_add_model = prov.id.clone();
+                    let prov_enabled = prov.enabled;
+
+                    let mut model_pills = h_flex().flex_wrap().gap_1();
+                    for (mi, model) in prov.models.iter().enumerate() {
+                        let is_default = self.ai_settings.default_reply_model.as_ref()
+                            == Some(&(prov.id.clone(), model.clone()));
+                        let pid_def = prov.id.clone();
+                        let m_def = model.clone();
+                        let pid_rm = prov.id.clone();
+                        let m_rm = model.clone();
+                        model_pills = model_pills.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(if is_default {
+                                    hsla(42. / 360., 0.85, 0.55, 0.9)
+                                } else {
+                                    border
+                                })
+                                .bg(if is_default { active_bg } else { sidebar })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("model-def-{mi}")))
+                                        .cursor_pointer()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.ai_settings.default_reply_model =
+                                                Some((pid_def.clone(), m_def.clone()));
+                                            this.settings_status =
+                                                Some(format!("默认回复模型已设为 {m_def}"));
+                                            cx.notify();
+                                        }))
+                                        .child(SharedString::from(if is_default {
+                                            format!("★ {model}")
+                                        } else {
+                                            model.clone()
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("model-rm-{mi}")))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            if let Some(p) = this
+                                                .ai_settings
+                                                .providers
+                                                .iter_mut()
+                                                .find(|x| x.id == pid_rm)
+                                            {
+                                                p.models.retain(|m| m != &m_rm);
+                                            }
+                                            if this.ai_settings.default_reply_model.as_ref()
+                                                == Some(&(pid_rm.clone(), m_rm.clone()))
+                                            {
+                                                this.ai_settings.default_reply_model = None;
+                                            }
+                                            this.settings_status =
+                                                Some(format!("已移除模型 {m_rm}"));
+                                            cx.notify();
+                                        }))
+                                        .child("✕"),
+                                ),
+                        );
+                    }
+
+                    detail = detail
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(SharedString::from(prov.display_name.clone())),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("prov-toggle-enabled")
+                                                .ghost()
+                                                .small()
+                                                .label(if prov_enabled {
+                                                    "禁用"
+                                                } else {
+                                                    "启用"
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        if let Some(p) = this
+                                                            .ai_settings
+                                                            .providers
+                                                            .iter_mut()
+                                                            .find(|x| x.id == prov_id_actions)
+                                                        {
+                                                            p.enabled = !p.enabled;
+                                                            this.settings_status = Some(
+                                                                if p.enabled {
+                                                                    "已启用该 Provider"
+                                                                } else {
+                                                                    "已禁用该 Provider"
+                                                                }
+                                                                .to_string(),
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("prov-delete")
+                                                .ghost()
+                                                .small()
+                                                .label("删除")
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        this.ai_settings
+                                                            .remove_provider(&prov_id_del);
+                                                        this.settings_status =
+                                                            Some("已删除 Provider".to_string());
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(div().text_xs().text_color(muted).child("API 协议"))
+                        .child(proto_row)
+                        .child(div().h(px(1.)).w_full().bg(border))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(div().text_xs().text_color(muted).child("Endpoint"))
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(SharedString::from(endpoint_text)),
+                                ),
+                        )
+                        .child(Input::new(&self.ai_endpoint_input).small())
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .child(div().text_xs().text_color(muted).child("凭证环境变量"))
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(SharedString::from(env_key.to_string())),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.ai_env_input).small()))
+                                .child(
+                                    Button::new("prov-save-fields")
+                                        .outline()
+                                        .small()
+                                        .label("保存修改")
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            let ep_val =
+                                                this.ai_endpoint_input.read(cx).value().to_string();
+                                            let env_val =
+                                                this.ai_env_input.read(cx).value().to_string();
+                                            if let Some(p) = this
+                                                .ai_settings
+                                                .providers
+                                                .iter_mut()
+                                                .find(|x| x.id == prov_id_save)
+                                            {
+                                                if !ep_val.trim().is_empty() {
+                                                    if let Some(parsed) =
+                                                        EndpointSpec::parse_endpoint(&ep_val)
+                                                    {
+                                                        p.endpoint = parsed;
+                                                    } else {
+                                                        this.settings_status = Some(
+                                                            "Endpoint 格式无效，请填写 host/path"
+                                                                .to_string(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
+                                                if !env_val.trim().is_empty() {
+                                                    p.api_key_env =
+                                                        Some(env_val.trim().to_string());
+                                                }
+                                                this.settings_status =
+                                                    Some("已更新 Provider 配置".to_string());
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().h(px(1.)).w_full().bg(border))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("已配置模型（点击设默认 ★，点 ✕ 移除）"),
+                        )
+                        .child(model_pills)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&self.ai_model_input).small()),
+                                )
+                                .child(
+                                    Button::new("prov-add-model")
+                                        .outline()
+                                        .small()
+                                        .label("添加模型")
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            let model_val = this
+                                                .ai_model_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            if model_val.is_empty() {
+                                                return;
+                                            }
+                                            if let Some(p) = this
+                                                .ai_settings
+                                                .providers
+                                                .iter_mut()
+                                                .find(|x| x.id == prov_id_add_model)
+                                            {
+                                                if !p.models.contains(&model_val) {
+                                                    p.models.push(model_val.clone());
+                                                }
+                                                this.settings_status =
+                                                    Some(format!("已添加模型 {model_val}"));
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when_some(self.settings_status.clone(), |el, msg| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(hsla(142. / 360., 0.55, 0.52, 1.0))
+                                    .child(SharedString::from(msg)),
+                            )
+                        });
+                } else {
+                    detail = detail.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("暂无 Provider，点击左侧「+ 新增」创建。"),
+                    );
+                }
+
+                content = content.child(h_flex().gap_3().items_start().child(master).child(detail));
+            }
+            "cli" => {
+                content = content.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("独立外部 CLI Agent 区（与直连 HTTP LLM Provider 分离管理）"),
+                );
+                for (ai, agent) in self.ai_settings.cli_agents.iter().enumerate() {
+                    let aid_toggle = agent.id.clone();
+                    let aid_reset = agent.id.clone();
+                    let enabled = agent.enabled;
+                    let is_default_model =
+                        agent.effective_model_label() == wirefin_ai::CLI_DEFAULT_MODEL_LABEL;
+                    content = content.child(
+                        h_flex()
+                            .p_3()
+                            .justify_between()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if enabled {
+                                                cx.theme().foreground
+                                            } else {
+                                                muted
+                                            })
+                                            .child(SharedString::from(format!(
+                                                "{}{}",
+                                                agent.display_name,
+                                                if enabled { "" } else { "（禁用）" }
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(SharedString::from(agent.executable.clone())),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(SharedString::from(
+                                                agent.effective_model_label().to_string(),
+                                            )),
+                                    )
+                                    .when(!is_default_model, |el| {
+                                        el.child(
+                                            Button::new(("cli-reset-model", ai))
+                                                .ghost()
+                                                .small()
+                                                .label("重置默认")
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        if let Some(a) = this
+                                                            .ai_settings
+                                                            .cli_agents
+                                                            .iter_mut()
+                                                            .find(|x| x.id == aid_reset)
+                                                        {
+                                                            a.selected_model = None;
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(("cli-toggle", ai))
+                                            .outline()
+                                            .small()
+                                            .label(if enabled { "禁用" } else { "启用" })
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                if let Some(a) = this
+                                                    .ai_settings
+                                                    .cli_agents
+                                                    .iter_mut()
+                                                    .find(|x| x.id == aid_toggle)
+                                                {
+                                                    a.enabled = !a.enabled;
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            "mcp" => {
+                content = content
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("Milestone 3 · 离线 .pcapng 分析工作台已接入"),
+                            .child("Headless MCP Server（stdio JSON-RPC 2.0，无 GUI 依赖）"),
                     )
-                    .child(div().h(px(1.)).w_full().bg(border))
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .child("wirefin mcp --stdio --file fixtures/demo.pcapng"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("已暴露工具（6）"),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child("• open_capture      打开并分析 .pcap / .pcapng")
+                            .child("• list_flows        列出并筛选会话链")
+                            .child("• get_flow_timeline 获取脱敏阶段时序与断口")
+                            .child("• get_packet_layers 获取 L7→L1 分层解析与字节偏移")
+                            .child("• get_packet_hex    获取 16 字节对齐 Hex+ASCII")
+                            .child("• compare_flows     对比两条会话协议/延迟/异常"),
+                    );
+            }
+            _ => {
+                content = content
                     .child(Self::shortcut_row("/", "聚焦过滤搜索", cx))
                     .child(Self::shortcut_row("P", "置顶 / 取消置顶当前会话", cx))
                     .child(Self::shortcut_row("T", "切换深浅色", cx))
@@ -1550,7 +2534,7 @@ impl WirefinApp {
                     .child(Self::shortcut_row("⌘, / Ctrl+,", "打开设置", cx))
                     .child(Self::shortcut_row(
                         "Esc",
-                        "关闭弹窗 / 清除 Hex 锁定 / 收起包详情",
+                        "关闭菜单 / 弹窗 / 清除 Hex 锁定 / 收起包详情",
                         cx,
                     ))
                     .child(div().h(px(1.)).w_full().bg(border))
@@ -1571,12 +2555,94 @@ impl WirefinApp {
                                         this.toggle_theme(window, cx)
                                     })),
                             ),
+                    );
+            }
+        }
+
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(backdrop)
+            .child(
+                v_flex()
+                    .w(px(760.))
+                    .h(px(520.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(popover)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .h(px(44.))
+                            .px_4()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("设置"),
+                            )
+                            .child(
+                                Button::new("settings-close")
+                                    .ghost()
+                                    .small()
+                                    .label("关闭")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Wirefin 0.1.0 · Apache-2.0"),
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_flex()
+                                    .w(px(152.))
+                                    .h_full()
+                                    .p_2()
+                                    .gap_1()
+                                    .border_r_1()
+                                    .border_color(border)
+                                    .bg(sidebar)
+                                    .child(nav_item(
+                                        "providers",
+                                        "AI 模型",
+                                        self.settings_tab == "providers",
+                                        cx,
+                                    ))
+                                    .child(nav_item(
+                                        "cli",
+                                        "Agent CLI",
+                                        self.settings_tab == "cli",
+                                        cx,
+                                    ))
+                                    .child(nav_item(
+                                        "mcp",
+                                        "MCP Server",
+                                        self.settings_tab == "mcp",
+                                        cx,
+                                    ))
+                                    .child(nav_item(
+                                        "shortcuts",
+                                        "快捷键",
+                                        self.settings_tab == "shortcuts",
+                                        cx,
+                                    )),
+                            )
+                            .child(content),
                     ),
             )
     }
@@ -1696,6 +2762,9 @@ impl Render for WirefinApp {
             .child(self.render_title_bar(cx))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(panels))
+            .when_some(self.open_menu, |this, menu_id| {
+                this.child(self.render_menu_overlay(menu_id, cx))
+            })
             .when(self.settings_open, |this| {
                 this.child(self.render_settings(cx))
             })
@@ -1722,4 +2791,64 @@ fn load_initial_flows() -> (Vec<FlowChain>, String) {
         analyze_packets(&build_demo_packets()),
         "示例 · 内置演示".to_string(),
     )
+}
+
+fn default_ai_settings() -> AiSettings {
+    let providers = vec![
+        ProviderConfig::from_preset(
+            "openai",
+            ProviderPreset::OpenAi,
+            vec!["gpt-5".to_string(), "gpt-4.1-mini".to_string()],
+        ),
+        ProviderConfig::from_preset(
+            "anthropic",
+            ProviderPreset::Anthropic,
+            vec!["claude-sonnet-4".to_string()],
+        ),
+        ProviderConfig::from_preset(
+            "gemini",
+            ProviderPreset::GoogleGemini,
+            vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
+        ),
+        ProviderConfig::from_preset(
+            "deepseek",
+            ProviderPreset::DeepSeek,
+            vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()],
+        ),
+        ProviderConfig::from_preset(
+            "ollama",
+            ProviderPreset::Ollama,
+            vec!["qwen2.5:14b".to_string()],
+        ),
+    ];
+    let cli_agents = vec![
+        CliAgentConfig {
+            id: "claude-cli".to_string(),
+            kind: CliAgentKind::ClaudeCode,
+            display_name: "Claude Code".to_string(),
+            executable: "claude".to_string(),
+            extra_args: Vec::new(),
+            selected_model: None,
+            enabled: true,
+        },
+        CliAgentConfig {
+            id: "codex-cli".to_string(),
+            kind: CliAgentKind::Codex,
+            display_name: "Codex CLI".to_string(),
+            executable: "codex".to_string(),
+            extra_args: Vec::new(),
+            selected_model: Some("default".to_string()),
+            enabled: true,
+        },
+        CliAgentConfig {
+            id: "gemini-cli".to_string(),
+            kind: CliAgentKind::GeminiCli,
+            display_name: "Gemini CLI".to_string(),
+            executable: "gemini".to_string(),
+            extra_args: Vec::new(),
+            selected_model: None,
+            enabled: true,
+        },
+    ];
+    AiSettings::new(providers, cli_agents)
 }

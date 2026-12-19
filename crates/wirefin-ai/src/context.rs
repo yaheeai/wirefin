@@ -41,7 +41,11 @@ pub fn build_flow_digest(flow: &FlowChain, redactor: &SecretRedactor) -> String 
         flow.duration_ms(),
         flow.packet_count()
     );
-    let _ = writeln!(out, "Endpoints: {} <-> {}", flow.key.client, flow.key.server);
+    let _ = writeln!(
+        out,
+        "Endpoints: {} <-> {}",
+        flow.key.client, flow.key.server
+    );
     if let Some(ref p) = flow.process {
         let _ = writeln!(out, "Process: {} (pid {})", p.name, p.pid);
     }

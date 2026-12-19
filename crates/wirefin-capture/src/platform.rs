@@ -29,8 +29,9 @@ impl PermissionState {
     pub fn hint(&self) -> Option<&str> {
         match self {
             Self::Ready => None,
-            Self::NeedsBpfAccess { install_hint, .. }
-            | Self::NeedsNpcap { install_hint } => Some(install_hint.as_str()),
+            Self::NeedsBpfAccess { install_hint, .. } | Self::NeedsNpcap { install_hint } => {
+                Some(install_hint.as_str())
+            }
         }
     }
 }

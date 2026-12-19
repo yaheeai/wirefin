@@ -10,9 +10,9 @@ pub mod source;
 
 #[cfg(target_os = "macos")]
 pub use macos::{LibpcapSource, list_live_interfaces};
+pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
 #[cfg(target_os = "macos")]
 pub use proc_macos::ProcessIndex;
-pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
 pub use replay::ReplaySource;
 pub use source::{
     BatchAccumulator, CaptureConfig, CaptureStatus, DEFAULT_FLUSH_INTERVAL, DEFAULT_MAX_BATCH_SIZE,
@@ -70,7 +70,10 @@ mod tests {
         assert!(acc.flush_if_due(start).is_none());
 
         acc.push(dummy_packet(1));
-        assert!(acc.flush_if_due(start + Duration::from_millis(20)).is_none());
+        assert!(
+            acc.flush_if_due(start + Duration::from_millis(20))
+                .is_none()
+        );
 
         let flushed = acc
             .flush_if_due(start + Duration::from_millis(80))
