@@ -39,6 +39,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
+    packet_open: bool,
     ai_open: bool,
     settings_open: bool,
 }
@@ -50,6 +51,8 @@ impl WirefinApp {
         Self {
             focus_handle: cx.focus_handle(),
             search_input,
+            // 单包详情默认收起，选中数据包后再展开（见实施方案第 1 节）。
+            packet_open: false,
             ai_open: false,
             settings_open: false,
         }
@@ -67,6 +70,11 @@ impl WirefinApp {
             ThemeMode::Dark
         };
         self.set_theme(next, window, cx);
+    }
+
+    fn toggle_packet(&mut self, cx: &mut Context<Self>) {
+        self.packet_open = !self.packet_open;
+        cx.notify();
     }
 
     fn toggle_ai(&mut self, cx: &mut Context<Self>) {
@@ -95,8 +103,12 @@ impl WirefinApp {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _window: &mut Window, cx: &mut Context<Self>) {
+        // Esc 关闭优先级：右键菜单（M3）> 模态弹窗 > 锁定 Hex 焦点（M3）> 单包抽屉
         if self.settings_open {
             self.settings_open = false;
+            cx.notify();
+        } else if self.packet_open {
+            self.packet_open = false;
             cx.notify();
         }
     }
@@ -146,6 +158,17 @@ impl WirefinApp {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("packet-toggle")
+                            .ghost()
+                            .small()
+                            .label(if self.packet_open {
+                                "收起包详情"
+                            } else {
+                                "包详情"
+                            })
+                            .on_click(cx.listener(|this, _, _window, cx| this.toggle_packet(cx))),
                     )
                     .child(
                         Button::new("ai-toggle")
@@ -580,13 +603,15 @@ impl Render for WirefinApp {
             );
         }
 
-        panels = panels.child(
-            resizable_panel()
-                .size(px(340.))
-                .size_range(px(280.)..px(520.))
-                .fixed()
-                .child(self.render_packet(cx)),
-        );
+        if self.packet_open {
+            panels = panels.child(
+                resizable_panel()
+                    .size(px(340.))
+                    .size_range(px(280.)..px(520.))
+                    .fixed()
+                    .child(self.render_packet(cx)),
+            );
+        }
 
         v_flex()
             .id("wirefin-root")

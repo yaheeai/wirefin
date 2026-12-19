@@ -1,0 +1,381 @@
+//! Flow aggregation, stage slicing, request/response pairing, and break-event diagnostics.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use wirefin_core::{
+    AppProto, BreakEvent, BreakKind, Direction, Endpoint, FlowChain, FlowId, FlowKey, FlowStage,
+    RawPacket, Severity, StageId, StageKind, TransportProto,
+};
+use wirefin_protocol::{ParsedPacket, parse_packet};
+
+const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
+
+struct FlowBuilder {
+    id: FlowId,
+    key: FlowKey,
+    /// Endpoint that originated the first packet in the flow (treated as local client).
+    client: Endpoint,
+    packets: Vec<ParsedPacket>,
+    process: Option<wirefin_core::ProcessInfo>,
+}
+
+/// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
+/// and automatic break-event diagnostics.
+pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
+    let mut order: Vec<FlowKey> = Vec::new();
+    let mut builders: HashMap<FlowKey, FlowBuilder> = HashMap::new();
+    let mut next_flow_id = 1u64;
+
+    for (idx, raw) in packets.iter().enumerate() {
+        let Ok(parsed) = parse_packet(raw, (idx + 1) as u64, 0, 0) else {
+            continue;
+        };
+        let (Some(src), Some(dst), Some(proto)) = (parsed.src, parsed.dst, parsed.transport) else {
+            continue;
+        };
+        let canonical = FlowKey {
+            proto,
+            client: src,
+            server: dst,
+        }
+        .canonical();
+
+        let builder = builders.entry(canonical).or_insert_with(|| {
+            let id = FlowId(next_flow_id);
+            next_flow_id += 1;
+            order.push(canonical);
+            FlowBuilder {
+                id,
+                key: FlowKey {
+                    proto,
+                    client: src,
+                    server: dst,
+                },
+                client: src,
+                packets: Vec::new(),
+                process: None,
+            }
+        });
+
+        if builder.process.is_none() && raw.process.is_some() {
+            builder.process = raw.process.clone();
+        }
+        builder.packets.push(parsed);
+    }
+
+    let mut next_stage_id = 1u64;
+    let mut flows = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some(builder) = builders.remove(&key) {
+            flows.push(finalize_flow(builder, &mut next_stage_id));
+        }
+    }
+
+    flows.sort_by_key(|f| f.start_ns);
+    flows
+}
+
+fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain {
+    builder.packets.sort_by_key(|p| p.decoded.timestamp_ns);
+    let start_ns = builder
+        .packets
+        .first()
+        .map(|p| p.decoded.timestamp_ns)
+        .unwrap_or(0);
+    let end_ns = builder
+        .packets
+        .last()
+        .map(|p| p.decoded.timestamp_ns)
+        .unwrap_or(start_ns);
+
+    let mut prev_ns = start_ns;
+    let mut next_pair_id = 1u64;
+    let mut handshake_pair: Option<u64> = None;
+    let mut dns_pending: HashMap<u16, u64> = HashMap::new();
+    let mut http_pending: VecDeque<u64> = VecDeque::new();
+    let mut seen_tcp_segs: HashSet<(bool, u32, usize)> = HashSet::new();
+
+    let mut stages: Vec<FlowStage> = Vec::new();
+    let mut http_index = 0u32;
+    let mut saw_syn = false;
+    let mut handshake_complete = false;
+    let mut awaiting_http_response = false;
+    let mut retrans_count = 0u32;
+    let mut break_flag: Option<String> = None;
+    let mut has_error = false;
+    let mut detected_service: Option<String> = None;
+    let mut detected_app: Option<AppProto> = None;
+    let mut title_hint: Option<String> = None;
+
+    for mut pkt in builder.packets {
+        let ts = pkt.decoded.timestamp_ns;
+        pkt.decoded.rel_ns = ts.saturating_sub(start_ns);
+        pkt.decoded.delta_prev_ns = ts.saturating_sub(prev_ns);
+        prev_ns = ts;
+
+        let is_client = pkt.src == Some(builder.client);
+        let mut direction = if is_client {
+            Direction::Outbound
+        } else {
+            Direction::Inbound
+        };
+
+        // Track metadata for flow summary & service attribution
+        if let Some(ref sni) = pkt.l7_meta.tls_sni {
+            detected_service = Some(sni.clone());
+            detected_app = Some(AppProto::Https);
+        }
+        if let Some(ref host) = pkt.l7_meta.http_host
+            && detected_service.is_none()
+        {
+            detected_service = Some(host.clone());
+        }
+        if let Some(ref domain) = pkt.l7_meta.dns_domain
+            && detected_service.is_none()
+        {
+            detected_service = Some(domain.clone());
+            detected_app = Some(AppProto::Dns);
+        }
+        if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
+            detected_app = Some(AppProto::Http1);
+        }
+        if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
+            detected_app = Some(AppProto::Tls);
+        }
+        if title_hint.is_none() {
+            if let (Some(method), Some(path)) = (&pkt.l7_meta.http_method, &pkt.l7_meta.http_path) {
+                title_hint = Some(format!("{method} {path}"));
+            } else if let Some(ref domain) = pkt.l7_meta.dns_domain {
+                title_hint = Some(format!("DNS {domain}"));
+            }
+        }
+
+        // Duplicate TCP segment detection (retransmission / retry)
+        let payload_len = pkt
+            .decoded
+            .payload_preview
+            .as_ref()
+            .map(|s| s.len())
+            .unwrap_or(0);
+        if let (Some(seq), Some(flags)) = (pkt.tcp_seq, pkt.tcp_flags)
+            && (flags.syn() || flags.fin() || payload_len > 0)
+            && !seen_tcp_segs.insert((is_client, seq, payload_len))
+        {
+            direction = Direction::Retransmission;
+            retrans_count += 1;
+        }
+
+        if pkt.tcp_flags.is_some_and(|f| f.rst()) || pkt.l7_meta.tls_alert_fatal.is_some() {
+            direction = Direction::Error;
+            has_error = true;
+        }
+        pkt.decoded.direction = direction;
+
+        // Assign pairing ID & classify stage kind
+        let mut break_event: Option<BreakEvent> = None;
+        let stage_kind = if pkt.app_proto == AppProto::Dns {
+            if let Some(txid) = pkt.l7_meta.dns_txid {
+                if !pkt.l7_meta.dns_is_response {
+                    if let Some(&pid) = dns_pending.get(&txid) {
+                        pkt.decoded.direction = Direction::Retransmission;
+                        pkt.decoded.pair_id = Some(pid);
+                        retrans_count += 1;
+                    } else {
+                        let pid = next_pair_id;
+                        next_pair_id += 1;
+                        dns_pending.insert(txid, pid);
+                        pkt.decoded.pair_id = Some(pid);
+                    }
+                } else if let Some(pid) = dns_pending.remove(&txid) {
+                    pkt.decoded.pair_id = Some(pid);
+                }
+            }
+            StageKind::DnsLookup
+        } else if let Some(flags) = pkt.tcp_flags {
+            if flags.syn() && !flags.ack() {
+                saw_syn = true;
+                let pid = *handshake_pair.get_or_insert_with(|| {
+                    let id = next_pair_id;
+                    next_pair_id += 1;
+                    id
+                });
+                pkt.decoded.pair_id = Some(pid);
+                StageKind::TcpHandshake
+            } else if flags.syn() && flags.ack() {
+                let pid = *handshake_pair.get_or_insert_with(|| {
+                    let id = next_pair_id;
+                    next_pair_id += 1;
+                    id
+                });
+                pkt.decoded.pair_id = Some(pid);
+                StageKind::TcpHandshake
+            } else if flags.rst() {
+                if saw_syn && !handshake_complete {
+                    break_flag = Some("RST".to_string());
+                    break_event = Some(BreakEvent {
+                        kind: BreakKind::TcpRejected,
+                        summary: "TCP connection rejected (RST during handshake)".to_string(),
+                        timestamp_ns: ts,
+                        rel_ns: pkt.decoded.rel_ns,
+                    });
+                    StageKind::TcpHandshake
+                } else if awaiting_http_response {
+                    break_flag = Some("RST".to_string());
+                    break_event = Some(BreakEvent {
+                        kind: BreakKind::ResetDuringTransfer,
+                        summary: "Connection reset before HTTP response completed".to_string(),
+                        timestamp_ns: ts,
+                        rel_ns: pkt.decoded.rel_ns,
+                    });
+                    StageKind::HttpExchange {
+                        index: http_index.max(1),
+                    }
+                } else {
+                    StageKind::ConnectionClose
+                }
+            } else if flags.fin() {
+                StageKind::ConnectionClose
+            } else if pkt.app_proto == AppProto::Tls {
+                if let Some((code, ref desc)) = pkt.l7_meta.tls_alert_fatal {
+                    break_flag = Some(format!("TLS {code}"));
+                    break_event = Some(BreakEvent {
+                        kind: BreakKind::TlsFatalAlert {
+                            code,
+                            description: desc.clone(),
+                        },
+                        summary: format!("TLS fatal alert {code}: {desc}"),
+                        timestamp_ns: ts,
+                        rel_ns: pkt.decoded.rel_ns,
+                    });
+                }
+                StageKind::TlsHandshake
+            } else if pkt.app_proto == AppProto::Http1 {
+                if pkt.l7_meta.http_method.is_some() {
+                    http_index += 1;
+                    awaiting_http_response = true;
+                    let pid = next_pair_id;
+                    next_pair_id += 1;
+                    http_pending.push_back(pid);
+                    pkt.decoded.pair_id = Some(pid);
+                    StageKind::HttpExchange { index: http_index }
+                } else {
+                    if let Some(pid) = http_pending.pop_front() {
+                        pkt.decoded.pair_id = Some(pid);
+                    }
+                    awaiting_http_response = !http_pending.is_empty();
+                    StageKind::HttpExchange {
+                        index: http_index.max(1),
+                    }
+                }
+            } else if saw_syn && !handshake_complete && flags.ack() && payload_len == 0 {
+                handshake_complete = true;
+                pkt.decoded.pair_id = handshake_pair;
+                StageKind::TcpHandshake
+            } else {
+                StageKind::DataTransfer
+            }
+        } else {
+            StageKind::DataTransfer
+        };
+
+        let should_push_new = stages.last().map(|s| s.kind != stage_kind).unwrap_or(true);
+        if should_push_new {
+            let sid = StageId(*next_stage_id);
+            *next_stage_id += 1;
+            let title = stage_title(&stage_kind);
+            stages.push(FlowStage {
+                id: sid,
+                kind: stage_kind,
+                title,
+                start_ns: ts,
+                end_ns: ts,
+                packets: Vec::new(),
+                break_event: None,
+            });
+        }
+
+        if let Some(stage) = stages.last_mut() {
+            stage.end_ns = ts;
+            if let Some(ev) = break_event {
+                stage.break_event = Some(ev);
+            }
+            stage.packets.push(pkt.decoded);
+        }
+    }
+
+    // Timeout break check for unanswered DNS/SYN retries spanning >= 1.5s.
+    let duration_ns = end_ns.saturating_sub(start_ns);
+    if (!dns_pending.is_empty() || (saw_syn && !handshake_complete && !has_error))
+        && retrans_count > 0
+        && duration_ns >= TIMEOUT_THRESHOLD_NS
+        && let Some(last_stage) = stages.last_mut()
+        && last_stage.break_event.is_none()
+    {
+        let elapsed_ms = duration_ns / 1_000_000;
+        has_error = true;
+        break_flag = Some("TIMEOUT".to_string());
+        last_stage.break_event = Some(BreakEvent {
+            kind: BreakKind::Timeout {
+                retries: retrans_count,
+                elapsed_ms,
+            },
+            summary: format!("No response after {retrans_count} retries ({elapsed_ms}ms)"),
+            timestamp_ns: end_ns,
+            rel_ns: duration_ns,
+        });
+    }
+
+    let app_proto = detected_app.unwrap_or(match builder.key.proto {
+        TransportProto::Tcp => AppProto::Tcp,
+        TransportProto::Udp => AppProto::Udp,
+        _ => AppProto::Unknown,
+    });
+    let service_name = detected_service.unwrap_or_else(|| builder.key.server.ip.to_string());
+    let title = title_hint.unwrap_or_else(|| format!("{} {}", app_proto.label(), service_name));
+    let severity = if has_error {
+        Severity::Error
+    } else if retrans_count > 0 {
+        Severity::Warn
+    } else {
+        Severity::Ok
+    };
+
+    let total_packets: usize = stages.iter().map(|s| s.packets.len()).sum();
+    let ai_summary = if let Some(ref flag) = break_flag {
+        format!(
+            "{title} ({total_packets} pkts, {:.1}ms) ended with {flag}",
+            duration_ns as f64 / 1_000_000.0
+        )
+    } else {
+        format!(
+            "{title} ({total_packets} pkts, {:.1}ms)",
+            duration_ns as f64 / 1_000_000.0
+        )
+    };
+
+    FlowChain {
+        id: builder.id,
+        key: builder.key,
+        app_proto,
+        service_name,
+        title,
+        process: builder.process,
+        severity,
+        flag_text: break_flag,
+        start_ns,
+        end_ns,
+        stages,
+        ai_summary,
+    }
+}
+
+fn stage_title(kind: &StageKind) -> String {
+    match kind {
+        StageKind::DnsLookup => "DNS Lookup".to_string(),
+        StageKind::TcpHandshake => "TCP Handshake".to_string(),
+        StageKind::TlsHandshake => "TLS Handshake".to_string(),
+        StageKind::HttpExchange { index } => format!("HTTP #{index}"),
+        StageKind::DataTransfer => "Data Transfer".to_string(),
+        StageKind::ConnectionClose => "Connection Close".to_string(),
+    }
+}

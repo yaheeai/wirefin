@@ -10,3 +10,5 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+wirefin-core = { path = "../wirefin-core" }
+wirefin-protocol = { path = "../wirefin-protocol" }

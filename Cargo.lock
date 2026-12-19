@@ -8148,6 +8148,10 @@ version = "0.1.0"
 [[package]]
 name = "wirefin-analyzer"
 version = "0.1.0"
+dependencies = [
+ "wirefin-core",
+ "wirefin-protocol",
+]
 
 [[package]]
 name = "wirefin-capture"
@@ -8158,6 +8162,7 @@ name = "wirefin-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "wirefin-analyzer",
 ]
 
 [[package]]
@@ -8178,6 +8183,9 @@ version = "0.1.0"
 [[package]]
 name = "wirefin-protocol"
 version = "0.1.0"
+dependencies = [
+ "wirefin-core",
+]
 
 [[package]]
 name = "wit-bindgen"
