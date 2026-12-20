@@ -418,11 +418,7 @@ impl WirefinApp {
                 .into_iter()
                 .cloned()
                 .collect(),
-            AnalysisScope::CurrentFlow => self
-                .current_flow()
-                .cloned()
-                .into_iter()
-                .collect(),
+            AnalysisScope::CurrentFlow => self.current_flow().cloned().into_iter().collect(),
         }
     }
 
@@ -2586,7 +2582,7 @@ impl WirefinApp {
                 );
             }
             if total_visible_flows > flow_limit {
-                let hidden = total_visible_flows - flow_limit;
+                let _hidden = total_visible_flows - flow_limit;
                 list = list.child(
                     h_flex()
                         .id("flows-more-row")
@@ -7658,7 +7654,7 @@ impl WirefinApp {
         let mono = cx.theme().mono_font_family.clone();
         let flow = self.current_flow();
 
-        let body: AnyElement = if let Some(flow) = flow {
+        let body = if let Some(flow) = flow {
             let trend = compute_tcp_trend(flow);
             let max_delta = trend.max_delta_ms.max(1.0);
             let max_tp = trend.peak_bucket_bytes.max(1) as f64;
@@ -7689,6 +7685,7 @@ impl WirefinApp {
             let tp_chart_h = 96.0_f32;
 
             v_flex()
+                .id("tcp-trend-body")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -7766,7 +7763,8 @@ impl WirefinApp {
                                 .rounded(px(4.))
                                 .bg(pal.workspace)
                                 .children(trend.delta_bars.into_iter().map(|bar| {
-                                    let ratio = (bar.max_delta_ms / max_delta).clamp(0.03, 1.0) as f32;
+                                    let ratio =
+                                        (bar.max_delta_ms / max_delta).clamp(0.03, 1.0) as f32;
                                     let h = (ratio * delta_chart_h).max(3.0);
                                     let col = if bar.has_error {
                                         pal.red
@@ -7834,11 +7832,7 @@ impl WirefinApp {
                                             * tp_chart_h)
                                             .max(4.0)
                                     };
-                                    let col = if b.bytes == 0 {
-                                        pal.border
-                                    } else {
-                                        pal.green
-                                    };
+                                    let col = if b.bytes == 0 { pal.border } else { pal.green };
                                     div()
                                         .flex_1()
                                         .min_w(px(3.))
@@ -7866,7 +7860,14 @@ impl WirefinApp {
         };
 
         let subtitle = flow
-            .map(|f| format!("{} · {} ↔ {}", f.app_proto.label(), f.key.client, f.key.server))
+            .map(|f| {
+                format!(
+                    "{} · {} ↔ {}",
+                    f.app_proto.label(),
+                    f.key.client,
+                    f.key.server
+                )
+            })
             .unwrap_or_else(|| "未选中会话".to_string());
 
         div()
