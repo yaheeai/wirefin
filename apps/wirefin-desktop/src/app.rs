@@ -117,8 +117,6 @@ pub(crate) struct WirefinApp {
     capture_thread: Option<std::thread::JoinHandle<()>>,
     last_capture_flush: Instant,
     last_captured_len: usize,
-    active_nav: &'static str,
-    nav_collapsed: bool,
     ui_language: &'static str,
     export_dir: String,
     export_dir_input: Entity<InputState>,
@@ -187,8 +185,6 @@ impl WirefinApp {
             capture_thread: None,
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
-            active_nav: "capture",
-            nav_collapsed: false,
             ui_language: "zh-CN",
             export_dir: "pcapng".to_string(),
             export_dir_input,
@@ -379,17 +375,16 @@ impl WirefinApp {
             self.stop_live_capture(cx);
             return;
         }
+        self.capture_perm = check_capture_permission();
         self.capture_ifaces = load_capture_interfaces();
         let active_count = self.capture_ifaces.iter().filter(|i| i.is_active()).count();
-        if active_count == 1 {
-            if let Some(only) = self.capture_ifaces.iter().find(|i| i.is_active()) {
-                self.selected_iface = only.name.clone();
-            }
-            self.start_live_capture(cx);
-        } else if active_count > 1 {
+        if !self.capture_perm.is_ready() || active_count != 1 {
             self.iface_picker_open = true;
             cx.notify();
         } else {
+            if let Some(only) = self.capture_ifaces.iter().find(|i| i.is_active()) {
+                self.selected_iface = only.name.clone();
+            }
             self.start_live_capture(cx);
         }
     }
@@ -814,25 +809,6 @@ impl WirefinApp {
                         .gap(px(8.))
                         .items_center()
                         .child(
-                            div()
-                                .id("tb-nav-toggle")
-                                .w(px(28.))
-                                .h(px(26.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .text_base()
-                                .text_color(pal.muted)
-                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.nav_collapsed = !this.nav_collapsed;
-                                    cx.notify();
-                                }))
-                                .child("☰"),
-                        )
-                        .child(
                             h_flex()
                                 .gap(px(7.))
                                 .items_center()
@@ -857,6 +833,61 @@ impl WirefinApp {
                                         .text_color(pal.fg)
                                         .child("Wirefin"),
                                 ),
+                        )
+                        .child(div().w(px(1.)).h(px(14.)).mx_1().bg(pal.border))
+                        .child(
+                            div()
+                                .id("tb-menu-file")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(if self.open_menu == Some("file") {
+                                    pal.surface_selected
+                                } else {
+                                    pal.shell
+                                })
+                                .text_color(if self.open_menu == Some("file") {
+                                    pal.fg
+                                } else {
+                                    pal.muted
+                                })
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.toggle_menu("file", cx);
+                                }))
+                                .child("文件"),
+                        )
+                        .child(
+                            div()
+                                .id("tb-menu-help")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(if self.open_menu == Some("help") {
+                                    pal.surface_selected
+                                } else {
+                                    pal.shell
+                                })
+                                .text_color(if self.open_menu == Some("help") {
+                                    pal.fg
+                                } else {
+                                    pal.muted
+                                })
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.toggle_menu("help", cx);
+                                }))
+                                .child("帮助"),
                         )
                         .child(div().w(px(1.)).h(px(14.)).mx_1().bg(pal.border))
                         .child(
@@ -929,31 +960,7 @@ impl WirefinApp {
                                     "● 开始抓包"
                                 }),
                         )
-                        .child(
-                            div()
-                                .id("tb-open-file")
-                                .h(px(26.))
-                                .px(px(9.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(pal.muted)
-                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    match pick_capture_file_native() {
-                                        Ok(Some(path)) => this.load_capture_path(&path, cx),
-                                        Ok(None) => {}
-                                        Err(err) => {
-                                            this.update_status =
-                                                format!("打开文件对话框失败：{err}");
-                                            cx.notify();
-                                        }
-                                    }
-                                }))
-                                .child("打开文件"),
-                        ),
+,
                 )
                 .child(
                     h_flex()
@@ -1076,21 +1083,17 @@ impl WirefinApp {
 
     fn render_menu_overlay(
         &self,
-        _menu_id: &'static str,
+        menu_id: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
+        let cur_flow_id = self.current_flow().map(|f| f.id);
 
-        let panel = {
-            let cur_flow_id = self.current_flow().map(|f| f.id);
-            let cur_host = self.current_flow().map(|f| f.service_name.clone());
-            let host_only = cur_host.clone();
-            let host_hide = cur_host;
-
-            v_flex()
+        let panel = match menu_id {
+            "file" => v_flex()
                 .absolute()
-                .top(px(74.))
-                .right(if self.ai_open { px(340.) } else { px(24.) })
+                .top(px(40.))
+                .left(px(148.))
                 .min_w(px(210.))
                 .p(px(5.))
                 .rounded(px(10.))
@@ -1099,32 +1102,29 @@ impl WirefinApp {
                 .bg(pal.surface)
                 .shadow_md()
                 .child(self.menu_item(
-                    "fm-only-host",
-                    "仅看此 Host",
-                    None,
-                    move |this, _, _| {
-                        if let Some(ref h) = host_only {
-                            this.filter.only_hosts.insert(h.clone());
-                            this.reconcile_selection();
+                    "file-open",
+                    "打开抓包文件…",
+                    Some("⌘O"),
+                    |this, _, cx| match pick_capture_file_native() {
+                        Ok(Some(path)) => this.load_capture_path(&path, cx),
+                        Ok(None) => {}
+                        Err(err) => {
+                            this.update_status = format!("打开文件对话框失败：{err}");
+                            cx.notify();
                         }
                     },
                     cx,
                 ))
                 .child(self.menu_item(
-                    "fm-hide-host",
-                    "隐藏此 Host",
+                    "file-demo",
+                    "加载示例抓包",
                     None,
-                    move |this, _, _| {
-                        if let Some(ref h) = host_hide {
-                            this.filter.excluded_hosts.insert(h.clone());
-                            this.reconcile_selection();
-                        }
-                    },
+                    |this, _, cx| this.load_demo(cx),
                     cx,
                 ))
                 .child(self.menu_sep(cx))
                 .child(self.menu_item(
-                    "fm-export",
+                    "file-export-flow",
                     "导出当前流 (.pcapng)",
                     None,
                     move |this, _, cx| {
@@ -1135,12 +1135,117 @@ impl WirefinApp {
                     cx,
                 ))
                 .child(self.menu_item(
-                    "fm-toggle-stages",
-                    "折叠 / 展开全部阶段",
+                    "file-export-dir",
+                    "默认导出路径…",
                     None,
-                    |this, _, cx| this.toggle_all_stages(cx),
+                    |this, window, cx| {
+                        this.settings_tab = "export";
+                        this.open_settings(window, cx);
+                    },
+                    cx,
+                )),
+            "help" => v_flex()
+                .absolute()
+                .top(px(40.))
+                .left(px(196.))
+                .min_w(px(200.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pal.border_strong)
+                .bg(pal.surface)
+                .shadow_md()
+                .child(self.menu_item(
+                    "help-shortcuts",
+                    "快捷键一览",
+                    None,
+                    |this, window, cx| {
+                        this.settings_tab = "shortcuts";
+                        this.open_settings(window, cx);
+                    },
                     cx,
                 ))
+                .child(self.menu_item(
+                    "help-update",
+                    "检查更新",
+                    None,
+                    |this, window, cx| {
+                        this.settings_tab = "update";
+                        this.open_settings(window, cx);
+                    },
+                    cx,
+                ))
+                .child(self.menu_sep(cx))
+                .child(self.menu_item(
+                    "help-about",
+                    "关于 Wirefin v0.1.0",
+                    None,
+                    |this, window, cx| {
+                        this.settings_tab = "update";
+                        this.open_settings(window, cx);
+                    },
+                    cx,
+                )),
+            _ => {
+                let cur_host = self.current_flow().map(|f| f.service_name.clone());
+                let host_only = cur_host.clone();
+                let host_hide = cur_host;
+
+                v_flex()
+                    .absolute()
+                    .top(px(74.))
+                    .right(if self.ai_open { px(340.) } else { px(24.) })
+                    .min_w(px(210.))
+                    .p(px(5.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.surface)
+                    .shadow_md()
+                    .child(self.menu_item(
+                        "fm-only-host",
+                        "仅看此 Host",
+                        None,
+                        move |this, _, _| {
+                            if let Some(ref h) = host_only {
+                                this.filter.only_hosts.insert(h.clone());
+                                this.reconcile_selection();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "fm-hide-host",
+                        "隐藏此 Host",
+                        None,
+                        move |this, _, _| {
+                            if let Some(ref h) = host_hide {
+                                this.filter.excluded_hosts.insert(h.clone());
+                                this.reconcile_selection();
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(cx))
+                    .child(self.menu_item(
+                        "fm-export",
+                        "导出当前流 (.pcapng)",
+                        None,
+                        move |this, _, cx| {
+                            if let Some(fid) = cur_flow_id {
+                                this.export_flow_pcapng(fid, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "fm-toggle-stages",
+                        "折叠 / 展开全部阶段",
+                        None,
+                        |this, _, cx| this.toggle_all_stages(cx),
+                        cx,
+                    ))
+            }
         };
 
         div()
@@ -1153,344 +1258,6 @@ impl WirefinApp {
             .child(panel)
     }
 
-    fn render_left_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = cx.theme().mode.is_dark();
-        let pal = ui_palette(dark);
-        let collapsed = self.nav_collapsed;
-        let width = if collapsed { px(52.) } else { px(168.) };
-
-        let nav_btn = |id: &'static str,
-                       icon: &'static str,
-                       label: &'static str,
-                       active: bool,
-                       cx: &mut Context<Self>| {
-            let mut row = h_flex()
-                .id(SharedString::from(format!("left-nav-{id}")))
-                .h(px(34.))
-                .px(if collapsed { px(0.) } else { px(10.) })
-                .gap(px(9.))
-                .items_center()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .bg(if active {
-                    pal.surface_selected
-                } else {
-                    hsla(0., 0., 0., 0.)
-                })
-                .text_color(if active { pal.fg } else { pal.muted })
-                .hover(|s| {
-                    if active {
-                        s.bg(pal.surface_selected)
-                    } else {
-                        s.bg(pal.surface_hover).text_color(pal.fg)
-                    }
-                })
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.active_nav = id;
-                    this.open_menu = None;
-                    cx.notify();
-                }));
-            if collapsed {
-                row = row.justify_center();
-            }
-            row = row.child(
-                div()
-                    .w(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(if active { pal.primary } else { pal.muted })
-                    .child(icon),
-            );
-            if !collapsed {
-                row = row.child(
-                    div()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .child(label),
-                );
-            }
-            row
-        };
-
-        v_flex()
-            .w(width)
-            .flex_shrink_0()
-            .h_full()
-            .p(px(8.))
-            .justify_between()
-            .border_r_1()
-            .border_color(pal.border)
-            .bg(pal.shell)
-            .child(
-                v_flex()
-                    .gap(px(3.))
-                    .child(nav_btn(
-                        "capture",
-                        "◉",
-                        "抓包分析",
-                        self.active_nav == "capture",
-                        cx,
-                    ))
-                    .child(nav_btn(
-                        "interfaces",
-                        "⚡",
-                        "网卡与权限",
-                        self.active_nav == "interfaces",
-                        cx,
-                    ))
-                    .child(nav_btn(
-                        "view",
-                        "◫",
-                        "视图与外观",
-                        self.active_nav == "view",
-                        cx,
-                    ))
-                    .child(nav_btn(
-                        "mcp",
-                        "⌘",
-                        "MCP 服务",
-                        self.active_nav == "mcp",
-                        cx,
-                    ))
-                    .child(nav_btn(
-                        "shortcuts",
-                        "⌨",
-                        "快捷键",
-                        self.active_nav == "shortcuts",
-                        cx,
-                    )),
-            )
-            .child(
-                v_flex()
-                    .pt(px(8.))
-                    .gap(px(4.))
-                    .border_t_1()
-                    .border_color(pal.border)
-                    .child(
-                        h_flex()
-                            .id("left-nav-settings")
-                            .h(px(34.))
-                            .px(if collapsed { px(0.) } else { px(10.) })
-                            .when(collapsed, |el| el.justify_center())
-                            .gap(px(9.))
-                            .items_center()
-                            .rounded(px(7.))
-                            .cursor_pointer()
-                            .text_color(if self.settings_open {
-                                pal.fg
-                            } else {
-                                pal.muted
-                            })
-                            .when(self.settings_open, |el| el.bg(pal.surface_hover))
-                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_settings(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .w(px(18.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_base()
-                                    .child("⚙"),
-                            )
-                            .when(!collapsed, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child("系统设置"),
-                                )
-                            }),
-                    ),
-            )
-    }
-
-    fn render_interfaces_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = cx.theme().mode.is_dark();
-        let pal = ui_palette(dark);
-        let mono = cx.theme().mono_font_family.clone();
-        let active_count = self.capture_ifaces.iter().filter(|i| i.is_active()).count();
-        let perm_ready = self.capture_perm.is_ready();
-
-        let mut list = v_flex().gap(px(6.));
-        for (idx, iface) in self.capture_ifaces.iter().enumerate() {
-            let name = iface.name.clone();
-            let label = iface.label.clone();
-            let is_active = iface.is_active();
-            let is_sel = self.selected_iface == iface.name;
-            let badge = if is_active {
-                "激活"
-            } else if iface.is_loopback {
-                "回环"
-            } else if iface.is_up && iface.is_running {
-                "无 IP"
-            } else {
-                "未激活"
-            };
-
-            list = list.child(
-                h_flex()
-                    .id(("page-iface-row", idx))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .justify_between()
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if is_sel { pal.primary } else { pal.border })
-                    .bg(if is_sel {
-                        pal.surface_selected
-                    } else {
-                        pal.surface
-                    })
-                    .hover(|s| {
-                        if is_sel {
-                            s.bg(pal.surface_selected)
-                        } else {
-                            s.bg(pal.surface_hover)
-                        }
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.selected_iface = name.clone();
-                        this.active_nav = "capture";
-                        this.start_live_capture(cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .gap(px(10.))
-                            .items_center()
-                            .child(div().size(px(8.)).rounded_full().bg(if is_active {
-                                pal.green
-                            } else {
-                                pal.faint
-                            }))
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.fg)
-                                    .child(SharedString::from(label)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .when(is_sel, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(pal.primary)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child("当前选中"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if is_active { pal.green_bd } else { pal.border })
-                                    .bg(if is_active {
-                                        pal.green_bg
-                                    } else {
-                                        pal.workspace
-                                    })
-                                    .text_xs()
-                                    .text_color(if is_active { pal.green } else { pal.muted })
-                                    .child(badge),
-                            ),
-                    ),
-            );
-        }
-
-        v_flex()
-            .id("page-interfaces-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p_6()
-            .gap_4()
-            .bg(pal.workspace)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        v_flex()
-                            .gap(px(3.))
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.fg)
-                                    .child("网卡与抓包权限"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(pal.muted)
-                                    .child(SharedString::from(format!(
-                                        "检测到 {active_count} 个激活网卡；点击任意网卡立即切换并开始实时抓包。"
-                                    ))),
-                            ),
-                    )
-                    .child(
-                        Button::new("page-iface-refresh")
-                            .outline()
-                            .small()
-                            .label("重新检测")
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.refresh_capture_probe(cx);
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .p(px(12.))
-                    .justify_between()
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(if perm_ready { pal.green_bd } else { pal.red_bd })
-                    .bg(if perm_ready { pal.green_bg } else { pal.red_bg })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().size(px(8.)).rounded_full().bg(if perm_ready {
-                                pal.green
-                            } else {
-                                pal.red
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if perm_ready { pal.green } else { pal.red })
-                                    .child(if perm_ready {
-                                        "BPF 抓包权限已就绪（无需 sudo）"
-                                    } else {
-                                        "尚未取得 /dev/bpf* 读取权限，点击开始抓包将自动弹窗授权"
-                                    }),
-                            ),
-                    ),
-            )
-            .child(list)
-    }
-
     fn render_view_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
@@ -1498,14 +1265,7 @@ impl WirefinApp {
         let light_pal = ui_palette(false);
 
         v_flex()
-            .id("page-view-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p_6()
-            .gap_5()
-            .bg(pal.workspace)
+            .gap_4()
             .child(
                 v_flex()
                     .gap(px(3.))
@@ -1829,7 +1589,7 @@ impl WirefinApp {
                                             .label("载入示例")
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.load_demo(cx);
-                                                this.active_nav = "capture";
+                                                this.settings_open = false;
                                             })),
                                     )
                                     .child(
@@ -1854,14 +1614,7 @@ impl WirefinApp {
         let cmd = "wirefin mcp --stdio --file fixtures/demo.pcapng";
 
         v_flex()
-            .id("page-mcp-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p_6()
             .gap_4()
-            .bg(pal.workspace)
             .child(
                 v_flex()
                     .gap(px(3.))
@@ -1944,14 +1697,7 @@ impl WirefinApp {
         let pal = ui_palette(cx.theme().mode.is_dark());
 
         v_flex()
-            .id("page-shortcuts-scroll")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .p_6()
             .gap_4()
-            .bg(pal.workspace)
             .child(
                 v_flex()
                     .gap(px(3.))
@@ -4485,6 +4231,15 @@ impl WirefinApp {
                     }
                 }
             }
+            "view" => {
+                content = content.child(self.render_view_page(cx));
+            }
+            "mcp" => {
+                content = content.child(self.render_mcp_page(cx));
+            }
+            "shortcuts" => {
+                content = content.child(self.render_shortcuts_page(cx));
+            }
             "language" => {
                 let is_zh = self.ui_language == "zh-CN";
                 content = content
@@ -4566,9 +4321,10 @@ impl WirefinApp {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ui_language = "en-US";
-                                        this.settings_status =
-                                            Some("Language preference saved: English (en-US)"
-                                                .to_string());
+                                        this.settings_status = Some(
+                                            "Language preference saved: English (en-US)"
+                                                .to_string(),
+                                        );
                                         cx.notify();
                                     }))
                                     .child(
@@ -4902,6 +4658,24 @@ impl WirefinApp {
                                         cx,
                                     ))
                                     .child(nav_item(
+                                        "view",
+                                        "视图与外观",
+                                        self.settings_tab == "view",
+                                        cx,
+                                    ))
+                                    .child(nav_item(
+                                        "mcp",
+                                        "MCP 服务",
+                                        self.settings_tab == "mcp",
+                                        cx,
+                                    ))
+                                    .child(nav_item(
+                                        "shortcuts",
+                                        "快捷键",
+                                        self.settings_tab == "shortcuts",
+                                        cx,
+                                    ))
+                                    .child(nav_item(
                                         "language",
                                         "语言",
                                         self.settings_tab == "language",
@@ -5050,7 +4824,7 @@ impl WirefinApp {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("选择抓包网卡"),
+                                            .child("网卡与抓包权限"),
                                     )
                                     .child(div().text_xs().text_color(muted).child(
                                         SharedString::from(format!("{active_count} 个激活")),
@@ -5065,6 +4839,77 @@ impl WirefinApp {
                                         this.iface_picker_open = false;
                                         cx.notify();
                                     })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_2()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().size(px(7.)).rounded_full().bg(
+                                        if self.capture_perm.is_ready() {
+                                            ok
+                                        } else {
+                                            hsla(38. / 360., 0.85, 0.55, 1.0)
+                                        },
+                                    ))
+                                    .child(div().text_xs().text_color(muted).child(
+                                        if self.capture_perm.is_ready() {
+                                            "抓包权限已就绪，点击下方网卡立即开始抓包"
+                                        } else {
+                                            "未检测到 BPF 抓包权限，请先授权后再抓包"
+                                        },
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .when(!self.capture_perm.is_ready(), |this| {
+                                        this.child(
+                                            Button::new("iface-grant-bpf")
+                                                .primary()
+                                                .small()
+                                                .label("授权 BPF")
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    #[cfg(target_os = "macos")]
+                                                    {
+                                                        match wirefin_capture::request_bpf_permission_persistent() {
+                                                            Ok(()) => {
+                                                                this.capture_perm = check_capture_permission();
+                                                                this.update_status = if this.capture_perm.is_ready() {
+                                                                    "BPF 抓包权限已就绪".to_string()
+                                                                } else {
+                                                                    "已安装 ChmodBPF；如仍无权限请重新登录系统".to_string()
+                                                                };
+                                                            }
+                                                            Err(err) => {
+                                                                this.update_status = err;
+                                                            }
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("iface-refresh-btn")
+                                            .ghost()
+                                            .small()
+                                            .label("刷新")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.capture_perm = check_capture_permission();
+                                                this.capture_ifaces = load_capture_interfaces();
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
                     .child(list),
@@ -5288,24 +5133,7 @@ impl Render for WirefinApp {
             .bg(background)
             .text_color(foreground)
             .child(self.render_title_bar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_left_nav(cx))
-                    .child(match self.active_nav {
-                        "interfaces" => self.render_interfaces_page(cx).into_any_element(),
-                        "view" => self.render_view_page(cx).into_any_element(),
-                        "mcp" => self.render_mcp_page(cx).into_any_element(),
-                        "shortcuts" => self.render_shortcuts_page(cx).into_any_element(),
-                        _ => div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(panels)
-                            .into_any_element(),
-                    }),
-            )
+            .child(div().flex_1().min_h_0().child(panels))
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, cx))
