@@ -295,3 +295,27 @@ pub struct FieldSpan {
 ## 确认与下一步
 
 请审阅这份实施方案（同步保存在 `/Users/xiaozhu/Documents/开发/wirefin/docs/IMPLEMENTATION_PLAN.md`）。如果你确认没有需要调整的地方，我将立刻执行 **Milestone 1**：初始化 `/Users/xiaozhu/Documents/开发/wirefin` 的 Git 仓库与 Rust Workspace 骨架，并验证本机 `gpui` + `gpui-component` 编译，跑通 Wirefin 的第一个原生桌面窗口！
+
+---
+
+## 9. Wireshark 核心排障功能复刻路线图（2026-12-20 新增）
+
+原则：**精选复刻高频排障能力**，保持 Wirefin「会话链（`FlowChain`）+ 阶段时序（`TIMEFLOW`）+ 异常高亮 + AI 排障」的轻快定位，不做全量数千种冷门协议解剖器或 Lua 插件体系。
+
+### 第一档：高价值、低成本（优先落地）
+- [x] **Follow TCP / HTTP Stream（追踪流）**：按时序拼接单条 `FlowChain` 双向载荷，蓝/绿区分 `Client → Server` 与 `Server → Client`，支持文本 / Hex 切换与一键复制；入口位于会话右键菜单与 `TIMEFLOW` 顶栏。
+- [ ] **轻量 Display Filter（显示过滤表达式）**：在现有 `FLOWS` 搜索框支持常用 Wireshark 语法（`ip.addr ==`、`ip.src ==`、`ip.dst ==`、`tcp.port ==`、`udp.port ==`、`tcp.flags.reset == 1`、`tcp.analysis.retransmission`、`frame.len >`、`http.status >=`），带语法合法/错误边框提示。
+- [ ] **Expert Information（专家信息汇总）**：跨所有会话聚合 `RST`、断口、重传、高延迟（`Δt >= 100ms`）、TLS/DNS/HTTP 错误，提供可点击直达故障包的汇总面板。
+
+### 第二档：中成本、大文件效率跃升
+- [ ] **Endpoints / Protocol Hierarchy（统计摘要）**：展示各协议包数/字节占比、Top 通信 IP/端口及异常率。
+- [ ] **右键 `Copy as ...` 与按筛选导出**：补充 `Copy Payload Text`、`Copy Hex Stream`、`Copy Field Value` 及「导出当前筛选结果（.pcapng）」。
+- [ ] **单流 TCP 趋势图（RTT / Window / 吞吐）**：基于 `rel_ns`、`delta_prev_ns`、`wire_len` 与 TCP 字段绘制轻量抖动/阻塞曲线。
+
+### 第三档：高成本、按需启动
+- [ ] **TLS 解密（导入 `SSLKEYLOGFILE`）**
+- [ ] **捕获过滤器（BPF 表达式）**
+
+### 明确不复刻
+- 数千种冷门协议解剖器（只深耕 `Ethernet / IPv4 / IPv6 / TCP / UDP / DNS / HTTP / TLS / QUIC`）。
+- Lua 脚本插件体系与老式 Qt 多窗口堆叠布局。
