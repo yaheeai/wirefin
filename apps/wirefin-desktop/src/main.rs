@@ -1,6 +1,8 @@
 mod app;
 mod display_filter;
 mod expert_info;
+mod i18n;
+mod settings;
 mod sslkeylog;
 mod stats;
 mod tcp_trend;
@@ -8,16 +10,19 @@ mod tls_decrypt;
 mod view_model;
 
 use app::WirefinApp;
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::component::{Theme, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Bounds, Focusable as _, WindowBounds, px, size};
+use settings::AppSettings;
 
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
+            let initial_settings = AppSettings::load();
+            let initial_mode = initial_settings.theme.resolve(cx.window_appearance());
+            Theme::change(initial_mode, None, cx);
             app::bind_keys(cx);
 
             cx.on_window_closed(|cx, _| {
@@ -38,8 +43,8 @@ fn main() {
                 titlebar.title = Some("Wirefin".into());
             }
 
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| WirefinApp::new(window, cx));
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                let view = cx.new(|cx| WirefinApp::new(initial_settings.clone(), window, cx));
                 view.read(cx).focus_handle(cx).focus(window, cx);
                 view
             })

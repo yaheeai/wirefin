@@ -33,6 +33,8 @@ use wirefin_core::{
 
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{ExpertSeverity, collect_expert_info};
+use crate::i18n::{self, LanguagePreference, UiLang};
+use crate::settings::{AppSettings, ThemePreference};
 use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog};
 use crate::tls_decrypt::{decrypt_flow_tls13, format_decrypted_text};
 use crate::stats::{compute_capture_stats, format_bytes};
@@ -140,7 +142,7 @@ pub(crate) struct WirefinApp {
     capture_thread: Option<std::thread::JoinHandle<()>>,
     last_capture_flush: Instant,
     last_captured_len: usize,
-    ui_language: &'static str,
+    app_settings: AppSettings,
     export_dir: String,
     export_dir_input: Entity<InputState>,
     ai_settings_subtab: &'static str,
@@ -175,7 +177,19 @@ pub(crate) struct WirefinApp {
 }
 
 impl WirefinApp {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        initial_settings: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_appearance(window, |this, window, cx| {
+            if this.app_settings.theme == ThemePreference::System {
+                let mode = this.app_settings.theme.resolve(window.appearance());
+                Theme::change(mode, Some(window), cx);
+                cx.notify();
+            }
+        })
+        .detach();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索 Host/端口，或 ip.addr == / tcp.port == 443")
@@ -249,7 +263,7 @@ impl WirefinApp {
             capture_thread: None,
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
-            ui_language: "zh-CN",
+            app_settings: initial_settings,
             export_dir: "pcapng".to_string(),
             export_dir_input,
             ai_settings_subtab: "providers",
@@ -1087,18 +1101,60 @@ impl WirefinApp {
         self.selection.reconcile_visible_flows(&visible_ids);
     }
 
-    fn set_theme(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
-        Theme::change(mode, Some(window), cx);
+    fn lang(&self) -> UiLang {
+        self.app_settings.language.resolve()
+    }
+
+    fn t(&self, key: &'static str) -> &'static str {
+        i18n::t(self.lang(), key)
+    }
+
+    fn set_theme_preference(
+        &mut self,
+        pref: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.app_settings.theme = pref;
+        let resolved = pref.resolve(window.appearance());
+        Theme::change(resolved, Some(window), cx);
+        let status_key = match (pref, resolved) {
+            (ThemePreference::System, ThemeMode::Dark) => "view.theme.status_system_dark",
+            (ThemePreference::System, ThemeMode::Light) => "view.theme.status_system_light",
+            (ThemePreference::Dark, _) => "view.theme.status_dark",
+            (ThemePreference::Light, _) => "view.theme.status_light",
+        };
+        let mut status = self.t(status_key).to_string();
+        if let Err(e) = self.app_settings.save() {
+            status.push_str(&format!(" ({e})"));
+        }
+        self.settings_status = Some(status);
+        cx.notify();
+    }
+
+    fn set_language_preference(&mut self, pref: LanguagePreference, cx: &mut Context<Self>) {
+        self.app_settings.language = pref;
+        let status_key = match (pref, pref.resolve()) {
+            (LanguagePreference::Auto, UiLang::ZhCn) => "lang.status.auto_zh",
+            (LanguagePreference::Auto, UiLang::EnUs) => "lang.status.auto_en",
+            (LanguagePreference::ZhCn, _) => "lang.status.zh",
+            (LanguagePreference::EnUs, _) => "lang.status.en",
+        };
+        let mut status = i18n::t(pref.resolve(), status_key).to_string();
+        if let Err(e) = self.app_settings.save() {
+            status.push_str(&format!(" ({e})"));
+        }
+        self.settings_status = Some(status);
         cx.notify();
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = if cx.theme().mode.is_dark() {
-            ThemeMode::Light
+            ThemePreference::Light
         } else {
-            ThemeMode::Dark
+            ThemePreference::Dark
         };
-        self.set_theme(next, window, cx);
+        self.set_theme_preference(next, window, cx);
     }
 
     fn toggle_ai(&mut self, cx: &mut Context<Self>) {
@@ -1218,7 +1274,7 @@ impl WirefinApp {
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.toggle_menu("file", cx);
                                 }))
-                                .child("文件"),
+                                .child(self.t("menu.file")),
                         )
                         .child(
                             div()
@@ -1245,7 +1301,7 @@ impl WirefinApp {
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.toggle_menu("tools", cx);
                                 }))
-                                .child("工具"),
+                                .child(self.t("menu.tools")),
                         )
                         .child(
                             div()
@@ -1272,7 +1328,7 @@ impl WirefinApp {
                                 .on_click(cx.listener(|this, _, _window, cx| {
                                     this.toggle_menu("help", cx);
                                 }))
-                                .child("帮助"),
+                                .child(self.t("menu.help")),
                         ),
                 )
                 .child(
@@ -1838,9 +1894,9 @@ impl WirefinApp {
                 .child(self.menu_item(
                     "tools-default-sslkeylog",
                     if self.sslkeylog.is_some() {
-                        "TLS密钥 ✓"
+                        self.t("menu.tools.tls_key_loaded")
                     } else {
-                        "TLS密钥"
+                        self.t("menu.tools.tls_key")
                     },
                     None,
                     |this, window, cx| {
@@ -1861,7 +1917,7 @@ impl WirefinApp {
                 .shadow_md()
                 .child(self.menu_item(
                     "help-shortcuts",
-                    "快捷键一览",
+                    self.t("menu.help.shortcuts"),
                     None,
                     |this, window, cx| {
                         this.settings_tab = "shortcuts";
@@ -1871,7 +1927,7 @@ impl WirefinApp {
                 ))
                 .child(self.menu_item(
                     "help-update",
-                    "检查更新",
+                    self.t("menu.help.check_update"),
                     None,
                     |this, window, cx| {
                         this.settings_tab = "update";
@@ -2029,6 +2085,7 @@ impl WirefinApp {
 
     fn render_view_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
+        let theme_pref = self.app_settings.theme;
         let pal = ui_palette(dark);
         let dark_pal = ui_palette(true);
         let light_pal = ui_palette(false);
@@ -2043,13 +2100,13 @@ impl WirefinApp {
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("视图、样本与外观"),
+                            .child(self.t("view.theme.heading")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(pal.muted)
-                            .child("工作区主题、时间轴显示格式与样本载入独立配置。"),
+                            .child(self.t("view.theme.desc")),
                     ),
             )
             .child(
@@ -2060,12 +2117,107 @@ impl WirefinApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.muted)
-                            .child("外观主题"),
+                            .child(self.t("view.theme.heading")),
                     )
                     .child(
                         h_flex()
                             .gap_3()
                             .max_w(px(560.))
+                            .child(
+                                v_flex()
+                                    .id("view-theme-system")
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(10.))
+                                    .border_2()
+                                    .border_color(if theme_pref == ThemePreference::System {
+                                        pal.primary
+                                    } else {
+                                        pal.border
+                                    })
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_theme_preference(
+                                            ThemePreference::System,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .h(px(72.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .overflow_hidden()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(4.))
+                                                    .bg(dark_pal.workspace)
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w(px(28.))
+                                                            .rounded(px(2.))
+                                                            .bg(dark_pal.brand),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(dark_pal.surface),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(4.))
+                                                    .bg(light_pal.workspace)
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w(px(28.))
+                                                            .rounded(px(2.))
+                                                            .bg(light_pal.brand),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(light_pal.shell),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child(self.t("view.theme.system")),
+                                            )
+                                            .when(theme_pref == ThemePreference::System, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(pal.primary)
+                                                        .child(self.t("common.current_badge")),
+                                                )
+                                            }),
+                                    ),
+                            )
                             .child(
                                 v_flex()
                                     .id("view-theme-dark")
@@ -2074,11 +2226,19 @@ impl WirefinApp {
                                     .gap_2()
                                     .rounded(px(10.))
                                     .border_2()
-                                    .border_color(if dark { pal.primary } else { pal.border })
+                                    .border_color(if theme_pref == ThemePreference::Dark {
+                                        pal.primary
+                                    } else {
+                                        pal.border
+                                    })
                                     .bg(pal.surface)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_theme(ThemeMode::Dark, window, cx);
+                                        this.set_theme_preference(
+                                            ThemePreference::Dark,
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                     .child(
                                         h_flex()
@@ -2156,15 +2316,15 @@ impl WirefinApp {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.fg)
-                                                    .child("深色炭灰"),
+                                                    .child(self.t("view.theme.dark")),
                                             )
-                                            .when(dark, |el| {
+                                            .when(theme_pref == ThemePreference::Dark, |el| {
                                                 el.child(
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(pal.primary)
-                                                        .child("✓ 当前"),
+                                                        .child(self.t("common.current_badge")),
                                                 )
                                             }),
                                     ),
@@ -2177,11 +2337,19 @@ impl WirefinApp {
                                     .gap_2()
                                     .rounded(px(10.))
                                     .border_2()
-                                    .border_color(if !dark { pal.primary } else { pal.border })
+                                    .border_color(if theme_pref == ThemePreference::Light {
+                                        pal.primary
+                                    } else {
+                                        pal.border
+                                    })
                                     .bg(pal.surface)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_theme(ThemeMode::Light, window, cx);
+                                        this.set_theme_preference(
+                                            ThemePreference::Light,
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                     .child(
                                         h_flex()
@@ -2259,15 +2427,15 @@ impl WirefinApp {
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.fg)
-                                                    .child("浅色亮白"),
+                                                    .child(self.t("view.theme.light")),
                                             )
-                                            .when(!dark, |el| {
+                                            .when(theme_pref == ThemePreference::Light, |el| {
                                                 el.child(
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::BOLD)
                                                         .text_color(pal.primary)
-                                                        .child("✓ 当前"),
+                                                        .child(self.t("common.current_badge")),
                                                 )
                                             }),
                                     ),
@@ -6362,40 +6530,43 @@ impl WirefinApp {
                 content = content.child(self.render_shortcuts_page(cx));
             }
             "language" => {
-                let is_zh = self.ui_language == "zh-CN";
+                let pref = self.app_settings.language;
+                let is_auto = pref == LanguagePreference::Auto;
+                let is_zh = pref == LanguagePreference::ZhCn;
+                let is_en = pref == LanguagePreference::EnUs;
+                let detected = i18n::detect_os_lang().code();
                 content = content
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("语言"),
+                            .child(self.t("lang.title")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("选择 Wirefin 桌面端界面显示语言。"),
+                            .child(self.t("lang.desc")),
                     )
                     .child(
-                        h_flex()
-                            .gap_3()
+                        v_flex()
+                            .gap_2()
                             .child(
                                 v_flex()
-                                    .id("lang-zh-cn")
-                                    .flex_1()
+                                    .id("lang-auto")
                                     .p_4()
                                     .gap_1()
                                     .rounded(px(8.))
                                     .border_2()
-                                    .border_color(if is_zh { pal.brand } else { border })
+                                    .border_color(if is_auto { pal.brand } else { border })
                                     .bg(card_bg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.ui_language = "zh-CN";
-                                        this.settings_status =
-                                            Some("界面语言已切换为简体中文".to_string());
-                                        cx.notify();
+                                        this.set_language_preference(
+                                            LanguagePreference::Auto,
+                                            cx,
+                                        );
                                     }))
                                     .child(
                                         h_flex()
@@ -6405,20 +6576,20 @@ impl WirefinApp {
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.fg)
-                                                    .child("简体中文"),
+                                                    .child(self.t("lang.auto.title")),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(if is_zh {
+                                                    .text_color(if is_auto {
                                                         pal.brand
                                                     } else {
                                                         muted
                                                     })
-                                                    .child(if is_zh {
-                                                        "● 当前"
+                                                    .child(if is_auto {
+                                                        self.t("common.active")
                                                     } else {
-                                                        "选择"
+                                                        self.t("common.select")
                                                     }),
                                             ),
                                     )
@@ -6426,60 +6597,121 @@ impl WirefinApp {
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .child("zh-CN · 默认中文排障界面与提示"),
+                                            .child(SharedString::from(format!(
+                                                "{}{}",
+                                                self.t("lang.auto.desc_prefix"),
+                                                detected
+                                            ))),
                                     ),
                             )
                             .child(
-                                v_flex()
-                                    .id("lang-en-us")
-                                    .flex_1()
-                                    .p_4()
-                                    .gap_1()
-                                    .rounded(px(8.))
-                                    .border_2()
-                                    .border_color(if !is_zh { pal.brand } else { border })
-                                    .bg(card_bg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.ui_language = "en-US";
-                                        this.settings_status = Some(
-                                            "Language preference saved: English (en-US)"
-                                                .to_string(),
-                                        );
-                                        cx.notify();
-                                    }))
+                                h_flex()
+                                    .gap_3()
                                     .child(
-                                        h_flex()
-                                            .justify_between()
+                                        v_flex()
+                                            .id("lang-zh-cn")
+                                            .flex_1()
+                                            .p_4()
+                                            .gap_1()
+                                            .rounded(px(8.))
+                                            .border_2()
+                                            .border_color(if is_zh { pal.brand } else { border })
+                                            .bg(card_bg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.set_language_preference(
+                                                    LanguagePreference::ZhCn,
+                                                    cx,
+                                                );
+                                            }))
                                             .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.fg)
-                                                    .child("English"),
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.fg)
+                                                            .child(self.t("lang.zh_cn.title")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if is_zh {
+                                                                pal.brand
+                                                            } else {
+                                                                muted
+                                                            })
+                                                            .child(if is_zh {
+                                                                self.t("common.active")
+                                                            } else {
+                                                                self.t("common.select")
+                                                            }),
+                                                    ),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(if !is_zh {
-                                                        pal.brand
-                                                    } else {
-                                                        muted
-                                                    })
-                                                    .child(if !is_zh {
-                                                        "● Active"
-                                                    } else {
-                                                        "Select"
-                                                    }),
+                                                    .text_color(muted)
+                                                    .child(self.t("lang.zh_cn.desc")),
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("en-US · English interface preference"),
+                                        v_flex()
+                                            .id("lang-en-us")
+                                            .flex_1()
+                                            .p_4()
+                                            .gap_1()
+                                            .rounded(px(8.))
+                                            .border_2()
+                                            .border_color(if is_en { pal.brand } else { border })
+                                            .bg(card_bg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.set_language_preference(
+                                                    LanguagePreference::EnUs,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                h_flex()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.fg)
+                                                            .child(self.t("lang.en_us.title")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(if is_en {
+                                                                pal.brand
+                                                            } else {
+                                                                muted
+                                                            })
+                                                            .child(if is_en {
+                                                                self.t("common.active")
+                                                            } else {
+                                                                self.t("common.select")
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .child(self.t("lang.en_us.desc")),
+                                            ),
                                     ),
                             ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(self.t("lang.open_source_note")),
                     );
                 if let Some(ref status) = self.settings_status {
                     content = content.child(
@@ -6746,13 +6978,13 @@ impl WirefinApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
-                                    .child("系统设置"),
+                                    .child(self.t("settings.title")),
                             )
                             .child(
                                 Button::new("settings-close")
                                     .ghost()
                                     .small()
-                                    .label("关闭")
+                                    .label(self.t("common.close"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.settings_open = false;
                                         cx.notify();
@@ -6774,43 +7006,43 @@ impl WirefinApp {
                                     .bg(sidebar)
                                     .child(nav_item(
                                         "ai",
-                                        "AI 模型配置",
+                                        self.t("settings.tab.ai"),
                                         self.settings_tab == "ai",
                                         cx,
                                     ))
                                     .child(nav_item(
                                         "view",
-                                        "视图与外观",
+                                        self.t("settings.tab.view"),
                                         self.settings_tab == "view",
                                         cx,
                                     ))
                                     .child(nav_item(
                                         "mcp",
-                                        "MCP 服务",
+                                        self.t("settings.tab.mcp"),
                                         self.settings_tab == "mcp",
                                         cx,
                                     ))
                                     .child(nav_item(
                                         "shortcuts",
-                                        "快捷键",
+                                        self.t("settings.tab.shortcuts"),
                                         self.settings_tab == "shortcuts",
                                         cx,
                                     ))
                                     .child(nav_item(
                                         "language",
-                                        "语言",
+                                        self.t("settings.tab.language"),
                                         self.settings_tab == "language",
                                         cx,
                                     ))
                                     .child(nav_item(
                                         "export",
-                                        "导出路径",
+                                        self.t("settings.tab.export"),
                                         self.settings_tab == "export",
                                         cx,
                                     ))
                                     .child(nav_item(
                                         "update",
-                                        "更新",
+                                        self.t("settings.tab.update"),
                                         self.settings_tab == "update",
                                         cx,
                                     )),
