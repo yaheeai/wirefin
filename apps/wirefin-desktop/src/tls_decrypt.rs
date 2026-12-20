@@ -1,20 +1,34 @@
-//! Pure-Rust TLS 1.3 AEAD record decryption (`TLS_AES_128_GCM_SHA256` & `TLS_AES_256_GCM_SHA384`)
-//! using session traffic secrets imported from NSS `SSLKEYLOGFILE`.
+//! Pure-Rust TLS 1.3 & TLCP (GM/T 0024) symmetric record decryption using session secrets
+//! imported from NSS `SSLKEYLOGFILE`.
+//!
+//! Supported cipher suites:
+//! - TLS 1.3: `TLS_AES_128_GCM_SHA256` (0x1301), `TLS_AES_256_GCM_SHA384` (0x1302),
+//!   and RFC 8998 `TLS_SM4_GCM_SM3` (0x00C6)
+//! - TLCP (GM/T 0024): `ECC_SM4_GCM_SM3` (0xE053) and `ECC_SM4_CBC_SM3` (0xE013) via SM3-PRF
 
 use std::collections::HashMap;
 
+use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes128Gcm, Aes256Gcm, KeyInit, Nonce};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm, KeyInit, Nonce};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use sha2::{Sha256, Sha384};
+use sm3::Sm3;
+use sm4::cipher::{BlockDecrypt, BlockEncrypt, generic_array::GenericArray};
+use sm4::Sm4;
 use wirefin_core::{DecodedPacket, Direction, FlowChain, LayerLevel, PacketId};
 
 use crate::sslkeylog::{KeyLogLabel, SslKeyLog, find_flow_client_random};
+
+/// Pure-Rust `SM4-GCM` constructed via `aes_gcm::AesGcm<Sm4, U12>`.
+pub type Sm4Gcm = AesGcm<Sm4, U12>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tls13Cipher {
     Aes128GcmSha256,
     Aes256GcmSha384,
+    Sm4GcmSm3,
 }
 
 impl Tls13Cipher {
@@ -22,6 +36,7 @@ impl Tls13Cipher {
         match id {
             0x1301 => Some(Self::Aes128GcmSha256),
             0x1302 => Some(Self::Aes256GcmSha384),
+            0x00C6 => Some(Self::Sm4GcmSm3),
             _ => None,
         }
     }
@@ -38,13 +53,37 @@ impl Tls13Cipher {
         match self {
             Self::Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
             Self::Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+            Self::Sm4GcmSm3 => "TLS_SM4_GCM_SM3",
         }
     }
 
     pub fn key_len(self) -> usize {
         match self {
-            Self::Aes128GcmSha256 => 16,
+            Self::Aes128GcmSha256 | Self::Sm4GcmSm3 => 16,
             Self::Aes256GcmSha384 => 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlcpCipher {
+    EccSm4CbcSm3, // 0xE013
+    EccSm4GcmSm3, // 0xE053
+}
+
+impl TlcpCipher {
+    pub fn from_id(id: u16) -> Option<Self> {
+        match id {
+            0xE013 => Some(Self::EccSm4CbcSm3),
+            0xE053 => Some(Self::EccSm4GcmSm3),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EccSm4CbcSm3 => "ECC_SM4_CBC_SM3",
+            Self::EccSm4GcmSm3 => "ECC_SM4_GCM_SM3",
         }
     }
 }
@@ -58,6 +97,7 @@ pub struct Tls13TrafficKeys {
 
 #[derive(Debug, Clone)]
 pub struct TlsDecryptResult {
+    #[allow(dead_code)]
     pub client_random: String,
     pub cipher_name: &'static str,
     pub decrypted_count: usize,
@@ -65,8 +105,13 @@ pub struct TlsDecryptResult {
     pub by_packet: HashMap<PacketId, Vec<u8>>,
 }
 
-/// RFC 8446 §7.1 `HKDF-Expand-Label(Secret, Label, Context, Length)`
-pub fn hkdf_expand_label(cipher: Tls13Cipher, secret: &[u8], label: &[u8], out_len: usize) -> Vec<u8> {
+/// RFC 8446 §7.1 / RFC 8998 `HKDF-Expand-Label(Secret, Label, Context, Length)`
+pub fn hkdf_expand_label(
+    cipher: Tls13Cipher,
+    secret: &[u8],
+    label: &[u8],
+    out_len: usize,
+) -> Vec<u8> {
     let mut full_label = Vec::with_capacity(6 + label.len());
     full_label.extend_from_slice(b"tls13 ");
     full_label.extend_from_slice(label);
@@ -87,13 +132,17 @@ pub fn hkdf_expand_label(cipher: Tls13Cipher, secret: &[u8], label: &[u8], out_l
             let hk = Hkdf::<Sha384>::from_prk(secret).expect("valid HKDF-SHA384 secret len");
             hk.expand(&info, &mut okm).expect("valid HKDF expand length");
         }
+        Tls13Cipher::Sm4GcmSm3 => {
+            let hk = Hkdf::<Sm3>::from_prk(secret).expect("valid HKDF-SM3 secret len");
+            hk.expand(&info, &mut okm).expect("valid HKDF expand length");
+        }
     }
     okm
 }
 
 pub fn derive_traffic_keys(cipher: Tls13Cipher, secret: &[u8]) -> Option<Tls13TrafficKeys> {
     let min_secret = match cipher {
-        Tls13Cipher::Aes128GcmSha256 => 32,
+        Tls13Cipher::Aes128GcmSha256 | Tls13Cipher::Sm4GcmSm3 => 32,
         Tls13Cipher::Aes256GcmSha384 => 48,
     };
     if secret.len() < min_secret {
@@ -141,6 +190,10 @@ pub fn decrypt_tls13_record(
             let cipher = Aes256Gcm::new_from_slice(&keys.key).ok()?;
             cipher.decrypt(nonce, payload).ok()?
         }
+        Tls13Cipher::Sm4GcmSm3 => {
+            let cipher = Sm4Gcm::new_from_slice(&keys.key).ok()?;
+            cipher.decrypt(nonce, payload).ok()?
+        }
     };
     // Strip trailing zero padding (RFC 8446 §5.4) and pop inner content type byte.
     while let Some(&0) = plain.last() {
@@ -150,8 +203,140 @@ pub fn decrypt_tls13_record(
     Some((inner_type, plain))
 }
 
-/// Scans a packet's L7 TLS payload for a `ServerHello` handshake record and extracts its cipher suite ID.
-fn extract_server_hello_cipher(tls_payload: &[u8]) -> Option<Tls13Cipher> {
+/// GM/T 0024 / RFC 5246 style `PRF(secret, label, seed)` using `HMAC-SM3`.
+pub fn sm3_prf(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut label_seed = Vec::with_capacity(label.len() + seed.len());
+    label_seed.extend_from_slice(label);
+    label_seed.extend_from_slice(seed);
+
+    let mut out = Vec::with_capacity(out_len);
+    let mut a = label_seed.clone();
+    while out.len() < out_len {
+        let mut mac_a = <Hmac<Sm3> as Mac>::new_from_slice(secret).expect("HMAC-SM3 key");
+        mac_a.update(&a);
+        a = mac_a.finalize().into_bytes().to_vec();
+
+        let mut mac_p = <Hmac<Sm3> as Mac>::new_from_slice(secret).expect("HMAC-SM3 key");
+        mac_p.update(&a);
+        mac_p.update(&label_seed);
+        out.extend_from_slice(&mac_p.finalize().into_bytes());
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// Decrypts a single TLCP `ECC_SM4_GCM_SM3` (0xE053) record body (`explicit_nonce(8) || ct || tag(16)`).
+pub fn decrypt_tlcp_sm4_gcm_record(
+    key: &[u8; 16],
+    implicit_iv: &[u8; 4],
+    seq: u64,
+    content_type: u8,
+    version: [u8; 2],
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    if body.len() < 8 + 16 {
+        return None;
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes[..4].copy_from_slice(implicit_iv);
+    nonce_bytes[4..12].copy_from_slice(&body[..8]);
+    let ciphertext = &body[8..];
+    let plain_len = ciphertext.len() - 16;
+
+    let mut aad = [0u8; 13];
+    aad[..8].copy_from_slice(&seq.to_be_bytes());
+    aad[8] = content_type;
+    aad[9..11].copy_from_slice(&version);
+    aad[11..13].copy_from_slice(&(plain_len as u16).to_be_bytes());
+
+    let cipher = Sm4Gcm::new_from_slice(key).ok()?;
+    cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .ok()
+}
+
+/// Decrypts a single TLCP `ECC_SM4_CBC_SM3` (0xE013) record body (`explicit_iv(16) || cbc_blocks`),
+/// strips TLS padding, and verifies/strips trailing 32-byte HMAC-SM3 tag.
+pub fn decrypt_tlcp_sm4_cbc_record(
+    key: &[u8; 16],
+    mac_key: &[u8],
+    seq: u64,
+    content_type: u8,
+    version: [u8; 2],
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    if body.len() < 16 + 48 || (body.len() - 16) % 16 != 0 {
+        return None;
+    }
+    let cipher = Sm4::new(GenericArray::from_slice(key));
+    let mut prev = [0u8; 16];
+    prev.copy_from_slice(&body[..16]);
+
+    let ct = &body[16..];
+    let mut plain = vec![0u8; ct.len()];
+    for (chunk_in, chunk_out) in ct.chunks_exact(16).zip(plain.chunks_exact_mut(16)) {
+        let mut block = GenericArray::clone_from_slice(chunk_in);
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            chunk_out[i] = block[i] ^ prev[i];
+        }
+        prev.copy_from_slice(chunk_in);
+    }
+
+    let pad_len = *plain.last()? as usize;
+    if plain.len() < pad_len + 1 + 32 {
+        return None;
+    }
+    let pad_start = plain.len() - pad_len - 1;
+    if !plain[pad_start..].iter().all(|&b| b as usize == pad_len) {
+        return None;
+    }
+    plain.truncate(pad_start);
+    if plain.len() < 32 {
+        return None;
+    }
+    let mac_off = plain.len() - 32;
+    let recv_mac = &plain[mac_off..];
+    let payload = &plain[..mac_off];
+
+    let mut mac = <Hmac<Sm3> as Mac>::new_from_slice(mac_key).ok()?;
+    mac.update(&seq.to_be_bytes());
+    mac.update(&[content_type, version[0], version[1]]);
+    mac.update(&(payload.len() as u16).to_be_bytes());
+    mac.update(payload);
+    mac.verify_slice(recv_mac).ok()?;
+
+    Some(payload.to_vec())
+}
+
+#[allow(dead_code)]
+fn sm4_cbc_encrypt_blocks(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let cipher = Sm4::new(GenericArray::from_slice(key));
+    let mut prev = *iv;
+    let mut out = Vec::with_capacity(16 + plaintext.len());
+    out.extend_from_slice(iv);
+    for chunk in plaintext.chunks_exact(16) {
+        let mut block = [0u8; 16];
+        for i in 0..16 {
+            block[i] = chunk[i] ^ prev[i];
+        }
+        let mut ga = GenericArray::clone_from_slice(&block);
+        cipher.encrypt_block(&mut ga);
+        out.extend_from_slice(&ga);
+        prev.copy_from_slice(&ga);
+    }
+    out
+}
+
+/// Scans a packet's L7 TLS payload for a `ServerHello` handshake record and extracts its cipher suite ID
+/// and 32-byte server random.
+fn extract_server_hello_info(tls_payload: &[u8]) -> Option<(u16, [u8; 32])> {
     let mut off = 0usize;
     while off + 5 <= tls_payload.len() {
         let rec_type = tls_payload[off];
@@ -164,13 +349,13 @@ fn extract_server_hello_cipher(tls_payload: &[u8]) -> Option<Tls13Cipher> {
         let body = &tls_payload[start..end];
         if rec_type == 0x16 && body.len() >= 4 + 2 + 32 + 1 && body[0] == 0x02 {
             // ServerHello: msg_type(1) + len(3) + legacy_version(2) + random(32) + session_id_len(1)
+            let mut srv_rand = [0u8; 32];
+            srv_rand.copy_from_slice(&body[6..38]);
             let sid_len = body[38] as usize;
             let cs_off = 39 + sid_len;
             if cs_off + 2 <= body.len() {
                 let cs_id = u16::from_be_bytes([body[cs_off], body[cs_off + 1]]);
-                if let Some(c) = Tls13Cipher::from_iana_id(cs_id) {
-                    return Some(c);
-                }
+                return Some((cs_id, srv_rand));
             }
         }
         off = end;
@@ -178,25 +363,50 @@ fn extract_server_hello_cipher(tls_payload: &[u8]) -> Option<Tls13Cipher> {
     None
 }
 
-fn find_flow_cipher<'a>(packets: impl IntoIterator<Item = &'a DecodedPacket>) -> Option<Tls13Cipher> {
+fn find_flow_server_hello<'a>(
+    packets: impl IntoIterator<Item = &'a DecodedPacket>,
+) -> Option<(u16, [u8; 32])> {
     for pkt in packets {
         let Some(l7) = pkt.layers.iter().find(|l| l.level == LayerLevel::L7) else {
             continue;
         };
         let range = l7.byte_range.start..l7.byte_range.end;
         if let Some(slice) = pkt.raw_bytes.get(range)
-            && let Some(c) = extract_server_hello_cipher(slice)
+            && let Some(info) = extract_server_hello_info(slice)
         {
-            return Some(c);
+            return Some(info);
         }
     }
     None
 }
 
-/// Attempts to decrypt TLS 1.3 Application Data records across a `FlowChain` using `keylog`.
+/// Attempts to decrypt TLS 1.3 (including RFC 8998 `TLS_SM4_GCM_SM3`) or TLCP (`ECC_SM4_GCM_SM3` /
+/// `ECC_SM4_CBC_SM3`) Application Data records across a `FlowChain` using `keylog`.
 pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDecryptResult> {
-    let client_random = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
+    let client_random =
+        find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
     let entries = keylog.by_client_random.get(&client_random)?;
+    let sh_info = find_flow_server_hello(flow.stages.iter().flat_map(|s| s.packets.iter()));
+
+    // Check TLCP (GM/T 0024) first when ServerHello negotiates 0xE013 / 0xE053 and CLIENT_RANDOM is present.
+    if let Some((cs_id, srv_rand)) = sh_info
+        && let Some(tlcp_cipher) = TlcpCipher::from_id(cs_id)
+        && let Some(master_secret) = entries
+            .iter()
+            .find(|e| e.label == KeyLogLabel::ClientRandom)
+            .and_then(|e| hex::decode(&e.secret_hex).ok())
+        && let Ok(cli_rand) = hex::decode(&client_random)
+        && cli_rand.len() == 32
+    {
+        return decrypt_flow_tlcp(
+            flow,
+            client_random,
+            tlcp_cipher,
+            &master_secret,
+            &cli_rand,
+            &srv_rand,
+        );
+    }
 
     let client_secret = entries
         .iter()
@@ -216,7 +426,8 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
         .or(server_secret.as_ref())
         .map(|s| s.len())
         .unwrap_or(0);
-    let cipher = find_flow_cipher(flow.stages.iter().flat_map(|s| s.packets.iter()))
+    let cipher = sh_info
+        .and_then(|(id, _)| Tls13Cipher::from_iana_id(id))
         .or_else(|| Tls13Cipher::from_secret_len(sample_len))?;
 
     let client_keys = client_secret
@@ -271,7 +482,112 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
                     match decrypt_tls13_record(keys, cur_seq, &hdr, body) {
                         Some((0x17, plain)) if !plain.is_empty() => {
                             decrypted_count += 1;
-                            by_packet.entry(pkt.id).or_default().extend_from_slice(&plain);
+                            by_packet
+                                .entry(pkt.id)
+                                .or_default()
+                                .extend_from_slice(&plain);
+                        }
+                        Some(_) => {}
+                        None => {
+                            failed_count += 1;
+                        }
+                    }
+                }
+                off = end;
+            }
+        }
+    }
+
+    Some(TlsDecryptResult {
+        client_random,
+        cipher_name: cipher.name(),
+        decrypted_count,
+        failed_count,
+        by_packet,
+    })
+}
+
+fn decrypt_flow_tlcp(
+    flow: &FlowChain,
+    client_random: String,
+    cipher: TlcpCipher,
+    master_secret: &[u8],
+    cli_rand: &[u8],
+    srv_rand: &[u8; 32],
+) -> Option<TlsDecryptResult> {
+    let mut seed = [0u8; 64];
+    seed[..32].copy_from_slice(srv_rand);
+    seed[32..].copy_from_slice(cli_rand);
+
+    let (mac_len, iv_len) = match cipher {
+        TlcpCipher::EccSm4CbcSm3 => (32usize, 16usize),
+        TlcpCipher::EccSm4GcmSm3 => (0usize, 4usize),
+    };
+    let key_len = 16usize;
+    let total = 2 * mac_len + 2 * key_len + 2 * iv_len;
+    let block = sm3_prf(master_secret, b"key expansion", &seed, total);
+
+    let cli_mac = &block[0..mac_len];
+    let srv_mac = &block[mac_len..2 * mac_len];
+    let mut cli_key = [0u8; 16];
+    let mut srv_key = [0u8; 16];
+    let k_off = 2 * mac_len;
+    cli_key.copy_from_slice(&block[k_off..k_off + 16]);
+    srv_key.copy_from_slice(&block[k_off + 16..k_off + 32]);
+    let iv_off = k_off + 32;
+    let cli_iv = &block[iv_off..iv_off + iv_len];
+    let srv_iv = &block[iv_off + iv_len..iv_off + 2 * iv_len];
+
+    let mut client_seq: u64 = 0;
+    let mut server_seq: u64 = 0;
+    let mut decrypted_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut by_packet: HashMap<PacketId, Vec<u8>> = HashMap::new();
+
+    for st in &flow.stages {
+        for pkt in &st.packets {
+            let Some(l7) = pkt.layers.iter().find(|l| l.level == LayerLevel::L7) else {
+                continue;
+            };
+            let Some(slice) = pkt.raw_bytes.get(l7.byte_range.start..l7.byte_range.end) else {
+                continue;
+            };
+            let (key, mac_key, iv, seq_ref) = match pkt.direction {
+                Direction::Outbound => (&cli_key, cli_mac, cli_iv, &mut client_seq),
+                Direction::Inbound => (&srv_key, srv_mac, srv_iv, &mut server_seq),
+                _ => continue,
+            };
+
+            let mut off = 0usize;
+            while off + 5 <= slice.len() {
+                let rec_type = slice[off];
+                let version = [slice[off + 1], slice[off + 2]];
+                let rec_len = u16::from_be_bytes([slice[off + 3], slice[off + 4]]) as usize;
+                let end = off + 5 + rec_len;
+                if end > slice.len() {
+                    break;
+                }
+                if rec_type == 0x17 {
+                    let body = &slice[off + 5..end];
+                    let cur_seq = *seq_ref;
+                    *seq_ref += 1;
+                    let dec = match cipher {
+                        TlcpCipher::EccSm4GcmSm3 => {
+                            let mut imp = [0u8; 4];
+                            imp.copy_from_slice(&iv[..4]);
+                            decrypt_tlcp_sm4_gcm_record(key, &imp, cur_seq, rec_type, version, body)
+                        }
+                        TlcpCipher::EccSm4CbcSm3 => decrypt_tlcp_sm4_cbc_record(
+                            key, mac_key, cur_seq, rec_type, version, body,
+                        ),
+                    };
+                    match dec {
+                        Some(plain) if !plain.is_empty() => {
+                            decrypted_count += 1;
+                            by_packet
+                                .entry(pkt.id)
+                                .or_default()
+                                .extend_from_slice(&plain);
                         }
                         Some(_) => {}
                         None => {
@@ -315,15 +631,15 @@ pub fn format_decrypted_text(bytes: &[u8], max_chars: usize) -> String {
 mod tests {
     use super::*;
 
-    fn roundtrip_cipher(cipher: Tls13Cipher, secret: &[u8], plaintext: &[u8]) {
+    fn roundtrip_tls13(cipher: Tls13Cipher, secret: &[u8], plaintext: &[u8]) {
         let keys = derive_traffic_keys(cipher, secret).expect("derive keys");
         let seq = 3u64;
         let nonce_bytes = make_nonce(&keys.iv, seq);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let mut inner = plaintext.to_vec();
-        inner.push(0x17); // inner content type: Application Data
-        inner.extend_from_slice(&[0u8; 4]); // optional zero padding
+        inner.push(0x17);
+        inner.extend_from_slice(&[0u8; 4]);
 
         let enc_len = inner.len() + 16;
         let header: [u8; 5] = [
@@ -343,6 +659,10 @@ mod tests {
                 .unwrap()
                 .encrypt(nonce, Payload { msg: &inner, aad: &header })
                 .unwrap(),
+            Tls13Cipher::Sm4GcmSm3 => Sm4Gcm::new_from_slice(&keys.key)
+                .unwrap()
+                .encrypt(nonce, Payload { msg: &inner, aad: &header })
+                .unwrap(),
         };
 
         let (inner_type, decrypted) =
@@ -352,9 +672,68 @@ mod tests {
     }
 
     #[test]
-    fn roundtrips_tls13_aes128_and_aes256_gcm() {
+    fn roundtrips_tls13_aes128_aes256_and_sm4_gcm_sm3() {
         let http = b"GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n";
-        roundtrip_cipher(Tls13Cipher::Aes128GcmSha256, &[0x42u8; 32], http);
-        roundtrip_cipher(Tls13Cipher::Aes256GcmSha384, &[0x99u8; 48], http);
+        roundtrip_tls13(Tls13Cipher::Aes128GcmSha256, &[0x42u8; 32], http);
+        roundtrip_tls13(Tls13Cipher::Aes256GcmSha384, &[0x99u8; 48], http);
+        roundtrip_tls13(Tls13Cipher::Sm4GcmSm3, &[0x77u8; 32], http);
+    }
+
+    #[test]
+    fn roundtrips_tlcp_sm4_gcm_sm3() {
+        let http = b"GET /gm HTTP/1.1\r\nHost: gm.example.cn\r\n\r\n";
+        let key = [0x11u8; 16];
+        let implicit_iv = [0x22u8; 4];
+        let explicit_nonce = [0x33u8; 8];
+        let seq = 5u64;
+        let version = [0x01, 0x01];
+
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&implicit_iv);
+        nonce[4..].copy_from_slice(&explicit_nonce);
+
+        let mut aad = [0u8; 13];
+        aad[..8].copy_from_slice(&seq.to_be_bytes());
+        aad[8] = 0x17;
+        aad[9..11].copy_from_slice(&version);
+        aad[11..13].copy_from_slice(&(http.len() as u16).to_be_bytes());
+
+        let ct = Sm4Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: http, aad: &aad })
+            .unwrap();
+        let mut body = explicit_nonce.to_vec();
+        body.extend_from_slice(&ct);
+
+        let plain = decrypt_tlcp_sm4_gcm_record(&key, &implicit_iv, seq, 0x17, version, &body)
+            .expect("decrypt tlcp sm4-gcm");
+        assert_eq!(plain, http);
+    }
+
+    #[test]
+    fn roundtrips_tlcp_sm4_cbc_sm3() {
+        let http = b"POST /api HTTP/1.1\r\n\r\n{\"ok\":true}";
+        let key = [0xAAu8; 16];
+        let mac_key = [0xBBu8; 32];
+        let iv = [0xCCu8; 16];
+        let seq = 2u64;
+        let version = [0x01, 0x01];
+
+        let mut mac = <Hmac<Sm3> as Mac>::new_from_slice(&mac_key).unwrap();
+        mac.update(&seq.to_be_bytes());
+        mac.update(&[0x17, version[0], version[1]]);
+        mac.update(&(http.len() as u16).to_be_bytes());
+        mac.update(http);
+        let tag = mac.finalize().into_bytes();
+
+        let mut buf = http.to_vec();
+        buf.extend_from_slice(&tag);
+        let pad_len = 15 - (buf.len() % 16);
+        buf.extend(std::iter::repeat_n(pad_len as u8, pad_len + 1));
+        let body = sm4_cbc_encrypt_blocks(&key, &iv, &buf);
+
+        let plain = decrypt_tlcp_sm4_cbc_record(&key, &mac_key, seq, 0x17, version, &body)
+            .expect("decrypt tlcp sm4-cbc");
+        assert_eq!(plain, http);
     }
 }

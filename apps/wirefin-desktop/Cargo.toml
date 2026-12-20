@@ -18,7 +18,10 @@ aes-gcm = "0.10.3"
 gpui-kit.workspace = true
 hex = "0.4.3"
 hkdf = "0.12.4"
+hmac = "0.12.1"
 sha2 = "0.10.9"
+sm3 = "0.4"
+sm4 = "0.5"
 wirefin-ai = { path = "../../crates/wirefin-ai" }
 wirefin-analyzer = { path = "../../crates/wirefin-analyzer" }
 wirefin-capture = { path = "../../crates/wirefin-capture" }
