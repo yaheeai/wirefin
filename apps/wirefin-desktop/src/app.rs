@@ -2004,7 +2004,7 @@ impl WirefinApp {
             }
         }
 
-        const MAX_FLOW_DOTS: usize = 28;
+        const MAX_FLOW_DOTS: usize = 64;
         let flow_rail = if flows.is_empty() {
             None
         } else {
@@ -2016,9 +2016,9 @@ impl WirefinApp {
                 .w(px(14.))
                 .h_full()
                 .flex_shrink_0()
-                .my_2()
+                .my_1()
                 .mr_1()
-                .py(px(6.))
+                .py(px(4.))
                 .items_center()
                 .justify_between()
                 .rounded(px(7.))
@@ -2026,41 +2026,20 @@ impl WirefinApp {
                 .border_color(border)
                 .bg(pal.surface);
             for di in 0..dot_count {
-                let start = di * n / dot_count;
-                let end = ((di + 1) * n / dot_count).max(start + 1).min(n);
-                let bucket = &flows[start..end];
-                let mut is_sel = false;
-                let mut err_cnt = 0usize;
-                let mut warn_cnt = 0usize;
-                let mut target_flow = bucket[0];
-                for f in bucket {
-                    if self.selection.selected_flow == Some(f.id) {
-                        is_sel = true;
-                        target_flow = f;
-                    }
-                    match f.severity {
-                        Severity::Error => {
-                            if !is_sel && err_cnt == 0 {
-                                target_flow = f;
-                            }
-                            err_cnt += 1;
-                        }
-                        Severity::Warn => {
-                            if !is_sel && err_cnt == 0 && warn_cnt == 0 {
-                                target_flow = f;
-                            }
-                            warn_cnt += 1;
-                        }
-                        _ => {}
-                    }
-                }
+                let idx = if dot_count <= 1 {
+                    0
+                } else {
+                    di * (n - 1) / (dot_count - 1)
+                };
+                let target_flow = flows[idx];
                 let target_id = target_flow.id;
+                let is_sel = self.selection.selected_flow == Some(target_id);
+                let is_hovered = self.hovered_flow_dot == Some(di);
                 let tip_label = format!(
                     "{} · {}",
                     target_flow.title,
                     format_duration_ns(target_flow.duration_ns())
                 );
-                let is_hovered = self.hovered_flow_dot == Some(di);
                 let ratio = if dot_count <= 1 {
                     0.0_f32
                 } else {
@@ -2071,19 +2050,20 @@ impl WirefinApp {
                     pal.fg
                 } else if is_hovered {
                     pal.brand
-                } else if err_cnt * 4 >= bucket.len() {
-                    err_color
-                } else if (err_cnt + warn_cnt) * 4 >= bucket.len() {
-                    warn_color
                 } else {
-                    pal.faint
+                    match target_flow.severity {
+                        Severity::Error => err_color,
+                        Severity::Warn => warn_color,
+                        Severity::Ok => ok_color,
+                    }
                 };
                 rail = rail.child(
                     div()
                         .id(("flow-dot", di))
                         .relative()
                         .w(px(12.))
-                        .h(px(10.))
+                        .flex_1()
+                        .min_h(px(6.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2092,8 +2072,7 @@ impl WirefinApp {
                             if *hovered {
                                 this.hovered_flow_dot = Some(di);
                                 let max_y = this.flows_scroll.max_offset().y;
-                                this.flows_scroll
-                                    .set_offset(point(px(0.), -(max_y * ratio)));
+                                this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
                             } else if this.hovered_flow_dot == Some(di) {
                                 this.hovered_flow_dot = None;
                             }
@@ -2101,8 +2080,7 @@ impl WirefinApp {
                         }))
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             let max_y = this.flows_scroll.max_offset().y;
-                            this.flows_scroll
-                                .set_offset(point(px(0.), -(max_y * ratio)));
+                            this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
                             this.select_flow(target_id, cx);
                         }))
                         .child(div().w(dot_sz).h(dot_sz).rounded(px(4.)).bg(dot_bg))
@@ -2111,9 +2089,9 @@ impl WirefinApp {
                                 div()
                                     .absolute()
                                     .right(px(18.))
-                                    .max_w(px(220.))
+                                    .w(px(210.))
                                     .px_2()
-                                    .py(px(3.))
+                                    .py(px(4.))
                                     .rounded(px(6.))
                                     .border_1()
                                     .border_color(pal.border_strong)
@@ -2930,7 +2908,7 @@ impl WirefinApp {
                     ),
             )
             .child({
-                const MAX_TF_DOTS: usize = 28;
+                const MAX_TF_DOTS: usize = 64;
                 let mut tf_items: Vec<&DecodedPacket> = Vec::new();
                 for st in &flow.stages {
                     for p in &st.packets {
@@ -2948,9 +2926,9 @@ impl WirefinApp {
                         .w(px(14.))
                         .h_full()
                         .flex_shrink_0()
-                        .my_2()
+                        .my_1()
                         .mr_1()
-                        .py(px(6.))
+                        .py(px(4.))
                         .items_center()
                         .justify_between()
                         .rounded(px(7.))
@@ -2958,42 +2936,21 @@ impl WirefinApp {
                         .border_color(border)
                         .bg(pal.surface);
                     for di in 0..dot_count {
-                        let start = di * n / dot_count;
-                        let end = ((di + 1) * n / dot_count).max(start + 1).min(n);
-                        let bucket = &tf_items[start..end];
-                        let mut is_sel = false;
-                        let mut err_cnt = 0usize;
-                        let mut retrans_cnt = 0usize;
-                        let mut target_pkt = bucket[0];
-                        for &p in bucket {
-                            if selected_pkt_id == Some(p.id) {
-                                is_sel = true;
-                                target_pkt = p;
-                            }
-                            match p.direction {
-                                Direction::Error => {
-                                    if !is_sel && err_cnt == 0 {
-                                        target_pkt = p;
-                                    }
-                                    err_cnt += 1;
-                                }
-                                Direction::Retransmission => {
-                                    if !is_sel && err_cnt == 0 && retrans_cnt == 0 {
-                                        target_pkt = p;
-                                    }
-                                    retrans_cnt += 1;
-                                }
-                                _ => {}
-                            }
-                        }
+                        let idx = if dot_count <= 1 {
+                            0
+                        } else {
+                            di * (n - 1) / (dot_count - 1)
+                        };
+                        let target_pkt = tf_items[idx];
                         let target_pid = target_pkt.id;
+                        let is_sel = selected_pkt_id == Some(target_pid);
+                        let is_hovered = self.hovered_tf_dot == Some(di);
                         let tip_label = format!(
                             "#{} · +{} · {}",
                             target_pkt.frame_no,
                             format_duration_ns(target_pkt.rel_ns),
                             target_pkt.summary
                         );
-                        let is_hovered = self.hovered_tf_dot == Some(di);
                         let ratio = if dot_count <= 1 {
                             0.0_f32
                         } else {
@@ -3004,19 +2961,21 @@ impl WirefinApp {
                             pal.fg
                         } else if is_hovered {
                             pal.brand
-                        } else if err_cnt > 0 {
-                            err_color
-                        } else if retrans_cnt > 0 {
-                            warn_color
                         } else {
-                            pal.faint
+                            match target_pkt.direction {
+                                Direction::Error => err_color,
+                                Direction::Retransmission => warn_color,
+                                Direction::Outbound => out_color,
+                                Direction::Inbound => in_color,
+                            }
                         };
                         rail = rail.child(
                             div()
                                 .id(("tf-dot", di))
                                 .relative()
                                 .w(px(12.))
-                                .h(px(10.))
+                                .flex_1()
+                                .min_h(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3044,9 +3003,9 @@ impl WirefinApp {
                                         div()
                                             .absolute()
                                             .right(px(18.))
-                                            .max_w(px(260.))
+                                            .w(px(250.))
                                             .px_2()
-                                            .py(px(3.))
+                                            .py(px(4.))
                                             .rounded(px(6.))
                                             .border_1()
                                             .border_color(pal.border_strong)
