@@ -14,7 +14,11 @@ name = "wirefin-desktop"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10.3"
 gpui-kit.workspace = true
+hex = "0.4.3"
+hkdf = "0.12.4"
+sha2 = "0.10.9"
 wirefin-ai = { path = "../../crates/wirefin-ai" }
 wirefin-analyzer = { path = "../../crates/wirefin-analyzer" }
 wirefin-capture = { path = "../../crates/wirefin-capture" }

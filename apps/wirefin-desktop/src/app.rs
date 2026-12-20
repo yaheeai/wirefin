@@ -34,6 +34,7 @@ use wirefin_core::{
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{ExpertSeverity, collect_expert_info};
 use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog};
+use crate::tls_decrypt::{decrypt_flow_tls13, format_decrypted_text};
 use crate::stats::{compute_capture_stats, format_bytes};
 use crate::tcp_trend::compute_tcp_trend;
 use crate::view_model::{
@@ -1410,6 +1411,9 @@ impl WirefinApp {
 
         let title = format!("Follow Stream · {} ↔ {}", flow.key.client, flow.key.server);
         let proto = flow.app_proto.label();
+        let tls_decrypted = self
+            .effective_sslkeylog(flow.id)
+            .and_then(|(log, _)| decrypt_flow_tls13(flow, log));
 
         const MAX_STREAM_CHUNKS: usize = 120;
         const MAX_STREAM_TEXT_CHARS: usize = 16_384;
@@ -1433,6 +1437,11 @@ impl WirefinApp {
                         ));
                     }
                     h
+                } else if let Some(plain_bytes) = tls_decrypted
+                    .as_ref()
+                    .and_then(|r| r.by_packet.get(&pkt.id))
+                {
+                    format_decrypted_text(plain_bytes, MAX_STREAM_TEXT_CHARS)
                 } else if let Some(full_l7) = extract_full_l7_text(pkt, MAX_STREAM_TEXT_CHARS) {
                     full_l7
                 } else if let Some(ref preview) = pkt.payload_preview
@@ -1474,15 +1483,21 @@ impl WirefinApp {
             }
         }
 
+        let tls_badge = tls_decrypted
+            .as_ref()
+            .filter(|r| r.decrypted_count > 0)
+            .map(|r| format!(" · TLS 1.3 已解密 {} 条 ({})", r.decrypted_count, r.cipher_name))
+            .unwrap_or_default();
         let meta_text = format!(
-            "{proto} · {} 个载荷片段 · 约 {} B{}",
+            "{proto} · {} 个载荷片段 · 约 {} B{}{}",
             chunks.len(),
             total_bytes,
             if truncated {
                 "（已截取前 120 段）"
             } else {
                 ""
-            }
+            },
+            tls_badge
         );
 
         let mut body = v_flex()
@@ -8239,9 +8254,18 @@ impl WirefinApp {
                             .map(|e| e.label_raw.as_str())
                             .collect::<Vec<_>>()
                             .join(", ");
+                        let dec_note = match decrypt_flow_tls13(flow, eff_log) {
+                            Some(r) if r.decrypted_count > 0 => {
+                                format!(" · 已解密 {} 条记录 ({})", r.decrypted_count, r.cipher_name)
+                            }
+                            Some(r) if r.failed_count > 0 => {
+                                format!(" · 解密失败 {} 条 ({})", r.failed_count, r.cipher_name)
+                            }
+                            _ => String::new(),
+                        };
                         Some((
                             format!(
-                                "✓ 已匹配 ClientHello ({}…) · {scope} · {labels}",
+                                "✓ 已匹配 ClientHello ({}…) · {scope} · {labels}{dec_note}",
                                 &cr[..12]
                             ),
                             pal.green,
