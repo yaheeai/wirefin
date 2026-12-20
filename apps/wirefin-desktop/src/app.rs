@@ -1961,14 +1961,9 @@ impl WirefinApp {
                         .border_t_1()
                         .border_color(border)
                         .bg(pal.shell)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(SharedString::from(format!(
-                                    "已显示 {flow_limit} / {total_visible_flows}（余 {hidden}）"
-                                ))),
-                        )
+                        .child(div().text_xs().text_color(muted).child(SharedString::from(
+                            format!("已显示 {flow_limit} / {total_visible_flows}（余 {hidden}）"),
+                        )))
                         .child(
                             h_flex()
                                 .gap_1()
@@ -1997,6 +1992,85 @@ impl WirefinApp {
                 );
             }
         }
+
+        const MAX_FLOW_DOTS: usize = 28;
+        let flow_rail = if flows.is_empty() {
+            None
+        } else {
+            let n = flows.len();
+            let dot_count = n.min(MAX_FLOW_DOTS);
+            let mut rail = v_flex()
+                .id("flows-dot-rail")
+                .w(px(14.))
+                .flex_shrink_0()
+                .my_2()
+                .mr_1()
+                .py(px(6.))
+                .items_center()
+                .justify_between()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(border)
+                .bg(pal.surface);
+            for di in 0..dot_count {
+                let start = di * n / dot_count;
+                let end = ((di + 1) * n / dot_count).max(start + 1).min(n);
+                let bucket = &flows[start..end];
+                let mut is_sel = false;
+                let mut worst = Severity::Ok;
+                let mut target_id = bucket[0].id;
+                for f in bucket {
+                    if self.selection.selected_flow == Some(f.id) {
+                        is_sel = true;
+                        target_id = f.id;
+                    }
+                    match f.severity {
+                        Severity::Error => {
+                            if worst != Severity::Error {
+                                target_id = f.id;
+                            }
+                            worst = Severity::Error;
+                        }
+                        Severity::Warn if worst == Severity::Ok => {
+                            worst = Severity::Warn;
+                            target_id = f.id;
+                        }
+                        _ => {}
+                    }
+                }
+                let dot_sz = if is_sel { px(7.) } else { px(4.) };
+                let dot_bg = if is_sel {
+                    pal.fg
+                } else {
+                    match worst {
+                        Severity::Error => err_color,
+                        Severity::Warn => warn_color,
+                        Severity::Ok => pal.faint,
+                    }
+                };
+                rail = rail.child(
+                    div()
+                        .id(("flow-dot", di))
+                        .w(px(10.))
+                        .h(px(10.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.select_flow(target_id, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(dot_sz)
+                                .h(dot_sz)
+                                .rounded(px(4.))
+                                .bg(dot_bg),
+                        ),
+                );
+            }
+            Some(rail)
+        };
 
         v_flex()
             .size_full()
@@ -2157,7 +2231,14 @@ impl WirefinApp {
                         )
                     }),
             )
-            .child(list)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(list)
+                    .when_some(flow_rail, |el, rail| el.child(rail)),
+            )
     }
 
     fn filter_pill(
@@ -2785,7 +2866,102 @@ impl WirefinApp {
                             .child("间隔 Δt"),
                     ),
             )
-            .child(timeline)
+            .child({
+                const MAX_TF_DOTS: usize = 28;
+                // 汇总会话内所有包（或空时退回空轨）用于右侧圆点定位导航条
+                let mut tf_items: Vec<(PacketId, Direction, bool)> = Vec::new();
+                for st in &flow.stages {
+                    for p in &st.packets {
+                        tf_items.push((p.id, p.direction, selected_pkt_id == Some(p.id)));
+                    }
+                }
+                let tf_rail = if tf_items.is_empty() {
+                    None
+                } else {
+                    let n = tf_items.len();
+                    let dot_count = n.min(MAX_TF_DOTS);
+                    let mut rail = v_flex()
+                        .id("timeflow-dot-rail")
+                        .w(px(14.))
+                        .flex_shrink_0()
+                        .my_2()
+                        .mr_1()
+                        .py(px(6.))
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(pal.surface);
+                    for di in 0..dot_count {
+                        let start = di * n / dot_count;
+                        let end = ((di + 1) * n / dot_count).max(start + 1).min(n);
+                        let bucket = &tf_items[start..end];
+                        let mut is_sel = false;
+                        let mut has_err = false;
+                        let mut has_retrans = false;
+                        let mut target_pid = bucket[0].0;
+                        for &(pid, dir, sel) in bucket {
+                            if sel {
+                                is_sel = true;
+                                target_pid = pid;
+                            }
+                            match dir {
+                                Direction::Error => {
+                                    if !has_err && !is_sel {
+                                        target_pid = pid;
+                                    }
+                                    has_err = true;
+                                }
+                                Direction::Retransmission => {
+                                    if !has_err && !has_retrans && !is_sel {
+                                        target_pid = pid;
+                                    }
+                                    has_retrans = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        let dot_sz = if is_sel { px(7.) } else { px(4.) };
+                        let dot_bg = if is_sel {
+                            pal.fg
+                        } else if has_err {
+                            err_color
+                        } else if has_retrans {
+                            warn_color
+                        } else {
+                            pal.faint
+                        };
+                        rail = rail.child(
+                            div()
+                                .id(("tf-dot", di))
+                                .w(px(10.))
+                                .h(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.select_packet(target_pid, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(dot_sz)
+                                        .h(dot_sz)
+                                        .rounded(px(4.))
+                                        .bg(dot_bg),
+                                ),
+                        );
+                    }
+                    Some(rail)
+                };
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(timeline)
+                    .when_some(tf_rail, |el, rail| el.child(rail))
+            })
     }
 
     fn render_packet(&self, cx: &mut Context<Self>) -> impl IntoElement {
