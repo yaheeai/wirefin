@@ -898,8 +898,7 @@ impl WirefinApp {
                                     this.toggle_menu("help", cx);
                                 }))
                                 .child("帮助"),
-                        )
-,
+                        ),
                 )
                 .child(
                     h_flex()
@@ -2120,11 +2119,14 @@ impl WirefinApp {
         let selected_pair = selected_pkt_id.and_then(|pid| flow.find_packet(pid)?.pair_id);
 
         // O(N) 预构建 pair_id -> 关联包映射，避免逐行 O(N²) 扫描导致高包量丢帧
-        let mut peer_map: HashMap<u64, Vec<(PacketId, u32)>> = HashMap::new();
+        let mut peer_map: HashMap<u64, Vec<(PacketId, u64)>> = HashMap::new();
         for stage in &flow.stages {
             for pkt in &stage.packets {
                 if let Some(pair_id) = pkt.pair_id {
-                    peer_map.entry(pair_id).or_default().push((pkt.id, pkt.frame_no));
+                    peer_map
+                        .entry(pair_id)
+                        .or_default()
+                        .push((pkt.id, pkt.frame_no));
                 }
             }
         }
@@ -2323,9 +2325,13 @@ impl WirefinApp {
             if total_in_stage > pkt_limit {
                 let hidden = total_in_stage - pkt_limit;
                 let hint = if self.capture_running {
-                    format!("仅渲染最新 {pkt_limit} / 共 {total_in_stage} 个包（已折叠更早的 {hidden} 个包以保证流畅）")
+                    format!(
+                        "仅渲染最新 {pkt_limit} / 共 {total_in_stage} 个包（已折叠更早的 {hidden} 个包以保证流畅）"
+                    )
                 } else {
-                    format!("已显示 {pkt_limit} / 共 {total_in_stage} 个包（剩余 {hidden} 个包未展开）")
+                    format!(
+                        "已显示 {pkt_limit} / 共 {total_in_stage} 个包（剩余 {hidden} 个包未展开）"
+                    )
                 };
                 timeline = timeline.child(
                     h_flex()
