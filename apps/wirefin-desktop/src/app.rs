@@ -167,6 +167,8 @@ pub(crate) struct WirefinApp {
     sslkeylog_open: bool,
     sslkeylog_input: Entity<InputState>,
     sslkeylog: Option<SslKeyLog>,
+    flow_sslkeylogs: HashMap<FlowId, SslKeyLog>,
+    sslkeylog_target_flow: Option<FlowId>,
     sslkeylog_status: String,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
@@ -274,9 +276,47 @@ impl WirefinApp {
             sslkeylog_open: false,
             sslkeylog_input,
             sslkeylog: None,
+            flow_sslkeylogs: HashMap::new(),
+            sslkeylog_target_flow: None,
             sslkeylog_status: String::new(),
             flow_ctx_pos: None,
         }
+    }
+
+    #[allow(dead_code)]
+    fn effective_sslkeylog(&self, flow_id: FlowId) -> Option<(&SslKeyLog, bool)> {
+        if let Some(log) = self.flow_sslkeylogs.get(&flow_id) {
+            Some((log, true))
+        } else {
+            self.sslkeylog.as_ref().map(|log| (log, false))
+        }
+    }
+
+    fn open_sslkeylog_modal(
+        &mut self,
+        target_flow: Option<FlowId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sslkeylog_target_flow = target_flow;
+        let prefill = match target_flow {
+            Some(fid) => self
+                .flow_sslkeylogs
+                .get(&fid)
+                .map(|l| l.path.clone())
+                .unwrap_or_default(),
+            None => self
+                .sslkeylog
+                .as_ref()
+                .map(|l| l.path.clone())
+                .unwrap_or_else(|| std::env::var("SSLKEYLOGFILE").unwrap_or_default()),
+        };
+        self.sslkeylog_input.update(cx, |inp, cx| {
+            inp.set_value(prefill, window, cx);
+        });
+        self.sslkeylog_status.clear();
+        self.sslkeylog_open = true;
+        cx.notify();
     }
 
     fn persist_ai_settings(&mut self) {
@@ -1148,6 +1188,33 @@ impl WirefinApp {
                         )
                         .child(
                             div()
+                                .id("tb-menu-tools")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(if self.open_menu == Some("tools") {
+                                    pal.surface_selected
+                                } else {
+                                    pal.shell
+                                })
+                                .text_color(if self.open_menu == Some("tools") {
+                                    pal.fg
+                                } else {
+                                    pal.muted
+                                })
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.toggle_menu("tools", cx);
+                                }))
+                                .child("工具"),
+                        )
+                        .child(
+                            div()
                                 .id("tb-menu-help")
                                 .h(px(26.))
                                 .px(px(10.))
@@ -1709,10 +1776,34 @@ impl WirefinApp {
                     },
                     cx,
                 )),
-            "help" => v_flex()
+            "tools" => v_flex()
                 .absolute()
                 .top(px(40.))
                 .left(px(196.))
+                .min_w(px(240.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pal.border_strong)
+                .bg(pal.surface)
+                .shadow_md()
+                .child(self.menu_item(
+                    "tools-default-sslkeylog",
+                    if self.sslkeylog.is_some() {
+                        "默认 TLS 密钥 (SSLKEYLOGFILE) ✓"
+                    } else {
+                        "默认 TLS 密钥 (SSLKEYLOGFILE)…"
+                    },
+                    None,
+                    |this, window, cx| {
+                        this.open_sslkeylog_modal(None, window, cx);
+                    },
+                    cx,
+                )),
+            "help" => v_flex()
+                .absolute()
+                .top(px(40.))
+                .left(px(248.))
                 .min_w(px(200.))
                 .p(px(5.))
                 .rounded(px(10.))
@@ -1777,6 +1868,23 @@ impl WirefinApp {
                         None,
                         |this, _, _| {
                             this.follow_stream_open = true;
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "fm-flow-sslkeylog",
+                        if cur_flow_id
+                            .is_some_and(|fid| self.flow_sslkeylogs.contains_key(&fid))
+                        {
+                            "TLS 密钥 (当前流已覆盖)…"
+                        } else {
+                            "加载 TLS 密钥 (SSLKEYLOGFILE)…"
+                        },
+                        None,
+                        move |this, window, cx| {
+                            if let Some(fid) = cur_flow_id {
+                                this.open_sslkeylog_modal(Some(fid), window, cx);
+                            }
                         },
                         cx,
                     ))
@@ -8053,7 +8161,22 @@ impl WirefinApp {
     fn render_sslkeylog_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let mono = cx.theme().mono_font_family.clone();
-        let status_line = if let Some(ref log) = self.sslkeylog {
+        let target_flow = self.sslkeylog_target_flow;
+        let (modal_title, modal_subtitle) = match target_flow {
+            Some(fid) => (
+                format!("当前流 #{} 的 TLS 密钥（SSLKEYLOGFILE）", fid.0),
+                "仅覆盖该会话的密钥文件，优先级高于默认密钥；清空后回退到默认密钥",
+            ),
+            None => (
+                "默认 TLS 密钥（全局回退）".to_string(),
+                "未单独指定密钥的会话默认使用此 NSS SSLKEYLOGFILE（AEAD 明文解密待接入加密后端）",
+            ),
+        };
+        let active_log = match target_flow {
+            Some(fid) => self.flow_sslkeylogs.get(&fid),
+            None => self.sslkeylog.as_ref(),
+        };
+        let status_line = if let Some(log) = active_log {
             format!(
                 "已加载 {} 条密钥（{} 个会话：TLS1.2 {} / TLS1.3 {}）· {}",
                 log.entry_count,
@@ -8064,10 +8187,12 @@ impl WirefinApp {
             )
         } else if !self.sslkeylog_status.is_empty() {
             self.sslkeylog_status.clone()
+        } else if let (Some(_), Some(default_log)) = (target_flow, self.sslkeylog.as_ref()) {
+            format!("当前流未单独覆盖，回退使用默认密钥：{}", default_log.path)
         } else {
             "未加载密钥文件；支持标准 NSS SSLKEYLOGFILE 格式".to_string()
         };
-        let status_color = if self.sslkeylog.is_some() {
+        let status_color = if active_log.is_some() {
             pal.green
         } else if self.sslkeylog_status.contains("失败")
             || self.sslkeylog_status.contains("不存在")
@@ -8125,13 +8250,13 @@ impl WirefinApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.fg)
-                                            .child("TLS 密钥导入（SSLKEYLOGFILE）"),
+                                            .child(SharedString::from(modal_title)),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(pal.muted)
-                                            .child("解析并索引 TLS 1.2 / 1.3 会话密钥（AEAD 明文解密待接入加密后端）"),
+                                            .child(modal_subtitle),
                                     ),
                             )
                             .child(
@@ -8180,8 +8305,20 @@ impl WirefinApp {
                                             .small()
                                             .label("清空")
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.sslkeylog = None;
-                                                this.sslkeylog_status = "已清空 TLS 密钥".to_string();
+                                                match this.sslkeylog_target_flow {
+                                                    Some(fid) => {
+                                                        this.flow_sslkeylogs.remove(&fid);
+                                                        this.sslkeylog_status = format!(
+                                                            "已清除流 #{} 的专属 TLS 密钥（回退至默认）",
+                                                            fid.0
+                                                        );
+                                                    }
+                                                    None => {
+                                                        this.sslkeylog = None;
+                                                        this.sslkeylog_status =
+                                                            "已清空默认 TLS 密钥".to_string();
+                                                    }
+                                                }
                                                 this.sslkeylog_input.update(cx, |inp, cx| {
                                                     inp.set_value("", window, cx);
                                                 });
@@ -8201,17 +8338,31 @@ impl WirefinApp {
                                                     .to_string();
                                                 match load_sslkeylog(&path) {
                                                     Ok(log) => {
-                                                        this.sslkeylog_status = format!(
-                                                            "已加载 {} 条密钥（{} 会话）",
-                                                            log.entry_count,
-                                                            log.unique_sessions()
-                                                        );
-                                                        this.update_status =
-                                                            this.sslkeylog_status.clone();
-                                                        this.sslkeylog = Some(log);
+                                                        let msg = match this.sslkeylog_target_flow {
+                                                            Some(fid) => {
+                                                                let m = format!(
+                                                                    "已为流 #{} 加载 {} 条密钥（{} 会话）",
+                                                                    fid.0,
+                                                                    log.entry_count,
+                                                                    log.unique_sessions()
+                                                                );
+                                                                this.flow_sslkeylogs.insert(fid, log);
+                                                                m
+                                                            }
+                                                            None => {
+                                                                let m = format!(
+                                                                    "已加载默认 TLS 密钥：{} 条（{} 会话）",
+                                                                    log.entry_count,
+                                                                    log.unique_sessions()
+                                                                );
+                                                                this.sslkeylog = Some(log);
+                                                                m
+                                                            }
+                                                        };
+                                                        this.sslkeylog_status = msg.clone();
+                                                        this.update_status = msg;
                                                     }
                                                     Err(err) => {
-                                                        this.sslkeylog = None;
                                                         this.sslkeylog_status = err;
                                                     }
                                                 }
@@ -8369,36 +8520,6 @@ impl WirefinApp {
                                     .text_xs()
                                     .text_color(muted)
                                     .child("统计"),
-                            ),
-                    )
-                    .child(div().w(px(1.)).h(px(12.)).bg(border))
-                    .child(
-                        h_flex()
-                            .id("status-sslkeylog-btn")
-                            .gap_1()
-                            .items_center()
-                            .px(px(5.))
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.surface_hover))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.sslkeylog_open = true;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(if self.sslkeylog.is_some() {
-                                        pal.green
-                                    } else {
-                                        muted
-                                    })
-                                    .child(if self.sslkeylog.is_some() {
-                                        "TLS 密钥✓"
-                                    } else {
-                                        "TLS 密钥"
-                                    }),
                             ),
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
