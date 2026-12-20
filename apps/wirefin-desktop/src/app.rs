@@ -1092,7 +1092,8 @@ impl WirefinApp {
         let proto = flow.app_proto.label();
 
         const MAX_STREAM_CHUNKS: usize = 120;
-        let mut chunks: Vec<(u64, u64, Direction, usize, String)> = Vec::new();
+        const MAX_STREAM_TEXT_CHARS: usize = 16_384;
+        let mut chunks: Vec<(PacketId, u64, u64, Direction, usize, String)> = Vec::new();
         let mut total_bytes = 0usize;
         let mut copy_buf = String::new();
         let mut truncated = false;
@@ -1112,18 +1113,12 @@ impl WirefinApp {
                         ));
                     }
                     h
+                } else if let Some(full_l7) = extract_full_l7_text(pkt, MAX_STREAM_TEXT_CHARS) {
+                    full_l7
                 } else if let Some(ref preview) = pkt.payload_preview
                     && !preview.trim().is_empty()
                 {
-                    let mut end = preview.len().min(1200);
-                    while !preview.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    if preview.len() > end {
-                        format!("{}…", &preview[..end])
-                    } else {
-                        preview.clone()
-                    }
+                    preview.clone()
                 } else {
                     continue;
                 };
@@ -1145,6 +1140,7 @@ impl WirefinApp {
                     ));
                 }
                 chunks.push((
+                    pkt.id,
                     pkt.frame_no,
                     pkt.rel_ns,
                     pkt.direction,
@@ -1198,7 +1194,7 @@ impl WirefinApp {
                     ),
             );
         } else {
-            for (frame_no, rel_ns, dir, wire_len, content) in chunks {
+            for (pid, frame_no, rel_ns, dir, wire_len, content) in chunks {
                 let (tag, fg_c, bg_c, bd_c) = match dir {
                     Direction::Outbound => (
                         "Client → Server",
@@ -1216,6 +1212,7 @@ impl WirefinApp {
                 };
                 body = body.child(
                     v_flex()
+                        .id(("fs-chunk", pid.0))
                         .px_3()
                         .py_2()
                         .gap_1()
@@ -1223,6 +1220,13 @@ impl WirefinApp {
                         .border_1()
                         .border_color(bd_c)
                         .bg(bg_c)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(fg_c))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.select_packet(pid, cx);
+                            this.follow_stream_open = false;
+                            cx.notify();
+                        }))
                         .child(
                             h_flex()
                                 .justify_between()
@@ -1235,14 +1239,25 @@ impl WirefinApp {
                                         .child(tag),
                                 )
                                 .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(pal.muted)
-                                        .child(SharedString::from(format!(
-                                            "#{frame_no} · +{} · {wire_len}B",
-                                            format_duration_ns(rel_ns)
-                                        ))),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(format!(
+                                                    "#{frame_no} · +{} · {wire_len}B",
+                                                    format_duration_ns(rel_ns)
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(fg_c)
+                                                .child("定位 ↗"),
+                                        ),
                                 ),
                         )
                         .child(
@@ -3980,69 +3995,165 @@ impl WirefinApp {
                         pal.fg
                     };
 
-                    card = card.child(
-                        h_flex()
-                            .id(("field-row", orig_idx * 1000 + fi))
-                            .px_3()
-                            .py(px(3.))
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .border_t_1()
-                            .border_color(border)
-                            .bg(row_bg)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.pin_hex_range(fr, flabel.clone(), cx);
-                            }))
-                            .child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if field_anom.is_some() {
-                                                val_color
-                                            } else {
-                                                muted
-                                            })
-                                            .child(SharedString::from(field.name.clone())),
-                                    )
-                                    .when_some(field_anom, |el, (is_err, tag)| {
-                                        el.child(
-                                            div()
-                                                .px(px(4.))
-                                                .rounded(px(3.))
-                                                .border_1()
-                                                .border_color(if is_err {
-                                                    pal.red_bd
-                                                } else {
-                                                    pal.amber
-                                                })
-                                                .text_xs()
-                                                .text_color(val_color)
-                                                .child(tag),
+                    let is_long_field = field.value.len() > 40 || field.value.contains('\n');
+                    if is_long_field {
+                        let copy_val = field.value.clone();
+                        card = card.child(
+                            v_flex()
+                                .id(("field-row", orig_idx * 1000 + fi))
+                                .px_3()
+                                .py(px(4.))
+                                .gap(px(2.))
+                                .border_t_1()
+                                .border_color(border)
+                                .bg(row_bg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.pin_hex_range(fr, flabel.clone(), cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .gap(px(6.))
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(if field_anom.is_some() {
+                                                            val_color
+                                                        } else {
+                                                            muted
+                                                        })
+                                                        .child(SharedString::from(
+                                                            field.name.clone(),
+                                                        )),
+                                                )
+                                                .when_some(field_anom, |el, (is_err, tag)| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(4.))
+                                                            .rounded(px(3.))
+                                                            .border_1()
+                                                            .border_color(if is_err {
+                                                                pal.red_bd
+                                                            } else {
+                                                                pal.amber
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(val_color)
+                                                            .child(tag),
+                                                    )
+                                                }),
                                         )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .font_weight(if field_anom.is_some() {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(val_color)
-                                    .text_right()
-                                    .child(SharedString::from(field.value.clone())),
-                            ),
-                    );
+                                        .child(
+                                            div()
+                                                .id(("field-copy", orig_idx * 1000 + fi))
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .rounded(px(3.))
+                                                .text_size(px(10.))
+                                                .text_color(muted)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(pal.surface_hover).text_color(pal.fg)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        match copy_text_to_clipboard(&copy_val) {
+                                                            Ok(()) => {
+                                                                this.update_status =
+                                                                    "已复制字段完整值".to_string()
+                                                            }
+                                                            Err(e) => this.update_status = e,
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child("复制"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .font_weight(if field_anom.is_some() {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(val_color)
+                                        .child(SharedString::from(field.value.clone())),
+                                ),
+                        );
+                    } else {
+                        card = card.child(
+                            h_flex()
+                                .id(("field-row", orig_idx * 1000 + fi))
+                                .px_3()
+                                .py(px(3.))
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .bg(row_bg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.pin_hex_range(fr, flabel.clone(), cx);
+                                }))
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if field_anom.is_some() {
+                                                    val_color
+                                                } else {
+                                                    muted
+                                                })
+                                                .child(SharedString::from(field.name.clone())),
+                                        )
+                                        .when_some(field_anom, |el, (is_err, tag)| {
+                                            el.child(
+                                                div()
+                                                    .px(px(4.))
+                                                    .rounded(px(3.))
+                                                    .border_1()
+                                                    .border_color(if is_err {
+                                                        pal.red_bd
+                                                    } else {
+                                                        pal.amber
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(val_color)
+                                                    .child(tag),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .font_weight(if field_anom.is_some() {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(val_color)
+                                        .text_right()
+                                        .child(SharedString::from(field.value.clone())),
+                                ),
+                        );
+                    }
                 }
             }
             let indent = (display_idx.min(4) as f32) * 10.0;
@@ -7608,4 +7719,43 @@ fn default_ai_settings() -> AiSettings {
         },
     ];
     AiSettings::new(providers, cli_agents)
+}
+
+fn extract_full_l7_text(pkt: &DecodedPacket, max_chars: usize) -> Option<String> {
+    let l7 = pkt
+        .layers
+        .iter()
+        .find(|l| l.level == LayerLevel::L7)?;
+    let start = l7.byte_range.start;
+    let end = l7.byte_range.end.min(pkt.raw_bytes.len());
+    if start >= end {
+        return None;
+    }
+    let slice = &pkt.raw_bytes[start..end];
+    let decoded = String::from_utf8_lossy(slice);
+    let mut out = String::with_capacity(decoded.len().min(max_chars + 16));
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in decoded.chars() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        if ch == '\r' || ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        } else {
+            out.push('.');
+        }
+        count += 1;
+    }
+    if out.trim().is_empty() {
+        return None;
+    }
+    if truncated {
+        out.push_str(&format!(
+            "\n… (已截断显示前 {max_chars} 字符 / 共 {} B)",
+            slice.len()
+        ));
+    }
+    Some(out)
 }
