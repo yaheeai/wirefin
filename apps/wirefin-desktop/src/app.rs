@@ -2091,16 +2091,18 @@ impl WirefinApp {
                         .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                             if *hovered {
                                 this.hovered_flow_dot = Some(di);
-                                let max_y = this.flows_scroll.max_offset().height;
-                                this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
+                                let max_y = this.flows_scroll.max_offset().y;
+                                this.flows_scroll
+                                    .set_offset(point(px(0.), -(max_y * ratio)));
                             } else if this.hovered_flow_dot == Some(di) {
                                 this.hovered_flow_dot = None;
                             }
                             cx.notify();
                         }))
                         .on_click(cx.listener(move |this, _, _window, cx| {
-                            let max_y = this.flows_scroll.max_offset().height;
-                            this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
+                            let max_y = this.flows_scroll.max_offset().y;
+                            this.flows_scroll
+                                .set_offset(point(px(0.), -(max_y * ratio)));
                             this.select_flow(target_id, cx);
                         }))
                         .child(div().w(dot_sz).h(dot_sz).rounded(px(4.)).bg(dot_bg))
@@ -3022,7 +3024,7 @@ impl WirefinApp {
                                 .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                                     if *hovered {
                                         this.hovered_tf_dot = Some(di);
-                                        let max_y = this.timeflow_scroll.max_offset().height;
+                                        let max_y = this.timeflow_scroll.max_offset().y;
                                         this.timeflow_scroll
                                             .set_offset(point(px(0.), -(max_y * ratio)));
                                     } else if this.hovered_tf_dot == Some(di) {
@@ -3031,7 +3033,7 @@ impl WirefinApp {
                                     cx.notify();
                                 }))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
-                                    let max_y = this.timeflow_scroll.max_offset().height;
+                                    let max_y = this.timeflow_scroll.max_offset().y;
                                     this.timeflow_scroll
                                         .set_offset(point(px(0.), -(max_y * ratio)));
                                     this.select_packet(target_pid, cx);
@@ -6096,7 +6098,12 @@ impl Render for WirefinApp {
             .child(if is_empty_start {
                 self.render_empty_workspace(cx).into_any_element()
             } else {
-                div().flex_1().min_h_0().overflow_hidden().child(panels).into_any_element()
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(panels)
+                    .into_any_element()
             })
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
