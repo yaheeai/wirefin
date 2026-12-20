@@ -2041,7 +2041,11 @@ impl WirefinApp {
                 } else {
                     di as f32 / (dot_count - 1) as f32
                 };
-                let dot_sz = if is_sel || is_hovered { px(6.) } else { px(3.5) };
+                let dot_sz = if is_sel || is_hovered {
+                    px(6.)
+                } else {
+                    px(3.5)
+                };
                 let dot_bg = if is_sel {
                     pal.fg
                 } else if is_hovered {
@@ -2073,7 +2077,8 @@ impl WirefinApp {
                         }))
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             let max_y = this.flows_scroll.max_offset().y;
-                            this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
+                            this.flows_scroll
+                                .set_offset(point(px(0.), -(max_y * ratio)));
                             this.select_flow(target_id, cx);
                         }))
                         .child(div().w(dot_sz).h(dot_sz).rounded(px(3.)).bg(dot_bg))
@@ -2411,10 +2416,31 @@ impl WirefinApp {
             let st_end_r = (st_end_ns as f32 / total_ns as f32).clamp(st_start_r, 1.0);
             let st_seg_w = ((st_end_r - st_start_r) * wf_col_w).max(6.0);
             let st_left_px = (st_start_r * wf_col_w).min(wf_col_w - st_seg_w).max(0.0);
-            let st_bar_color = if stage.break_event.is_some() {
+            let mut st_err_cnt = 0usize;
+            let mut st_retrans_cnt = 0usize;
+            for p in &stage.packets {
+                match p.direction {
+                    Direction::Error => st_err_cnt += 1,
+                    Direction::Retransmission => st_retrans_cnt += 1,
+                    _ => {}
+                }
+            }
+            let st_has_break = stage.break_event.is_some();
+            let st_has_err = st_has_break || st_err_cnt > 0;
+            let st_has_warn = !st_has_err && st_retrans_cnt > 0;
+            let st_bar_color = if st_has_err {
                 err_color
+            } else if st_retrans_cnt > 0 {
+                warn_color
             } else {
                 pal.brand
+            };
+            let st_row_bg = if st_has_err {
+                pal.red_bg
+            } else if st_has_warn {
+                pal.amber_bg
+            } else {
+                pal.shell
             };
 
             timeline = timeline.child(
@@ -2426,7 +2452,7 @@ impl WirefinApp {
                     .items_center()
                     .border_b_1()
                     .border_color(border)
-                    .bg(pal.shell)
+                    .bg(st_row_bg)
                     .hover(|s| s.bg(pal.surface_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _window, cx| {
@@ -2438,18 +2464,76 @@ impl WirefinApp {
                             .min_w_0()
                             .justify_between()
                             .items_center()
+                            .gap_2()
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .min_w_0()
+                                    .items_center()
                                     .child(div().text_xs().text_color(muted).child(chevron))
                                     .child(
                                         div()
                                             .truncate()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if st_has_err {
+                                                err_color
+                                            } else if st_has_warn {
+                                                warn_color
+                                            } else {
+                                                pal.fg
+                                            })
                                             .child(SharedString::from(st_title)),
-                                    ),
+                                    )
+                                    .when(st_has_break, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(pal.red_bd)
+                                                .bg(pal.red_bg)
+                                                .text_xs()
+                                                .text_color(err_color)
+                                                .child("✕ 断口"),
+                                        )
+                                    })
+                                    .when(st_err_cnt > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(pal.red_bd)
+                                                .bg(pal.red_bg)
+                                                .text_xs()
+                                                .text_color(err_color)
+                                                .child(SharedString::from(format!(
+                                                    "✕ {st_err_cnt} 异常"
+                                                ))),
+                                        )
+                                    })
+                                    .when(st_retrans_cnt > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(pal.border_strong)
+                                                .bg(pal.amber_bg)
+                                                .text_xs()
+                                                .text_color(warn_color)
+                                                .child(SharedString::from(format!(
+                                                    "↻ {st_retrans_cnt} 重传"
+                                                ))),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -2952,7 +3036,11 @@ impl WirefinApp {
                         } else {
                             di as f32 / (dot_count - 1) as f32
                         };
-                        let dot_sz = if is_sel || is_hovered { px(6.) } else { px(3.5) };
+                        let dot_sz = if is_sel || is_hovered {
+                            px(6.)
+                        } else {
+                            px(3.5)
+                        };
                         let dot_bg = if is_sel {
                             pal.fg
                         } else if is_hovered {
@@ -3112,6 +3200,196 @@ impl WirefinApp {
                     ),
             );
         }
+
+        // Wireshark 风格帧概览卡片：汇总方向、协议、端点、时间偏移、线长/捕获长度与关联进程
+        let dir_label = match pkt.direction {
+            Direction::Outbound => "↑ 出站 (Client → Server)",
+            Direction::Inbound => "↓ 入站 (Server → Client)",
+            Direction::Retransmission => "↻ 重传 (Retransmission)",
+            Direction::Error => "✕ 异常 (Error / RST)",
+        };
+        let dir_color = match pkt.direction {
+            Direction::Outbound => pal.blue,
+            Direction::Inbound => pal.green,
+            Direction::Retransmission => pal.amber,
+            Direction::Error => pal.red,
+        };
+        let abs_ts_text = format_timestamp(
+            pkt.timestamp_ns,
+            pkt.rel_ns,
+            pkt.delta_prev_ns,
+            TimeDisplayMode::Absolute,
+        );
+        let rel_ts_text = format!("+{}", format_duration_ns(pkt.rel_ns));
+        let delta_ts_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
+        let len_text = format!("{} B / 捕获 {} B", pkt.wire_len, pkt.raw_bytes.len());
+        let flow_ctx_info = self.current_flow().map(|f| {
+            let proc_str = f
+                .process
+                .as_ref()
+                .map(|p| format!("{} (PID {})", p.name, p.pid));
+            (
+                f.app_proto.label(),
+                format!("{} ↔ {}", f.key.client, f.key.server),
+                proc_str,
+            )
+        });
+        tree = tree.child(
+            v_flex()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(border)
+                .bg(pal.shell)
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format!("Frame #{} 概览", pkt.frame_no))),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(dir_color)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(dir_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(pal.fg)
+                        .child(SharedString::from(pkt.summary.clone())),
+                )
+                .when_some(flow_ctx_info, |el, (proto_lbl, ep_text, proc_opt)| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(58.))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("会话"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(format!("{proto_lbl} · {ep_text}"))),
+                            ),
+                    )
+                    .when_some(proc_opt, |el2, p_txt| {
+                        el2.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(58.))
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("进程"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(p_txt)),
+                                ),
+                        )
+                    })
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(58.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("时间"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format!(
+                                    "Δ0 {rel_ts_text} · Δt {delta_ts_text} · {abs_ts_text}"
+                                ))),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(58.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("长度"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(pal.fg)
+                                .child(SharedString::from(len_text)),
+                        )
+                        .when_some(peer_info, |el, (peer_id, peer_no)| {
+                            el.child(
+                                div()
+                                    .id("overview-peer-jump")
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(pal.blue)
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.select_packet(peer_id, cx);
+                                    }))
+                                    .child(SharedString::from(format!("↔ #{peer_no}"))),
+                            )
+                        }),
+                ),
+        );
 
         // 内层在上、外层在下（L7 应用层 → L4 TCP/UDP → L3 IP → L2 Ethernet → L1 Frame）
         for (display_idx, (orig_idx, layer)) in pkt.layers.iter().enumerate().enumerate() {
@@ -3326,6 +3604,45 @@ impl WirefinApp {
                     .pl(px(indent))
                     .when(display_idx > 0, |el| el.border_l_2().border_color(layer_bd))
                     .child(card),
+            );
+        }
+
+        if let Some(ref preview) = pkt.payload_preview
+            && !preview.trim().is_empty()
+        {
+            let truncated_preview = if preview.len() > 800 {
+                let mut end = 800;
+                while !preview.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}…", &preview[..end])
+            } else {
+                preview.clone()
+            };
+            tree = tree.child(
+                v_flex()
+                    .mt_1()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(pal.shell)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child("载荷预览 (Payload Preview)"),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(pal.fg)
+                            .child(SharedString::from(truncated_preview)),
+                    ),
             );
         }
 
