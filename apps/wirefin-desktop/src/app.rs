@@ -2107,6 +2107,7 @@ impl WirefinApp {
         let excluded_hosts: Vec<String> = self.filter.excluded_hosts.iter().cloned().collect();
         let only_hosts: Vec<String> = self.filter.only_hosts.iter().cloned().collect();
 
+        let total_flows_for_scroll = flows.len();
         let mut list = v_flex()
             .id("flows-scroll")
             .flex_1()
@@ -2114,7 +2115,21 @@ impl WirefinApp {
             .min_w_0()
             .min_h_0()
             .track_scroll(&self.flows_scroll)
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .on_scroll_wheel(cx.listener(move |this, _ev: &ScrollWheelEvent, _window, cx| {
+                if total_flows_for_scroll > this.flows_render_limit.max(60) {
+                    let max_y = this.flows_scroll.max_offset().y;
+                    let cur_y = -this.flows_scroll.offset().y;
+                    if max_y <= px(0.) || cur_y + px(220.) >= max_y {
+                        this.flows_render_limit = this
+                            .flows_render_limit
+                            .max(60)
+                            .saturating_add(120)
+                            .min(total_flows_for_scroll);
+                        cx.notify();
+                    }
+                }
+            }));
         if flows.is_empty() {
             list =
                 list.child(
@@ -2359,7 +2374,7 @@ impl WirefinApp {
                         .border_color(border)
                         .bg(pal.shell)
                         .child(div().text_xs().text_color(muted).child(SharedString::from(
-                            format!("已显示 {flow_limit} / {total_visible_flows}（余 {hidden}）"),
+                            format!("已显示 {flow_limit} / {total_visible_flows} · 向下滚动自动展开"),
                         )))
                         .child(
                             h_flex()
@@ -2808,6 +2823,13 @@ impl WirefinApp {
         let wf_col_w: f32 = 122.0;
         let max_delta_ms = (max_delta_ns as f64 / 1_000_000.0).max(10.0);
 
+        let max_stage_pkts = flow
+            .stages
+            .iter()
+            .filter(|s| !self.collapsed_stages.contains(&s.id))
+            .map(|s| s.packets.len())
+            .max()
+            .unwrap_or(0);
         let mut timeline = v_flex()
             .id("timeflow-scroll")
             .flex_1()
@@ -2815,7 +2837,21 @@ impl WirefinApp {
             .min_w_0()
             .min_h_0()
             .track_scroll(&self.timeflow_scroll)
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .on_scroll_wheel(cx.listener(move |this, _ev: &ScrollWheelEvent, _window, cx| {
+                if max_stage_pkts > this.timeflow_pkt_limit.max(50) {
+                    let max_y = this.timeflow_scroll.max_offset().y;
+                    let cur_y = -this.timeflow_scroll.offset().y;
+                    if max_y <= px(0.) || cur_y + px(220.) >= max_y {
+                        this.timeflow_pkt_limit = this
+                            .timeflow_pkt_limit
+                            .max(50)
+                            .saturating_add(200)
+                            .min(max_stage_pkts);
+                        cx.notify();
+                    }
+                }
+            }));
 
         for stage in &flow.stages {
             let sid = stage.id;
