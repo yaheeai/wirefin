@@ -3218,7 +3218,7 @@ impl WirefinApp {
             pkt.timestamp_ns,
             pkt.rel_ns,
             pkt.delta_prev_ns,
-            TimeDisplayMode::Absolute,
+            TimeDisplayMode::AbsoluteWallClock,
         );
         let rel_ts_text = format!("+{}", format_duration_ns(pkt.rel_ns));
         let delta_ts_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
