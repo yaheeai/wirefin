@@ -845,6 +845,20 @@ impl WirefinApp {
             "file" => {
                 panel = panel
                     .child(self.menu_item(
+                        "m-open-file-dialog",
+                        "打开抓包文件...",
+                        None,
+                        |this, _, cx| match pick_capture_file_native() {
+                            Ok(Some(path)) => this.load_capture_path(&path, cx),
+                            Ok(None) => {}
+                            Err(err) => {
+                                this.update_status = format!("打开文件对话框失败：{err}");
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(cx))
+                    .child(self.menu_item(
                         "m-open-demo",
                         "加载示例 (demo.pcapng)",
                         None,
@@ -3540,6 +3554,36 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_focus_search))
+    }
+}
+
+fn pick_capture_file_native() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let script = r#"try
+POSIX path of (choose file with prompt "选择 .pcap / .pcapng 抓包文件" of type {"pcap", "pcapng", "cap"})
+on error number -128
+return ""
+end try"#;
+        let output = Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(stderr.trim().to_string());
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("当前平台暂未实现原生文件对话框".to_string())
     }
 }
 
