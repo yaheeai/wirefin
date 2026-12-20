@@ -59,6 +59,7 @@ actions!(
 );
 
 /// 根视图的键盘上下文；输入框会叠加 `Input`，因此输入时不触发全局单键快捷键。
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const ROOT_CONTEXT: &str = "Wirefin";
 const SHORTCUT_CONTEXT: &str = "Wirefin && !Input";
 
@@ -144,8 +145,6 @@ pub(crate) struct WirefinApp {
     last_capture_flush: Instant,
     last_captured_len: usize,
     app_settings: AppSettings,
-    export_dir: String,
-    export_dir_input: Entity<InputState>,
     ai_settings_subtab: &'static str,
     ai_editing_provider: Option<String>,
     iface_picker_open: bool,
@@ -204,8 +203,6 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入排障问题，或点上方快捷诊断…")));
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）")));
-        let export_dir_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("例如 ~/Downloads/wirefin")));
         let bpf_filter_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder(crate::i18n::tr("例如: not port 5353 / tcp port 443 / host 1.2.3.4"));
@@ -254,7 +251,7 @@ impl WirefinApp {
             ai_model_input,
             ai_custom_counter: 1,
             settings_status: None,
-            update_status: crate::i18n::tr("已是最新 v0.1.0").to_string(),
+            update_status: format!("v{APP_VERSION}"),
             capture_perm,
             capture_ifaces,
             selected_iface,
@@ -266,8 +263,6 @@ impl WirefinApp {
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
             app_settings: initial_settings,
-            export_dir: "pcapng".to_string(),
-            export_dir_input,
             ai_settings_subtab: "providers",
             ai_editing_provider: None,
             iface_picker_open: false,
@@ -895,16 +890,20 @@ impl WirefinApp {
                 }
             })
             .collect();
-        let dir = if self.export_dir.trim().is_empty() {
-            "pcapng".to_string()
-        } else {
-            self.export_dir.trim().to_string()
+        let default_name = format!("flow-{}-{}.pcapng", flow.id.0, safe_host);
+        let target_path = match pick_save_pcapng_path_native(&default_name) {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(err) => {
+                self.update_status = crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
+                cx.notify();
+                return;
+            }
         };
-        let file_name = format!("{dir}/flow-{}-{}.pcapng", flow.id.0, safe_host);
         let bytes = write_pcapng(&raw_packets);
-        let res = fs::create_dir_all(&dir).and_then(|()| fs::write(&file_name, bytes));
+        let res = fs::write(&target_path, bytes);
         self.update_status = match res {
-            Ok(()) => crate::tr_fmt!("已导出 {file_name} ({} pkts)", "Exported {file_name} ({} pkts)", raw_packets.len()),
+            Ok(()) => crate::tr_fmt!("已导出 {target_path} ({} pkts)", "Exported {target_path} ({} pkts)", raw_packets.len()),
             Err(err) => crate::tr_fmt!("导出失败：{err}", "Export failed: {err}"),
         };
         cx.notify();
@@ -940,20 +939,25 @@ impl WirefinApp {
             return;
         }
         raw_packets.sort_by_key(|pkt| pkt.timestamp_ns);
-        let dir = if self.export_dir.trim().is_empty() {
-            "pcapng".to_string()
-        } else {
-            self.export_dir.trim().to_string()
-        };
-        let file_name = format!(
-            "{dir}/filtered-{flow_count}flows-{}pkts.pcapng",
+        let default_name = format!(
+            "filtered-{flow_count}flows-{}pkts.pcapng",
             raw_packets.len()
         );
+        let target_path = match pick_save_pcapng_path_native(&default_name) {
+            Ok(Some(path)) => path,
+            Ok(None) => return,
+            Err(err) => {
+                self.update_status = crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
+                cx.notify();
+                return;
+            }
+        };
         let bytes = write_pcapng(&raw_packets);
-        let res = fs::create_dir_all(&dir).and_then(|()| fs::write(&file_name, bytes));
+        let res = fs::write(&target_path, bytes);
         self.update_status = match res {
-            Ok(()) => format!(
-                "已导出筛选结果 {file_name} ({flow_count} flows / {} pkts)",
+            Ok(()) => crate::tr_fmt!(
+                "已导出筛选结果 {target_path} ({flow_count} flows / {} pkts)",
+                "Exported filtered {target_path} ({flow_count} flows / {} pkts)",
                 raw_packets.len()
             ),
             Err(err) => crate::tr_fmt!("导出筛选结果失败：{err}", "Export filtered failed: {err}"),
@@ -1957,16 +1961,7 @@ impl WirefinApp {
                     },
                     cx,
                 ))
-                .child(self.menu_item(
-                    "file-export-dir",
-                    self.t("menu.file.export_dir"),
-                    None,
-                    |this, window, cx| {
-                        this.settings_tab = "export";
-                        this.open_settings(window, cx);
-                    },
-                    cx,
-                )),
+,
             "tools" => v_flex()
                 .absolute()
                 .top(px(40.))
@@ -7469,131 +7464,6 @@ impl WirefinApp {
                     );
                 }
             }
-            "export" => {
-                content = content
-                    .child(
-                        div()
-                            .text_size(tokens::TEXT_SECTION)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.fg)
-                            .child(crate::i18n::tr("导出路径")),
-                    )
-
-                    .child(
-                        v_flex()
-                            .p_4()
-                            .gap_3()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(card_bg)
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(tokens::TEXT_BODY)
-                                            .text_color(muted)
-                                            .child(crate::i18n::tr("当前导出目录")),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py(px(2.))
-                                            .rounded(px(4.))
-                                            .bg(sidebar)
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::TEXT_BODY)
-                                            .text_color(pal.fg)
-                                            .child(SharedString::from(self.export_dir.clone())),
-                                    ),
-                            )
-                            .child(Input::new(&self.export_dir_input).small())
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("export-dir-save")
-                                            .primary()
-                                            .small()
-                                            .label(crate::i18n::tr("保存路径"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                let val = this
-                                                    .export_dir_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                if val.is_empty() {
-                                                    this.settings_status =
-                                                        Some(crate::i18n::tr("请输入有效的目录路径，或点击「选择文件夹…」")
-                                                            .to_string());
-                                                } else {
-                                                    this.export_dir = val.clone();
-                                                    this.settings_status =
-                                                        Some(crate::tr_fmt!("已更新默认导出目录：{val}", "Updated default export dir: {val}"));
-                                                    this.export_dir_input = cx.new(|cx| {
-                                                        InputState::new(window, cx)
-                                                            .placeholder(crate::i18n::tr("例如 ~/Downloads/wirefin"))
-                                                    });
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("export-dir-pick")
-                                            .outline()
-                                            .small()
-                                            .label(crate::i18n::tr("选择文件夹…"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                match pick_export_dir_native() {
-                                                    Ok(Some(dir)) => {
-                                                        let clean = dir
-                                                            .trim_end_matches('/')
-                                                            .to_string();
-                                                        let clean = if clean.is_empty() {
-                                                            dir
-                                                        } else {
-                                                            clean
-                                                        };
-                                                        this.export_dir = clean.clone();
-                                                        this.settings_status = Some(format!(
-                                                            "已选择默认导出目录：{clean}"
-                                                        ));
-                                                    }
-                                                    Ok(None) => {}
-                                                    Err(err) => {
-                                                        this.settings_status =
-                                                            Some(crate::tr_fmt!("选择目录失败：{err}", "Folder picker failed: {err}"));
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("export-dir-reset")
-                                            .ghost()
-                                            .small()
-                                            .label(crate::i18n::tr("恢复默认"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.export_dir = "pcapng".to_string();
-                                                this.settings_status =
-                                                    Some(crate::i18n::tr("已恢复默认导出目录：pcapng").to_string());
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    );
-                if let Some(ref status) = self.settings_status {
-                    content = content.child(
-                        div()
-                            .text_size(tokens::TEXT_BODY)
-                            .text_color(pal.brand)
-                            .child(SharedString::from(status.clone())),
-                    );
-                }
-            }
             "update" => {
                 content = content
                     .child(
@@ -7616,7 +7486,7 @@ impl WirefinApp {
                                     .text_size(tokens::TEXT_SECTION)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
-                                    .child("Wirefin v0.1.0"),
+                                    .child(SharedString::from(format!("Wirefin v{APP_VERSION}"))),
                             )
                             .child(
                                 div()
@@ -7666,8 +7536,10 @@ impl WirefinApp {
                                             .small()
                                             .label(crate::i18n::tr("检查更新"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.update_status =
-                                                    crate::i18n::tr("检查完成：当前已是最新版本 v0.1.0").to_string();
+                                                this.update_status = crate::tr_fmt!(
+                                                    "当前版本 v{APP_VERSION}（暂未配置自动更新源）",
+                                                    "Current version v{APP_VERSION} (no update feed configured)"
+                                                );
                                                 cx.notify();
                                             })),
                                     )
@@ -7813,13 +7685,6 @@ impl WirefinApp {
                                         cx,
                                     ))
                                     .child(div().h(px(1.)).w_full().my_2().bg(pal.border))
-                                    .child(nav_item(
-                                        "export",
-                                        "↗",
-                                        self.t("settings.tab.export"),
-                                        self.settings_tab == "export",
-                                        cx,
-                                    ))
                                     .child(nav_item(
                                         "update",
                                         "↻",
@@ -9742,11 +9607,7 @@ impl WirefinApp {
                             .font_family(mono)
                             .text_xs()
                             .text_color(muted)
-                            .child(SharedString::from(if self.update_status == crate::i18n::tr("已是最新 v0.1.0") {
-                                self.t("status.up_to_date").to_string()
-                            } else {
-                                self.update_status.clone()
-                            })),
+                            .child(SharedString::from(self.update_status.clone())),
                     ),
             )
     }
@@ -10414,13 +10275,14 @@ fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
     }
 }
 
-fn pick_export_dir_native() -> Result<Option<String>, String> {
+fn pick_save_pcapng_path_native(default_name: &str) -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        let prompt = crate::i18n::tr("选择默认导出目录").replace('"', "\\\"");
+        let prompt = crate::i18n::tr("选择导出保存位置").replace('"', "\\\"");
+        let safe_default = default_name.replace('"', "");
         let script = format!(
-            "try\nPOSIX path of (choose folder with prompt \"{prompt}\")\non error number -128\nreturn \"\"\nend try"
+            "try\nPOSIX path of (choose file name with prompt \"{prompt}\" default name \"{safe_default}\")\non error number -128\nreturn \"\"\nend try"
         );
         let output = Command::new("osascript")
             .args(["-e", &script])
@@ -10430,16 +10292,20 @@ fn pick_export_dir_native() -> Result<Option<String>, String> {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(stderr.trim().to_string());
         }
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let mut path = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if path.is_empty() {
             Ok(None)
         } else {
+            if !path.ends_with(".pcapng") && !path.ends_with(".pcap") {
+                path.push_str(".pcapng");
+            }
             Ok(Some(path))
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Err(crate::i18n::tr("当前平台暂未实现原生目录选择对话框").to_string())
+        let _ = default_name;
+        Err(crate::i18n::tr("当前平台暂未实现原生文件保存对话框").to_string())
     }
 }
 
@@ -10646,31 +10512,11 @@ fn fetch_provider_models_live(prov: &ProviderConfig) -> Result<Vec<String>, Stri
 
 fn default_ai_settings() -> AiSettings {
     let providers = vec![
-        ProviderConfig::from_preset(
-            "openai",
-            ProviderPreset::OpenAi,
-            vec!["gpt-5".to_string(), "gpt-4.1-mini".to_string()],
-        ),
-        ProviderConfig::from_preset(
-            "anthropic",
-            ProviderPreset::Anthropic,
-            vec!["claude-sonnet-4".to_string()],
-        ),
-        ProviderConfig::from_preset(
-            "gemini",
-            ProviderPreset::GoogleGemini,
-            vec!["gemini-2.5-pro".to_string(), "gemini-2.5-flash".to_string()],
-        ),
-        ProviderConfig::from_preset(
-            "deepseek",
-            ProviderPreset::DeepSeek,
-            vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()],
-        ),
-        ProviderConfig::from_preset(
-            "ollama",
-            ProviderPreset::Ollama,
-            vec!["qwen2.5:14b".to_string()],
-        ),
+        ProviderConfig::from_preset("openai", ProviderPreset::OpenAi, Vec::new()),
+        ProviderConfig::from_preset("anthropic", ProviderPreset::Anthropic, Vec::new()),
+        ProviderConfig::from_preset("gemini", ProviderPreset::GoogleGemini, Vec::new()),
+        ProviderConfig::from_preset("deepseek", ProviderPreset::DeepSeek, Vec::new()),
+        ProviderConfig::from_preset("ollama", ProviderPreset::Ollama, Vec::new()),
     ];
     let cli_agents = vec![
         CliAgentConfig {
