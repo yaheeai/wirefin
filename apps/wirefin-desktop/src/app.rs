@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -124,6 +124,7 @@ pub(crate) struct WirefinApp {
     settings_open: bool,
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
+    timeflow_pkt_limit: usize,
 }
 
 impl WirefinApp {
@@ -192,6 +193,7 @@ impl WirefinApp {
             settings_open: false,
             settings_tab: "ai",
             open_menu: None,
+            timeflow_pkt_limit: 200,
         }
     }
 
@@ -585,6 +587,7 @@ impl WirefinApp {
             self.selection.hovered_hex = None;
             self.selection.pinned_hex = None;
             self.toggled_layers.clear();
+            self.timeflow_pkt_limit = 200;
             cx.notify();
         }
     }
@@ -896,77 +899,7 @@ impl WirefinApp {
                                 }))
                                 .child("帮助"),
                         )
-                        .child(div().w(px(1.)).h(px(14.)).mx_1().bg(pal.border))
-                        .child(
-                            div()
-                                .id("iface-picker-btn")
-                                .h(px(26.))
-                                .px(px(10.))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(pal.border)
-                                .bg(pal.surface)
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.fg)
-                                .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.capture_ifaces = load_capture_interfaces();
-                                    this.iface_picker_open = true;
-                                    cx.notify();
-                                }))
-                                .child(div().size(px(7.)).rounded_full().bg(
-                                    if self.capture_running {
-                                        pal.red
-                                    } else if self.capture_perm.is_ready() {
-                                        pal.green
-                                    } else {
-                                        pal.amber
-                                    },
-                                ))
-                                .child(SharedString::from(format!("{} ▾", self.selected_iface))),
-                        )
-                        .child(
-                            div()
-                                .id("live-capture-toggle")
-                                .h(px(26.))
-                                .px(px(12.))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(if self.capture_running {
-                                    pal.red_bd
-                                } else {
-                                    pal.green_bd
-                                })
-                                .bg(if self.capture_running {
-                                    pal.red_bg
-                                } else {
-                                    pal.green_bg
-                                })
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if self.capture_running {
-                                    pal.red
-                                } else {
-                                    pal.green
-                                })
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.trigger_live_capture_button(cx);
-                                }))
-                                .child(if self.capture_running {
-                                    "■ 停止抓包"
-                                } else {
-                                    "● 开始抓包"
-                                }),
-                        ),
+,
                 )
                 .child(
                     h_flex()
@@ -2186,6 +2119,21 @@ impl WirefinApp {
         let selected_pkt_id = self.selection.selected_packet;
         let selected_pair = selected_pkt_id.and_then(|pid| flow.find_packet(pid)?.pair_id);
 
+        // O(N) 预构建 pair_id -> 关联包映射，避免逐行 O(N²) 扫描导致高包量丢帧
+        let mut peer_map: HashMap<u64, Vec<(PacketId, u32)>> = HashMap::new();
+        for stage in &flow.stages {
+            for pkt in &stage.packets {
+                if let Some(pair_id) = pkt.pair_id {
+                    peer_map.entry(pair_id).or_default().push((pkt.id, pkt.frame_no));
+                }
+            }
+        }
+        let pkt_limit = self.timeflow_pkt_limit.max(50);
+        let out_color = hsla(205. / 360., 0.86, 0.62, 1.0);
+        let in_color = hsla(152. / 360., 0.70, 0.50, 1.0);
+        let pair_bg = hsla(210. / 360., 0.7, 0.5, 0.12);
+        let bar_track_bg = hsla(0., 0., 0.5, 0.18);
+
         let mut timeline = v_flex()
             .id("timeflow-scroll")
             .flex_1()
@@ -2241,7 +2189,18 @@ impl WirefinApp {
                 continue;
             }
 
-            for pkt in &stage.packets {
+            let total_in_stage = stage.packets.len();
+            let visible_slice = if total_in_stage > pkt_limit {
+                if self.capture_running {
+                    &stage.packets[total_in_stage - pkt_limit..]
+                } else {
+                    &stage.packets[..pkt_limit]
+                }
+            } else {
+                &stage.packets[..]
+            };
+
+            for pkt in visible_slice {
                 let pid = pkt.id;
                 let is_selected = selected_pkt_id == Some(pid);
                 let is_paired =
@@ -2252,8 +2211,6 @@ impl WirefinApp {
                     pkt.delta_prev_ns,
                     self.time_mode,
                 );
-                let out_color = hsla(205. / 360., 0.86, 0.62, 1.0);
-                let in_color = hsla(152. / 360., 0.70, 0.50, 1.0);
                 let glyph_color = match pkt.direction {
                     Direction::Outbound => out_color,
                     Direction::Inbound => in_color,
@@ -2261,11 +2218,15 @@ impl WirefinApp {
                     Direction::Retransmission => warn_color,
                 };
                 let bar_px = (gantt_ratio(pkt.rel_ns, total_ns) * 80.0).max(6.0);
-                let pair_btn = flow.find_peer(pid).map(|peer| (peer.id, peer.frame_no));
+                let pair_btn = pkt.pair_id.and_then(|pair_id| {
+                    peer_map
+                        .get(&pair_id)
+                        .and_then(|list| list.iter().copied().find(|(id, _)| *id != pid))
+                });
                 let row_bg = if is_selected {
                     active_bg
                 } else if is_paired {
-                    hsla(210. / 360., 0.7, 0.5, 0.12)
+                    pair_bg
                 } else {
                     bg
                 };
@@ -2292,7 +2253,7 @@ impl WirefinApp {
                         }))
                         .child(
                             div()
-                                .w(px(34.))
+                                .w(px(38.))
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(muted)
@@ -2324,13 +2285,20 @@ impl WirefinApp {
                         )
                         .when_some(pair_btn, |el, (peer_id, peer_no)| {
                             el.child(
-                                Button::new(("pair-jump", pid.0))
-                                    .ghost()
-                                    .small()
-                                    .label(SharedString::from(format!("↔ #{peer_no}")))
+                                div()
+                                    .id(("pair-jump", pid.0))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.select_packet(peer_id, cx);
-                                    })),
+                                    }))
+                                    .child(SharedString::from(format!("↔ #{peer_no}"))),
                             )
                         })
                         .child(
@@ -2339,7 +2307,7 @@ impl WirefinApp {
                                 .h(px(6.))
                                 .flex_shrink_0()
                                 .rounded(px(3.))
-                                .bg(hsla(0., 0., 0.5, 0.18))
+                                .bg(bar_track_bg)
                                 .child(div().w(px(bar_px)).h(px(6.)).rounded(px(3.)).bg(
                                     match pkt.direction {
                                         Direction::Error => err_color,
@@ -2348,6 +2316,57 @@ impl WirefinApp {
                                         Direction::Outbound => out_color,
                                     },
                                 )),
+                        ),
+                );
+            }
+
+            if total_in_stage > pkt_limit {
+                let hidden = total_in_stage - pkt_limit;
+                let hint = if self.capture_running {
+                    format!("仅渲染最新 {pkt_limit} / 共 {total_in_stage} 个包（已折叠更早的 {hidden} 个包以保证流畅）")
+                } else {
+                    format!("已显示 {pkt_limit} / 共 {total_in_stage} 个包（剩余 {hidden} 个包未展开）")
+                };
+                timeline = timeline.child(
+                    h_flex()
+                        .id(("stage-more", sid.0))
+                        .h(px(32.))
+                        .px_4()
+                        .justify_between()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(pal.shell)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(SharedString::from(hint)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new(("stage-load-more", sid.0))
+                                        .outline()
+                                        .small()
+                                        .label("加载更多 (+200)")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.timeflow_pkt_limit =
+                                                this.timeflow_pkt_limit.saturating_add(200);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("stage-load-all", sid.0))
+                                        .ghost()
+                                        .small()
+                                        .label("显示全部")
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.timeflow_pkt_limit = total_in_stage;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 );
             }
@@ -5251,7 +5270,9 @@ impl WirefinApp {
                                             .label("打开抓包文件…")
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 match pick_capture_file_native() {
-                                                    Ok(Some(path)) => this.load_capture_path(&path, cx),
+                                                    Ok(Some(path)) => {
+                                                        this.load_capture_path(&path, cx)
+                                                    }
                                                     Ok(None) => {}
                                                     Err(err) => {
                                                         this.update_status =
@@ -5296,7 +5317,6 @@ impl WirefinApp {
                     ),
             )
     }
-
 }
 
 impl Focusable for WirefinApp {
@@ -5313,7 +5333,7 @@ impl Render for WirefinApp {
             window.request_animation_frame();
         }
         if self.capture_running {
-            if self.last_capture_flush.elapsed() >= Duration::from_millis(250) {
+            if self.last_capture_flush.elapsed() >= Duration::from_millis(400) {
                 self.flush_captured_packets_live();
                 self.last_capture_flush = Instant::now();
             }
