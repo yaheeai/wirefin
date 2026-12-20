@@ -1,7 +1,8 @@
 //! Zero-dependency LLM HTTP request builders and external CLI agent command runners.
 
 use std::env;
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use crate::config::{ApiProtocol, CliAgentConfig, CliAgentKind, ProviderConfig};
 
@@ -171,7 +172,10 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
         return Err(format!("CLI Agent「{}」已禁用", agent.display_name));
     }
     if agent.executable.trim().is_empty() {
-        return Err(format!("CLI Agent「{}」未配置可执行文件路径", agent.display_name));
+        return Err(format!(
+            "CLI Agent「{}」未配置可执行文件路径",
+            agent.display_name
+        ));
     }
     let inv = build_cli_command(agent, prompt);
     let output = Command::new(&inv.program)
@@ -188,6 +192,119 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Executes a prepared HTTP LLM request via system `curl`, passing headers over stdin
+/// so secret API keys never appear in process arguments.
+pub fn run_http_request(
+    protocol: ApiProtocol,
+    req: &HttpChatRequest,
+) -> Result<String, String> {
+    if let Some(ref env_var) = req.missing_api_key_env {
+        return Err(format!("缺少环境变量 {env_var}，请在终端设置后重试"));
+    }
+    let mut header_lines = String::new();
+    for (k, v) in &req.headers {
+        header_lines.push_str(&format!("{k}: {v}\n"));
+    }
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "60",
+            "-X",
+            "POST",
+            "-H",
+            "@-",
+            "--data-binary",
+            &req.body_json,
+            &req.url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 curl 失败：{e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(header_lines.as_bytes())
+            .map_err(|e| format!("写入请求头失败：{e}"))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 curl 响应失败：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("HTTP 请求失败：{}", stderr.trim()));
+    }
+    let body = String::from_utf8_lossy(&output.stdout);
+    parse_http_response(protocol, &body)
+}
+
+/// Extracts the assistant reply text from a JSON response body across all 4 supported protocols.
+pub fn parse_http_response(protocol: ApiProtocol, body_json: &str) -> Result<String, String> {
+    let trimmed = body_json.trim();
+    if trimmed.is_empty() {
+        return Err("服务端返回空响应".to_string());
+    }
+    // Check explicit API error message first.
+    if trimmed.contains("\"error\"")
+        && let Some(msg) = extract_json_string_after_key(trimmed, "\"message\"")
+        && !msg.is_empty()
+    {
+        return Err(format!("API 返回错误：{msg}"));
+    }
+
+    let extracted = match protocol {
+        ApiProtocol::OpenAiChatCompletions => {
+            extract_json_string_after_key(trimmed, "\"content\"")
+        }
+        ApiProtocol::OpenAiResponses => extract_json_string_after_key(trimmed, "\"output_text\"")
+            .or_else(|| extract_json_string_after_key(trimmed, "\"text\"")),
+        ApiProtocol::AnthropicMessages => extract_json_string_after_key(trimmed, "\"text\""),
+        ApiProtocol::GeminiGenerateContent => extract_json_string_after_key(trimmed, "\"text\""),
+    };
+
+    extracted
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "未能从响应 JSON 中提取回复文本".to_string())
+}
+
+fn extract_json_string_after_key(json: &str, quoted_key: &str) -> Option<String> {
+    let key_pos = json.find(quoted_key)?;
+    let after_key = json.get(key_pos + quoted_key.len()..)?;
+    let colon_pos = after_key.find(':')?;
+    let rest = after_key.get(colon_pos + 1..)?.trim_start();
+    let content = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = content.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            return Some(out);
+        }
+        if ch == '\\' {
+            match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 fn json_escape(s: &str) -> String {
@@ -217,11 +334,8 @@ mod tests {
 
     #[test]
     fn builds_protocol_specific_requests() {
-        let mut p = ProviderConfig::from_preset(
-            "oa",
-            ProviderPreset::OpenAi,
-            vec!["gpt-5".to_string()],
-        );
+        let mut p =
+            ProviderConfig::from_preset("oa", ProviderPreset::OpenAi, vec!["gpt-5".to_string()]);
         p.api_key_env = None;
 
         let chat = build_http_request(&p, "gpt-5", "sys", "hello \"wirefin\"");
@@ -252,7 +366,11 @@ mod tests {
         );
         gem.api_key_env = None;
         let gem_req = build_http_request(&gem, "gemini-2.5-pro", "sys", "trace");
-        assert!(gem_req.url.ends_with("/v1beta/models/gemini-2.5-pro:generateContent"));
+        assert!(
+            gem_req
+                .url
+                .ends_with("/v1beta/models/gemini-2.5-pro:generateContent")
+        );
         assert!(gem_req.body_json.contains("\"systemInstruction\""));
     }
 
@@ -281,6 +399,40 @@ mod tests {
             enabled: true,
         };
         let cinv = build_cli_command(&codex, "compare flows");
-        assert_eq!(cinv.args, vec!["exec", "--model", "o4-mini", "compare flows"]);
+        assert_eq!(
+            cinv.args,
+            vec!["exec", "--model", "o4-mini", "compare flows"]
+        );
+    }
+
+    #[test]
+    fn parses_responses_for_all_four_protocols() {
+        let openai = r#"{"choices":[{"message":{"role":"assistant","content":"TCP RST\nCheck server"}}]}"#;
+        assert_eq!(
+            parse_http_response(ApiProtocol::OpenAiChatCompletions, openai).expect("openai ok"),
+            "TCP RST\nCheck server"
+        );
+
+        let responses = r#"{"output_text":"Keep-Alive reset"}"#;
+        assert_eq!(
+            parse_http_response(ApiProtocol::OpenAiResponses, responses).expect("responses ok"),
+            "Keep-Alive reset"
+        );
+
+        let anthropic = r#"{"content":[{"type":"text","text":"DNS timeout"}]}"#;
+        assert_eq!(
+            parse_http_response(ApiProtocol::AnthropicMessages, anthropic).expect("anthropic ok"),
+            "DNS timeout"
+        );
+
+        let gemini = r#"{"candidates":[{"content":{"parts":[{"text":"TLS alert 40"}]}}]}"#;
+        assert_eq!(
+            parse_http_response(ApiProtocol::GeminiGenerateContent, gemini).expect("gemini ok"),
+            "TLS alert 40"
+        );
+
+        let api_err = r#"{"error":{"message":"invalid api key"}}"#;
+        let err = parse_http_response(ApiProtocol::OpenAiChatCompletions, api_err).unwrap_err();
+        assert!(err.contains("invalid api key"));
     }
 }
