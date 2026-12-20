@@ -308,5 +308,12 @@
   "暂无已配置模型，请在下方输入模型 ID 添加。": "No models configured yet. Enter a model ID below to add one.",
   "✓ 已默认": "✓ Default",
   "设为默认": "Set Default",
-  "移除": "Remove"
+  "移除": "Remove",
+  "当前为加密流量（未导入密钥），握手 SNI 可见，应用数据为密文；导入密钥后即可查看解密明文。": "Encrypted traffic (no key loaded). Handshake SNI is visible while application data is encrypted; import a key to decrypt.",
+  "导入 TLCP 密钥…": "Import TLCP Key…",
+  "导入 TLS 密钥…": "Import TLS Key…",
+  "刷新模型": "Refresh Models",
+  "接口返回空模型列表，请检查 Endpoint 或手动添加": "Provider returned no models; check Endpoint or add manually",
+  "暂无模型，点击右上角「刷新模型」从服务商接口动态拉取，或在下方手动添加。": "No models yet. Click 'Refresh Models' to fetch from the provider API or add one below.",
+  "请先在上方开启至少一个服务商，下方模型列表将根据已激活的服务商动态显示。": "Enable at least one provider above; the model list follows activated providers."
 }

@@ -1580,6 +1580,13 @@ impl WirefinApp {
             }
         }
 
+        let is_encrypted_proto = matches!(
+            flow.app_proto,
+            AppProto::Https | AppProto::Tls
+        ) || Self::flow_is_tlcp(flow);
+        let is_tlcp_flow = Self::flow_is_tlcp(flow);
+        let flow_id_for_key = flow.id;
+        let has_decrypted = tls_decrypted.as_ref().is_some_and(|r| r.decrypted_count > 0);
         let tls_badge = tls_decrypted
             .as_ref()
             .filter(|r| r.decrypted_count > 0)
@@ -1831,6 +1838,44 @@ impl WirefinApp {
                                     ),
                             ),
                     )
+                    .when(is_encrypted_proto && !has_decrypted, |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py(px(8.))
+                                .gap_3()
+                                .items_center()
+                                .justify_between()
+                                .bg(pal.amber_bg)
+                                .border_b_1()
+                                .border_color(pal.border)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(tokens::TEXT_CAPTION)
+                                        .text_color(pal.amber)
+                                        .child(crate::i18n::tr(
+                                            "当前为加密流量（未导入密钥），握手 SNI 可见，应用数据为密文；导入密钥后即可查看解密明文。",
+                                        )),
+                                )
+                                .child(
+                                    Button::new("fs-import-key")
+                                        .outline()
+                                        .small()
+                                        .label(if is_tlcp_flow {
+                                            crate::i18n::tr("导入 TLCP 密钥…")
+                                        } else {
+                                            crate::i18n::tr("导入 TLS 密钥…")
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.follow_stream_open = false;
+                                            this.open_sslkeylog_modal(Some(flow_id_for_key), window, cx);
+                                        })),
+                                ),
+                        )
+                    })
                     .child(body),
             )
     }
@@ -6484,6 +6529,7 @@ impl WirefinApp {
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _window, cx| {
                                                         cx.stop_propagation();
+                                                        let mut now_enabled = false;
                                                         if let Some(p) = this
                                                             .ai_settings
                                                             .providers
@@ -6491,6 +6537,7 @@ impl WirefinApp {
                                                             .find(|x| x.id == pid_toggle)
                                                         {
                                                             p.enabled = !p.enabled;
+                                                            now_enabled = p.enabled;
                                                             this.settings_status = Some(
                                                                 if p.enabled {
                                                                     crate::i18n::tr(
@@ -6503,6 +6550,17 @@ impl WirefinApp {
                                                                 }
                                                                 .to_string(),
                                                             );
+                                                        }
+                                                        if now_enabled {
+                                                            this.ai_settings.inspect_provider(&pid_toggle);
+                                                        } else if let Some(next_id) = this
+                                                            .ai_settings
+                                                            .providers
+                                                            .iter()
+                                                            .find(|x| x.enabled)
+                                                            .map(|x| x.id.clone())
+                                                        {
+                                                            this.ai_settings.inspect_provider(&next_id);
                                                         }
                                                         this.persist_ai_settings();
                                                         cx.notify();
@@ -6721,13 +6779,45 @@ impl WirefinApp {
                             .child(providers_card),
                     );
 
-                    // Section 3: 模型 (Motty stacked model list card for selected provider)
-                    if let Some(sel_id) = resolved_id.as_deref()
-                        && let Some(prov) =
-                            self.ai_settings.providers.iter().find(|p| p.id == sel_id)
-                    {
+                    // Section 3: 模型 (strictly driven by activated/enabled providers + live API refresh)
+                    let enabled_providers: Vec<&ProviderConfig> = self
+                        .ai_settings
+                        .providers
+                        .iter()
+                        .filter(|p| p.enabled)
+                        .collect();
+
+                    let active_prov: Option<&ProviderConfig> = resolved_id
+                        .as_deref()
+                        .and_then(|id| enabled_providers.iter().copied().find(|p| p.id == id))
+                        .or_else(|| enabled_providers.first().copied());
+
+                    if let Some(prov) = active_prov {
                         let prov_id_add_model = prov.id.clone();
+                        let prov_id_refresh = prov.id.clone();
+                        let prov_name_refresh = prov.display_name.clone();
                         let model_count = prov.models.len();
+
+                        // When 2+ providers are activated, show quick activated-provider switcher pills
+                        let mut active_switcher = h_flex().flex_wrap().items_center().gap_1();
+                        if enabled_providers.len() > 1 {
+                            for (epi, ep) in enabled_providers.iter().enumerate() {
+                                let ep_id = ep.id.clone();
+                                let is_cur = ep.id == prov.id;
+                                active_switcher = active_switcher.child(
+                                    Button::new(("active-prov-pill", epi))
+                                        .small()
+                                        .when(is_cur, |b| b.outline())
+                                        .when(!is_cur, |b| b.ghost())
+                                        .label(SharedString::from(ep.display_name.clone()))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.ai_settings.inspect_provider(&ep_id);
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                        }
+
                         let mut models_card = v_flex()
                             .w_full()
                             .rounded(px(10.))
@@ -6740,12 +6830,14 @@ impl WirefinApp {
                                     .w_full()
                                     .px_4()
                                     .py(px(12.))
+                                    .gap_3()
                                     .items_center()
                                     .justify_between()
                                     .border_b_1()
                                     .border_color(border)
                                     .child(
                                         v_flex()
+                                            .min_w_0()
                                             .gap(px(2.))
                                             .child(
                                                 div()
@@ -6763,9 +6855,74 @@ impl WirefinApp {
                                                     .text_size(tokens::TEXT_CAPTION)
                                                     .text_color(muted)
                                                     .child(SharedString::from(crate::tr_fmt!(
-                                                        "共 {model_count} 个模型",
-                                                        "{model_count} models"
+                                                        "共 {model_count} 个模型（仅展示已激活服务商）",
+                                                        "{model_count} models (active provider)"
                                                     ))),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(enabled_providers.len() > 1, |el| {
+                                                el.child(active_switcher)
+                                            })
+                                            .child(
+                                                Button::new("prov-refresh-models")
+                                                    .outline()
+                                                    .small()
+                                                    .label(crate::i18n::tr("刷新模型"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            let Some(target) = this
+                                                                .ai_settings
+                                                                .providers
+                                                                .iter()
+                                                                .find(|x| x.id == prov_id_refresh)
+                                                                .cloned()
+                                                            else {
+                                                                return;
+                                                            };
+                                                            match fetch_provider_models_live(&target) {
+                                                                Ok(models) if !models.is_empty() => {
+                                                                    let n = models.len();
+                                                                    if let Some(p) = this
+                                                                        .ai_settings
+                                                                        .providers
+                                                                        .iter_mut()
+                                                                        .find(|x| x.id == prov_id_refresh)
+                                                                    {
+                                                                        p.models = models;
+                                                                    }
+                                                                    this.persist_ai_settings();
+                                                                    this.settings_status = Some(
+                                                                        crate::tr_fmt!(
+                                                                            "已从 {prov_name_refresh} 实时拉取 {n} 个模型（已保存）",
+                                                                            "Fetched {n} models from {prov_name_refresh} (saved)"
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                Ok(_) => {
+                                                                    this.settings_status = Some(
+                                                                        crate::i18n::tr(
+                                                                            "接口返回空模型列表，请检查 Endpoint 或手动添加",
+                                                                        )
+                                                                        .to_string(),
+                                                                    );
+                                                                }
+                                                                Err(err) => {
+                                                                    this.settings_status = Some(
+                                                                        crate::tr_fmt!(
+                                                                            "拉取模型失败：{err}",
+                                                                            "Failed to fetch models: {err}"
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    )),
                                             ),
                                     ),
                             );
@@ -6779,7 +6936,9 @@ impl WirefinApp {
                                     .border_color(border)
                                     .text_size(tokens::TEXT_CAPTION)
                                     .text_color(muted)
-                                    .child(crate::i18n::tr("暂无已配置模型，请在下方输入模型 ID 添加。")),
+                                    .child(crate::i18n::tr(
+                                        "暂无模型，点击右上角「刷新模型」从服务商接口动态拉取，或在下方手动添加。",
+                                    )),
                             );
                         } else {
                             for (mi, model) in prov.models.iter().enumerate() {
@@ -6966,6 +7125,34 @@ impl WirefinApp {
                                         .child(crate::i18n::tr("模型")),
                                 )
                                 .child(models_card),
+                        );
+                    } else {
+                        content = content.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(tokens::TEXT_CAPTION)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(crate::i18n::tr("模型")),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_4()
+                                        .py_4()
+                                        .rounded(px(10.))
+                                        .border_1()
+                                        .border_color(border)
+                                        .bg(card_bg)
+                                        .text_size(tokens::TEXT_CAPTION)
+                                        .text_color(muted)
+                                        .child(crate::i18n::tr(
+                                            "请先在上方开启至少一个服务商，下方模型列表将根据已激活的服务商动态显示。",
+                                        )),
+                                ),
                         );
                     }
 
@@ -10327,6 +10514,136 @@ fn load_initial_ai_settings() -> AiSettings {
     default_ai_settings()
 }
 
+
+fn fetch_provider_models_live(prov: &ProviderConfig) -> Result<Vec<String>, String> {
+    use std::process::Command;
+
+    let api_key = prov
+        .api_key_env
+        .as_deref()
+        .and_then(|env_name| std::env::var(env_name).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let raw_ep = prov.endpoint.format_endpoint();
+    let base_url = if raw_ep.starts_with("http://") || raw_ep.starts_with("https://") {
+        raw_ep
+    } else if raw_ep.starts_with("localhost") || raw_ep.starts_with("127.0.0.1") {
+        format!("http://{raw_ep}")
+    } else {
+        format!("https://{raw_ep}")
+    };
+
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "--max-time".into(),
+        "8".into(),
+        "-H".into(),
+        "Accept: application/json".into(),
+    ];
+
+    let url = match prov.preset {
+        ProviderPreset::Ollama => {
+            let origin = base_url
+                .split("/v1")
+                .next()
+                .unwrap_or(&base_url)
+                .trim_end_matches('/');
+            format!("{origin}/api/tags")
+        }
+        ProviderPreset::Anthropic => {
+            if let Some(ref key) = api_key {
+                args.push("-H".into());
+                args.push(format!("x-api-key: {key}"));
+            }
+            args.push("-H".into());
+            args.push("anthropic-version: 2023-06-01".into());
+            let origin = base_url
+                .split("/v1")
+                .next()
+                .unwrap_or("https://api.anthropic.com")
+                .trim_end_matches('/');
+            format!("{origin}/v1/models")
+        }
+        ProviderPreset::GoogleGemini => {
+            let origin = base_url
+                .split("/v1beta")
+                .next()
+                .unwrap_or("https://generativelanguage.googleapis.com")
+                .trim_end_matches('/');
+            if let Some(ref key) = api_key {
+                format!("{origin}/v1beta/models?key={key}")
+            } else {
+                format!("{origin}/v1beta/models")
+            }
+        }
+        _ => {
+            if let Some(ref key) = api_key {
+                args.push("-H".into());
+                args.push(format!("Authorization: Bearer {key}"));
+            }
+            if let Some(prefix) = base_url.split("/chat/completions").next()
+                && prefix.len() < base_url.len()
+            {
+                format!("{}/models", prefix.trim_end_matches('/'))
+            } else if let Some(prefix) = base_url.split("/responses").next()
+                && prefix.len() < base_url.len()
+            {
+                format!("{}/models", prefix.trim_end_matches('/'))
+            } else {
+                format!("{}/v1/models", base_url.trim_end_matches('/'))
+            }
+        }
+    };
+
+    args.push(url);
+    let output = Command::new("curl")
+        .args(&args)
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "请求失败".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let body: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("响应解析失败: {e}"))?;
+
+    if let Some(err_msg) = body
+        .get("error")
+        .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
+    {
+        return Err(err_msg.to_string());
+    }
+
+    let mut models: Vec<String> = Vec::new();
+    if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    if models.is_empty()
+        && let Some(arr) = body.get("models").and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                models.push(name.strip_prefix("models/").unwrap_or(name).to_string());
+            }
+        }
+    }
+
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
 fn default_ai_settings() -> AiSettings {
     let providers = vec![
         ProviderConfig::from_preset(
@@ -10395,21 +10712,47 @@ fn extract_full_l7_text(pkt: &DecodedPacket, max_chars: usize) -> Option<String>
         return None;
     }
     let slice = &pkt.raw_bytes[start..end];
-    let decoded = String::from_utf8_lossy(slice);
-    let mut out = String::with_capacity(decoded.len().min(max_chars + 16));
+    let mut out = String::with_capacity(slice.len().min(max_chars + 16));
     let mut count = 0usize;
     let mut truncated = false;
-    for ch in decoded.chars() {
-        if count >= max_chars {
-            truncated = true;
-            break;
+
+    let is_clean_utf8 = std::str::from_utf8(slice).is_ok_and(|s| {
+        let total = s.chars().count().max(1);
+        let ctrl = s
+            .chars()
+            .filter(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            .count();
+        ctrl * 10 <= total
+    });
+
+    if is_clean_utf8 {
+        if let Ok(s) = std::str::from_utf8(slice) {
+            for ch in s.chars() {
+                if count >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                if ch == '\r' || ch == '\n' || ch == '\t' || !ch.is_control() {
+                    out.push(ch);
+                } else {
+                    out.push('.');
+                }
+                count += 1;
+            }
         }
-        if ch == '\r' || ch == '\n' || ch == '\t' || !ch.is_control() {
-            out.push(ch);
-        } else {
-            out.push('.');
+    } else {
+        for &b in slice {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            if matches!(b, b'\r' | b'\n' | b'\t' | 0x20..=0x7e) {
+                out.push(b as char);
+            } else {
+                out.push('.');
+            }
+            count += 1;
         }
-        count += 1;
     }
     if out.trim().is_empty() {
         return None;
