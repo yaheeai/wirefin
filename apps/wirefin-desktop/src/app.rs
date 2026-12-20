@@ -1005,7 +1005,9 @@ impl WirefinApp {
             .cursor_pointer()
             .hover(|s| s.bg(hover_bg))
             .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
                 this.open_menu = None;
+                this.flow_ctx_pos = None;
                 action(this, window, cx);
                 cx.notify();
             }))
@@ -1224,7 +1226,9 @@ impl WirefinApp {
             .id("menu-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .on_click(cx.listener(|this, _, _window, cx| {
+                cx.stop_propagation();
                 this.close_menu(cx);
             }))
             .child(panel)
@@ -1729,27 +1733,26 @@ impl WirefinApp {
             .min_h_0()
             .overflow_y_scroll();
         if flows.is_empty() {
-            list = list.child(
-                v_flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .p_6()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("没有匹配的会话"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .text_center()
-                            .child("当前筛选条件下无匹配会话，请点击「清除筛选」或切回「全部」。"),
-                    ),
-            );
+            list =
+                list.child(
+                    v_flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_6()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("没有匹配的会话"),
+                        )
+                        .child(
+                            div().text_xs().text_color(muted).text_center().child(
+                                "当前筛选条件下无匹配会话，请点击「清除筛选」或切回「全部」。",
+                            ),
+                        ),
+                );
         } else {
             for flow in flows {
                 let fid = flow.id;
