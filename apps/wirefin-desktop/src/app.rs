@@ -19,13 +19,13 @@ use wirefin_ai::{
     ProviderPreset, SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
     load_settings, run_cli_agent, run_http_request, save_settings,
 };
-use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture};
+use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture, write_pcapng};
 use wirefin_capture::{
     InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
 };
 use wirefin_core::{
     AppProto, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange, LayerLevel,
-    PacketId, SelectionState, Severity, SortOrder, StageId, TimeDisplayMode,
+    LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder, StageId, TimeDisplayMode,
 };
 
 use crate::view_model::{
@@ -382,6 +382,45 @@ impl WirefinApp {
         if !self.collapsed_stages.remove(&id) {
             self.collapsed_stages.insert(id);
         }
+        cx.notify();
+    }
+
+    fn export_flow_pcapng(&mut self, flow_id: FlowId, cx: &mut Context<Self>) {
+        let Some(flow) = self.flows.iter().find(|f| f.id == flow_id) else {
+            return;
+        };
+        let mut raw_packets = Vec::new();
+        for stage in &flow.stages {
+            for pkt in &stage.packets {
+                raw_packets.push(RawPacket {
+                    id: pkt.id,
+                    timestamp_ns: pkt.timestamp_ns,
+                    link_type: LinkType::Ethernet,
+                    wire_len: pkt.wire_len,
+                    data: Arc::clone(&pkt.raw_bytes),
+                    process: flow.process.clone(),
+                    iface: Some(self.selected_iface.clone()),
+                });
+            }
+        }
+        if raw_packets.is_empty() {
+            self.update_status = "当前会话没有可导出的报文".to_string();
+            cx.notify();
+            return;
+        }
+        let safe_host: String = flow
+            .service_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .collect();
+        let file_name = format!("pcapng/flow-{}-{}.pcapng", flow.id.0, safe_host);
+        let bytes = write_pcapng(&raw_packets);
+        let res = fs::create_dir_all("pcapng")
+            .and_then(|()| fs::write(&file_name, bytes));
+        self.update_status = match res {
+            Ok(()) => format!("已导出 {file_name} ({} pkts)", raw_packets.len()),
+            Err(err) => format!("导出失败：{err}"),
+        };
         cx.notify();
     }
 
@@ -1553,6 +1592,15 @@ impl WirefinApp {
                                             })),
                                     )
                                     .child(
+                                        Button::new("export-flow-pcapng")
+                                            .ghost()
+                                            .small()
+                                            .label("导出流")
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.export_flow_pcapng(flow_id, cx);
+                                            })),
+                                    )
+                                    .child(
                                         Button::new("toggle-stages")
                                             .ghost()
                                             .small()
@@ -1588,9 +1636,7 @@ impl WirefinApp {
             .current_flow()
             .and_then(|f| f.find_peer(pkt.id))
             .map(|p| (p.id, p.frame_no));
-        let curl_cmd = self
-            .current_flow()
-            .and_then(|f| build_curl_command(f, pkt));
+        let curl_cmd = self.current_flow().and_then(|f| build_curl_command(f, pkt));
         let raw_hex = format_raw_hex(&pkt.raw_bytes);
         let pkt_no = pkt.frame_no;
         let header_title = format!(
@@ -1853,11 +1899,11 @@ impl WirefinApp {
                                     .small()
                                     .label("Hex")
                                     .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.update_status =
-                                            match copy_text_to_clipboard(&raw_hex) {
-                                                Ok(()) => format!("已复制 #{pkt_no} Raw Hex"),
-                                                Err(err) => format!("复制失败：{err}"),
-                                            };
+                                        this.update_status = match copy_text_to_clipboard(&raw_hex)
+                                        {
+                                            Ok(()) => format!("已复制 #{pkt_no} Raw Hex"),
+                                            Err(err) => format!("复制失败：{err}"),
+                                        };
                                         cx.notify();
                                     })),
                             )
