@@ -13,7 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyBinding, Render,
+    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, Render,
     SharedString, Window, actions, div, hsla, px,
 };
 use wirefin_ai::{
@@ -1124,6 +1124,7 @@ impl WirefinApp {
                 let dur = format_duration_ns(flow.duration_ns());
                 let title = flow.title.clone();
                 let proto = flow.app_proto.label();
+                let (proto_fg, proto_bg, proto_bd) = proto_badge_colors(flow.app_proto);
 
                 list = list.child(
                     h_flex()
@@ -1189,13 +1190,14 @@ impl WirefinApp {
                                                 .gap_1()
                                                 .child(
                                                     div()
-                                                        .px(px(4.))
-                                                        .rounded(px(3.))
+                                                        .px(px(5.))
+                                                        .rounded(px(4.))
                                                         .border_1()
-                                                        .border_color(border)
+                                                        .border_color(proto_bd)
+                                                        .bg(proto_bg)
                                                         .font_family(mono.clone())
                                                         .text_xs()
-                                                        .text_color(muted)
+                                                        .text_color(proto_fg)
                                                         .child(proto),
                                                 )
                                                 .when_some(flag_text, |el, flag| {
@@ -1531,10 +1533,13 @@ impl WirefinApp {
                     pkt.delta_prev_ns,
                     self.time_mode,
                 );
+                let out_color = hsla(205. / 360., 0.86, 0.62, 1.0);
+                let in_color = hsla(152. / 360., 0.70, 0.50, 1.0);
                 let glyph_color = match pkt.direction {
+                    Direction::Outbound => out_color,
+                    Direction::Inbound => in_color,
                     Direction::Error => err_color,
                     Direction::Retransmission => warn_color,
-                    _ => muted,
                 };
                 let bar_px = (gantt_ratio(pkt.rel_ns, total_ns) * 80.0).max(6.0);
                 let pair_btn = flow.find_peer(pid).map(|peer| (peer.id, peer.frame_no));
@@ -1610,10 +1615,11 @@ impl WirefinApp {
                                 .rounded(px(3.))
                                 .bg(hsla(0., 0., 0.5, 0.18))
                                 .child(div().w(px(bar_px)).h(px(6.)).rounded(px(3.)).bg(
-                                    if pkt.direction == Direction::Error {
-                                        err_color
-                                    } else {
-                                        hsla(210. / 360., 0.72, 0.62, 1.0)
+                                    match pkt.direction {
+                                        Direction::Error => err_color,
+                                        Direction::Retransmission => warn_color,
+                                        Direction::Inbound => in_color,
+                                        Direction::Outbound => out_color,
                                     },
                                 )),
                         ),
@@ -1822,6 +1828,7 @@ impl WirefinApp {
             let l_range = layer.byte_range;
             let l_label = format!("{} · {}", level.label(), layer.title);
             let is_layer_focused = focus_range == Some(l_range);
+            let (layer_fg, layer_bg, layer_bd) = layer_badge_colors(level);
 
             let mut card = v_flex()
                 .rounded(px(4.))
@@ -1854,12 +1861,15 @@ impl WirefinApp {
                                 }))
                                 .child(
                                     div()
-                                        .px(px(4.))
-                                        .rounded(px(3.))
+                                        .px(px(5.))
+                                        .rounded(px(4.))
                                         .border_1()
-                                        .border_color(border)
+                                        .border_color(layer_bd)
+                                        .bg(layer_bg)
                                         .font_family(mono.clone())
                                         .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(layer_fg)
                                         .child(level.label()),
                                 )
                                 .child(
@@ -1925,8 +1935,7 @@ impl WirefinApp {
                 div()
                     .pl(px(indent))
                     .when(idx > 0, |el| {
-                        el.border_l_2()
-                            .border_color(hsla(210. / 360., 0.35, 0.55, 0.28))
+                        el.border_l_2().border_color(layer_bd)
                     })
                     .child(card),
             );
@@ -3518,11 +3527,27 @@ impl WirefinApp {
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(self.capture_status_text())),
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().size(px(6.)).rounded_full().bg(if self.capture_running {
+                                hsla(0., 0.82, 0.60, 1.0)
+                            } else if self.capture_perm.is_ready() {
+                                ok
+                            } else {
+                                hsla(38. / 360., 0.88, 0.56, 1.0)
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(if self.capture_running {
+                                        hsla(0., 0.82, 0.64, 1.0)
+                                    } else {
+                                        muted
+                                    })
+                                    .child(SharedString::from(self.capture_status_text())),
+                            ),
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
@@ -3690,6 +3715,38 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_focus_search))
     }
+}
+
+fn proto_badge_colors(proto: AppProto) -> (Hsla, Hsla, Hsla) {
+    let hue = match proto {
+        AppProto::Https | AppProto::Tls => 262. / 360.,
+        AppProto::Http1 => 205. / 360.,
+        AppProto::Dns => 38. / 360.,
+        AppProto::WebSocket => 312. / 360.,
+        AppProto::Tcp => 156. / 360.,
+        AppProto::Udp => 188. / 360.,
+        AppProto::Unknown => 220. / 360.,
+    };
+    (
+        hsla(hue, 0.84, 0.68, 1.0),
+        hsla(hue, 0.78, 0.52, 0.14),
+        hsla(hue, 0.78, 0.56, 0.42),
+    )
+}
+
+fn layer_badge_colors(level: LayerLevel) -> (Hsla, Hsla, Hsla) {
+    let hue = match level {
+        LayerLevel::L7 => 262. / 360.,
+        LayerLevel::L4 => 205. / 360.,
+        LayerLevel::L3 => 156. / 360.,
+        LayerLevel::L2 => 38. / 360.,
+        LayerLevel::L1 => 215. / 360.,
+    };
+    (
+        hsla(hue, 0.82, 0.68, 1.0),
+        hsla(hue, 0.75, 0.52, 0.14),
+        hsla(hue, 0.75, 0.56, 0.40),
+    )
 }
 
 fn pick_capture_file_native() -> Result<Option<String>, String> {
