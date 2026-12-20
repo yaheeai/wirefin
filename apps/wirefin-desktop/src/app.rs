@@ -117,6 +117,12 @@ pub(crate) struct WirefinApp {
     capture_thread: Option<std::thread::JoinHandle<()>>,
     last_capture_flush: Instant,
     last_captured_len: usize,
+    active_nav: &'static str,
+    nav_collapsed: bool,
+    ui_language: &'static str,
+    export_dir: String,
+    export_dir_input: Entity<InputState>,
+    ai_settings_subtab: &'static str,
     iface_picker_open: bool,
     settings_open: bool,
     settings_tab: &'static str,
@@ -135,6 +141,8 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入排障问题，或点上方快捷诊断…"));
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
+        let export_dir_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如 ~/Downloads/wirefin"));
         let (flows, source_label) = load_initial_flows();
         let capture_perm = check_capture_permission();
         let capture_ifaces = load_capture_interfaces();
@@ -179,9 +187,15 @@ impl WirefinApp {
             capture_thread: None,
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
+            active_nav: "capture",
+            nav_collapsed: false,
+            ui_language: "zh-CN",
+            export_dir: "pcapng".to_string(),
+            export_dir_input,
+            ai_settings_subtab: "providers",
             iface_picker_open: false,
             settings_open: false,
-            settings_tab: "providers",
+            settings_tab: "ai",
             open_menu: None,
         }
     }
@@ -639,9 +653,14 @@ impl WirefinApp {
                 }
             })
             .collect();
-        let file_name = format!("pcapng/flow-{}-{}.pcapng", flow.id.0, safe_host);
+        let dir = if self.export_dir.trim().is_empty() {
+            "pcapng".to_string()
+        } else {
+            self.export_dir.trim().to_string()
+        };
+        let file_name = format!("{dir}/flow-{}-{}.pcapng", flow.id.0, safe_host);
         let bytes = write_pcapng(&raw_packets);
-        let res = fs::create_dir_all("pcapng").and_then(|()| fs::write(&file_name, bytes));
+        let res = fs::create_dir_all(&dir).and_then(|()| fs::write(&file_name, bytes));
         self.update_status = match res {
             Ok(()) => format!("已导出 {file_name} ({} pkts)", raw_packets.len()),
             Err(err) => format!("导出失败：{err}"),
@@ -786,7 +805,6 @@ impl WirefinApp {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
-        let menu_open = self.open_menu == Some("main");
 
         div().bg(pal.shell).child(
             TitleBar::new()
@@ -795,6 +813,25 @@ impl WirefinApp {
                         .flex_1()
                         .gap(px(8.))
                         .items_center()
+                        .child(
+                            div()
+                                .id("tb-nav-toggle")
+                                .w(px(28.))
+                                .h(px(26.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_base()
+                                .text_color(pal.muted)
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.nav_collapsed = !this.nav_collapsed;
+                                    cx.notify();
+                                }))
+                                .child("☰"),
+                        )
                         .child(
                             h_flex()
                                 .gap(px(7.))
@@ -844,18 +881,15 @@ impl WirefinApp {
                                     this.iface_picker_open = true;
                                     cx.notify();
                                 }))
-                                .child(
-                                    div()
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .bg(if self.capture_running {
-                                            pal.red
-                                        } else if self.capture_perm.is_ready() {
-                                            pal.green
-                                        } else {
-                                            pal.amber
-                                        }),
-                                )
+                                .child(div().size(px(7.)).rounded_full().bg(
+                                    if self.capture_running {
+                                        pal.red
+                                    } else if self.capture_perm.is_ready() {
+                                        pal.green
+                                    } else {
+                                        pal.amber
+                                    },
+                                ))
                                 .child(SharedString::from(format!("{} ▾", self.selected_iface))),
                         )
                         .child(
@@ -982,11 +1016,11 @@ impl WirefinApp {
                                 .rounded(px(6.))
                                 .cursor_pointer()
                                 .text_lg()
-                                .text_color(if menu_open { pal.fg } else { pal.muted })
-                                .when(menu_open, |el| el.bg(pal.surface_hover))
+                                .text_color(if self.settings_open { pal.fg } else { pal.muted })
+                                .when(self.settings_open, |el| el.bg(pal.surface_hover))
                                 .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.toggle_menu("main", cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx);
                                 }))
                                 .child("⚙"),
                         ),
@@ -1038,12 +1072,12 @@ impl WirefinApp {
 
     fn render_menu_overlay(
         &self,
-        menu_id: &'static str,
+        _menu_id: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
 
-        let panel = if menu_id == "flow_more" {
+        let panel = {
             let cur_flow_id = self.current_flow().map(|f| f.id);
             let cur_host = self.current_flow().map(|f| f.service_name.clone());
             let host_only = cur_host.clone();
@@ -1103,98 +1137,6 @@ impl WirefinApp {
                     |this, _, cx| this.toggle_all_stages(cx),
                     cx,
                 ))
-        } else {
-            v_flex()
-                .absolute()
-                .top(px(38.))
-                .right(px(10.))
-                .min_w(px(240.))
-                .p(px(5.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(pal.border_strong)
-                .bg(pal.surface)
-                .shadow_md()
-                .child(self.menu_item(
-                    "m-open-file-dialog",
-                    "打开抓包文件...",
-                    None,
-                    |this, _, cx| match pick_capture_file_native() {
-                        Ok(Some(path)) => this.load_capture_path(&path, cx),
-                        Ok(None) => {}
-                        Err(err) => {
-                            this.update_status = format!("打开文件对话框失败：{err}");
-                        }
-                    },
-                    cx,
-                ))
-                .child(self.menu_item(
-                    "m-open-demo",
-                    "加载演示样本 (demo.pcapng)",
-                    None,
-                    |this, _, cx| this.load_demo(cx),
-                    cx,
-                ))
-                .child(self.menu_sep(cx))
-                .child(self.menu_item(
-                    "m-time-mode",
-                    "切换时间格式 (+ms / Δms / 时钟)",
-                    None,
-                    |this, _, _| {
-                        this.time_mode = next_time_mode(this.time_mode);
-                    },
-                    cx,
-                ))
-                .child(self.menu_item(
-                    "m-toggle-stages",
-                    "展开 / 折叠所有阶段",
-                    None,
-                    |this, _, cx| this.toggle_all_stages(cx),
-                    cx,
-                ))
-                .child(self.menu_item(
-                    "m-clear-filters",
-                    "清除全部筛选",
-                    None,
-                    |this, _, _| {
-                        this.filter.clear_all();
-                        this.reconcile_selection();
-                    },
-                    cx,
-                ))
-                .child(self.menu_sep(cx))
-                .child(self.menu_item(
-                    "m-pick-iface",
-                    "选择抓包网卡...",
-                    None,
-                    |this, _, _| {
-                        this.capture_ifaces = load_capture_interfaces();
-                        this.iface_picker_open = true;
-                    },
-                    cx,
-                ))
-                .child(self.menu_item(
-                    "m-refresh-perm",
-                    "重新检测抓包权限",
-                    None,
-                    |this, _, cx| this.refresh_capture_probe(cx),
-                    cx,
-                ))
-                .child(self.menu_item(
-                    "m-toggle-theme",
-                    "切换深色 / 浅色主题",
-                    Some("T"),
-                    |this, window, cx| this.toggle_theme(window, cx),
-                    cx,
-                ))
-                .child(self.menu_sep(cx))
-                .child(self.menu_item(
-                    "m-settings",
-                    "偏好设置、外观与 AI...",
-                    Some("⌘,"),
-                    |this, window, cx| this.open_settings(window, cx),
-                    cx,
-                ))
         };
 
         div()
@@ -1205,6 +1147,749 @@ impl WirefinApp {
                 this.close_menu(cx);
             }))
             .child(panel)
+    }
+
+    fn render_left_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let collapsed = self.nav_collapsed;
+        let width = if collapsed { px(52.) } else { px(168.) };
+
+        let nav_btn = |id: &'static str,
+                       icon: &'static str,
+                       label: &'static str,
+                       active: bool,
+                       cx: &mut Context<Self>| {
+            let mut row = h_flex()
+                .id(SharedString::from(format!("left-nav-{id}")))
+                .h(px(34.))
+                .px(if collapsed { px(0.) } else { px(10.) })
+                .gap(px(9.))
+                .items_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .bg(if active {
+                    pal.surface_selected
+                } else {
+                    hsla(0., 0., 0., 0.)
+                })
+                .text_color(if active { pal.fg } else { pal.muted })
+                .hover(|s| {
+                    if active {
+                        s.bg(pal.surface_selected)
+                    } else {
+                        s.bg(pal.surface_hover).text_color(pal.fg)
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.active_nav = id;
+                    this.open_menu = None;
+                    cx.notify();
+                }));
+            if collapsed {
+                row = row.justify_center();
+            }
+            row = row.child(
+                div()
+                    .w(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(if active { pal.primary } else { pal.muted })
+                    .child(icon),
+            );
+            if !collapsed {
+                row = row.child(
+                    div()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .child(label),
+                );
+            }
+            row
+        };
+
+        v_flex()
+            .w(width)
+            .flex_shrink_0()
+            .h_full()
+            .p(px(8.))
+            .justify_between()
+            .border_r_1()
+            .border_color(pal.border)
+            .bg(pal.shell)
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(nav_btn(
+                        "capture",
+                        "◉",
+                        "抓包分析",
+                        self.active_nav == "capture",
+                        cx,
+                    ))
+                    .child(nav_btn(
+                        "interfaces",
+                        "⚡",
+                        "网卡与权限",
+                        self.active_nav == "interfaces",
+                        cx,
+                    ))
+                    .child(nav_btn(
+                        "view",
+                        "◫",
+                        "视图与外观",
+                        self.active_nav == "view",
+                        cx,
+                    ))
+                    .child(nav_btn(
+                        "mcp",
+                        "⌘",
+                        "MCP 服务",
+                        self.active_nav == "mcp",
+                        cx,
+                    ))
+                    .child(nav_btn(
+                        "shortcuts",
+                        "⌨",
+                        "快捷键",
+                        self.active_nav == "shortcuts",
+                        cx,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .pt(px(8.))
+                    .gap(px(4.))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .child(
+                        h_flex()
+                            .id("left-nav-settings")
+                            .h(px(34.))
+                            .px(if collapsed { px(0.) } else { px(10.) })
+                            .when(collapsed, |el| el.justify_center())
+                            .gap(px(9.))
+                            .items_center()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .text_color(if self.settings_open { pal.fg } else { pal.muted })
+                            .when(self.settings_open, |el| el.bg(pal.surface_hover))
+                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_base()
+                                    .child("⚙"),
+                            )
+                            .when(!collapsed, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("系统设置"),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn render_interfaces_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let active_count = self.capture_ifaces.iter().filter(|i| i.is_active()).count();
+        let perm_ready = self.capture_perm.is_ready();
+
+        let mut list = v_flex().gap(px(6.));
+        for (idx, iface) in self.capture_ifaces.iter().enumerate() {
+            let name = iface.name.clone();
+            let label = iface.label.clone();
+            let is_active = iface.is_active();
+            let is_sel = self.selected_iface == iface.name;
+            let badge = if is_active {
+                "激活"
+            } else if iface.is_loopback {
+                "回环"
+            } else if iface.is_up && iface.is_running {
+                "无 IP"
+            } else {
+                "未激活"
+            };
+
+            list = list.child(
+                h_flex()
+                    .id(("page-iface-row", idx))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if is_sel { pal.primary } else { pal.border })
+                    .bg(if is_sel {
+                        pal.surface_selected
+                    } else {
+                        pal.surface
+                    })
+                    .hover(|s| {
+                        if is_sel {
+                            s.bg(pal.surface_selected)
+                        } else {
+                            s.bg(pal.surface_hover)
+                        }
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.selected_iface = name.clone();
+                        this.active_nav = "capture";
+                        this.start_live_capture(cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap(px(10.))
+                            .items_center()
+                            .child(div().size(px(8.)).rounded_full().bg(if is_active {
+                                pal.green
+                            } else {
+                                pal.faint
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(label)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .when(is_sel, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(pal.primary)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("当前选中"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if is_active { pal.green_bd } else { pal.border })
+                                    .bg(if is_active {
+                                        pal.green_bg
+                                    } else {
+                                        pal.workspace
+                                    })
+                                    .text_xs()
+                                    .text_color(if is_active { pal.green } else { pal.muted })
+                                    .child(badge),
+                            ),
+                    ),
+            );
+        }
+
+        v_flex()
+            .id("page-interfaces-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .bg(pal.workspace)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child("网卡与抓包权限"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child(SharedString::from(format!(
+                                        "检测到 {active_count} 个激活网卡；点击任意网卡立即切换并开始实时抓包。"
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        Button::new("page-iface-refresh")
+                            .outline()
+                            .small()
+                            .label("重新检测")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.refresh_capture_probe(cx);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .p(px(12.))
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if perm_ready { pal.green_bd } else { pal.red_bd })
+                    .bg(if perm_ready { pal.green_bg } else { pal.red_bg })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(8.)).rounded_full().bg(if perm_ready {
+                                pal.green
+                            } else {
+                                pal.red
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if perm_ready { pal.green } else { pal.red })
+                                    .child(if perm_ready {
+                                        "BPF 抓包权限已就绪（无需 sudo）"
+                                    } else {
+                                        "尚未取得 /dev/bpf* 读取权限，点击开始抓包将自动弹窗授权"
+                                    }),
+                            ),
+                    ),
+            )
+            .child(list)
+    }
+
+    fn render_view_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let dark_pal = ui_palette(true);
+        let light_pal = ui_palette(false);
+
+        v_flex()
+            .id("page-view-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_5()
+            .bg(pal.workspace)
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child("视图、样本与外观"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("工作区主题、时间轴显示格式与样本载入独立配置。"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child("外观主题"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .max_w(px(560.))
+                            .child(
+                                v_flex()
+                                    .id("view-theme-dark")
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(10.))
+                                    .border_2()
+                                    .border_color(if dark { pal.primary } else { pal.border })
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_theme(ThemeMode::Dark, window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .h(px(72.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(dark_pal.border)
+                                            .overflow_hidden()
+                                            .child(
+                                                v_flex()
+                                                    .w(px(40.))
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(4.))
+                                                    .bg(dark_pal.shell)
+                                                    .border_r_1()
+                                                    .border_color(dark_pal.border)
+                                                    .child(div().h(px(6.)).w(px(20.)).rounded(px(2.)).bg(dark_pal.brand))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface_selected))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface)),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(5.))
+                                                    .bg(dark_pal.workspace)
+                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(dark_pal.surface))
+                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(dark_pal.surface))
+                                                    .child(div().h(px(6.)).w(px(88.)).rounded(px(2.)).bg(dark_pal.violet_bg)),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child("深色炭灰"),
+                                            )
+                                            .when(dark, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(pal.primary)
+                                                        .child("✓ 当前"),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("view-theme-light")
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(10.))
+                                    .border_2()
+                                    .border_color(if !dark { pal.primary } else { pal.border })
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_theme(ThemeMode::Light, window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .h(px(72.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(light_pal.border)
+                                            .overflow_hidden()
+                                            .child(
+                                                v_flex()
+                                                    .w(px(40.))
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(4.))
+                                                    .bg(light_pal.shell)
+                                                    .border_r_1()
+                                                    .border_color(light_pal.border)
+                                                    .child(div().h(px(6.)).w(px(20.)).rounded(px(2.)).bg(light_pal.brand))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface_selected))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface)),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(5.))
+                                                    .bg(light_pal.workspace)
+                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(light_pal.border))
+                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(light_pal.shell))
+                                                    .child(div().h(px(6.)).w(px(88.)).rounded(px(2.)).bg(light_pal.violet_bg)),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child("浅色亮白"),
+                                            )
+                                            .when(!dark, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(pal.primary)
+                                                        .child("✓ 当前"),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .max_w(px(560.))
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child("抓包视图与样本操作"),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(12.))
+                            .justify_between()
+                            .items_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.surface)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(pal.fg).child("时间轴显示格式"))
+                                    .child(div().text_xs().text_color(pal.muted).child(SharedString::from(format!("当前：{}", time_mode_label(self.time_mode))))),
+                            )
+                            .child(
+                                Button::new("view-cycle-time")
+                                    .outline()
+                                    .small()
+                                    .label("切换 (+ms / Δms / 时钟)")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.time_mode = next_time_mode(this.time_mode);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(12.))
+                            .justify_between()
+                            .items_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.surface)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(pal.fg).child("演示样本与本地文件"))
+                                    .child(div().text_xs().text_color(pal.muted).child(SharedString::from(self.source_label.clone()))),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("view-load-demo")
+                                            .outline()
+                                            .small()
+                                            .label("载入示例")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.load_demo(cx);
+                                                this.active_nav = "capture";
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("view-clear-filters")
+                                            .ghost()
+                                            .small()
+                                            .label("清除筛选")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.filter.clear_all();
+                                                this.reconcile_selection();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_mcp_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let cmd = "wirefin mcp --stdio --file fixtures/demo.pcapng";
+
+        v_flex()
+            .id("page-mcp-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .bg(pal.workspace)
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child("MCP 服务（Headless stdio）"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("供 Claude Code / Cursor / Codex 等外部 Agent 直接调用 Wirefin 分析抓包。"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .max_w(px(620.))
+                    .p(px(12.))
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(pal.fg)
+                            .child(cmd),
+                    )
+                    .child(
+                        Button::new("mcp-copy-cmd")
+                            .outline()
+                            .small()
+                            .label("复制命令")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.update_status = match copy_text_to_clipboard(cmd) {
+                                    Ok(()) => "已复制 MCP 启动命令".to_string(),
+                                    Err(e) => format!("复制失败：{e}"),
+                                };
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .max_w(px(620.))
+                    .p(px(14.))
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child("已暴露工具（6）"),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(6.))
+                            .font_family(mono)
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("• open_capture      打开并分析 .pcap / .pcapng")
+                            .child("• list_flows        列出并筛选会话链")
+                            .child("• get_flow_timeline 获取脱敏阶段时序与断口")
+                            .child("• get_packet_layers 获取 L7→L1 分层解析与字节偏移")
+                            .child("• get_packet_hex    获取 16 字节对齐 Hex+ASCII")
+                            .child("• compare_flows     对比两条会话协议/延迟/异常"),
+                    ),
+            )
+    }
+
+    fn render_shortcuts_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+
+        v_flex()
+            .id("page-shortcuts-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p_6()
+            .gap_4()
+            .bg(pal.workspace)
+            .child(
+                v_flex()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child("键盘快捷键"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("在输入框聚焦时，单键快捷键会自动暂停以避免误触。"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .max_w(px(520.))
+                    .p(px(14.))
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(Self::shortcut_row("/", "聚焦过滤搜索", cx))
+                    .child(Self::shortcut_row("P", "置顶 / 取消置顶当前会话", cx))
+                    .child(Self::shortcut_row("T", "切换深浅色主题", cx))
+                    .child(Self::shortcut_row("A", "显示 / 收起 AI 助手面板", cx))
+                    .child(Self::shortcut_row("⌘, / Ctrl+,", "打开系统设置", cx))
+                    .child(Self::shortcut_row(
+                        "Esc",
+                        "关闭菜单 / 弹窗 / 清除 Hex 锁定 / 收起包详情",
+                        cx,
+                    )),
+            )
     }
 
     fn render_flows(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2583,7 +3268,9 @@ impl WirefinApp {
                         .text_xs()
                         .text_color(pal.muted)
                         .truncate()
-                        .child(SharedString::from(format!("{target_label} · {target_detail}"))),
+                        .child(SharedString::from(format!(
+                            "{target_label} · {target_detail}"
+                        ))),
                 )
                 .when(self.ai_digest_expanded, |el| {
                     el.child(
@@ -2605,20 +3292,19 @@ impl WirefinApp {
 
         // Chat messages or clean welcome suggestions
         if self.ai_messages.is_empty() && !self.ai_in_flight {
-            chat_stream = chat_stream
-                .child(
-                    v_flex()
-                        .mt_2()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.muted)
-                                .child("快速开始"),
-                        )
-                        .child(quick_row),
-                );
+            chat_stream = chat_stream.child(
+                v_flex()
+                    .mt_2()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.muted)
+                            .child("快速开始"),
+                    )
+                    .child(quick_row),
+            );
         } else {
             for (mi, msg) in self.ai_messages.iter().enumerate() {
                 match msg.role {
@@ -2726,7 +3412,8 @@ impl WirefinApp {
                                                 .text_xs()
                                                 .text_color(pal.red)
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.settings_tab = if this.ai_use_cli {
+                                                    this.settings_tab = "ai";
+                                                    this.ai_settings_subtab = if this.ai_use_cli {
                                                         "cli"
                                                     } else {
                                                         "providers"
@@ -2830,7 +3517,7 @@ impl WirefinApp {
                                     .text_color(pal.muted)
                                     .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings_tab = "providers";
+                                        this.settings_tab = "ai";
                                         this.open_settings(window, cx);
                                     }))
                                     .child("⚙"),
@@ -2983,16 +3670,15 @@ impl WirefinApp {
                                                     .hover(|s| {
                                                         s.bg(pal.surface_hover).text_color(pal.fg)
                                                     })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.settings_tab = if this.ai_use_cli {
-                                                                "cli"
-                                                            } else {
-                                                                "providers"
-                                                            };
-                                                            this.open_settings(window, cx);
-                                                        },
-                                                    ))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.settings_tab = "ai";
+                                                        this.ai_settings_subtab = if this.ai_use_cli {
+                                                            "cli"
+                                                        } else {
+                                                            "providers"
+                                                        };
+                                                        this.open_settings(window, cx);
+                                                    }))
                                                     .child(
                                                         div()
                                                             .truncate()
@@ -3092,762 +3778,870 @@ impl WirefinApp {
             .gap_3();
 
         match self.settings_tab {
-            "appearance" => {
-                let dark_pal = ui_palette(true);
-                let light_pal = ui_palette(false);
+            "ai" => {
+                let is_prov = self.ai_settings_subtab == "providers";
+                content = content
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child("AI 模型配置"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("管理直连 HTTP 大模型 Provider 与本地外部 Agent CLI"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .p(px(2.))
+                                    .gap(px(2.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(sidebar)
+                                    .child(
+                                        div()
+                                            .id("ai-subtab-providers")
+                                            .h(px(24.))
+                                            .px(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if is_prov {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if is_prov { active_bg } else { sidebar })
+                                            .text_color(if is_prov { pal.fg } else { muted })
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.ai_settings_subtab = "providers";
+                                                cx.notify();
+                                            }))
+                                            .child("HTTP 模型"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ai-subtab-cli")
+                                            .h(px(24.))
+                                            .px(px(10.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if !is_prov {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .bg(if !is_prov { active_bg } else { sidebar })
+                                            .text_color(if !is_prov { pal.fg } else { muted })
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.ai_settings_subtab = "cli";
+                                                cx.notify();
+                                            }))
+                                            .child("Agent CLI"),
+                                    ),
+                            ),
+                    );
+
+                if is_prov {
+                    let resolved_id = self
+                        .ai_settings
+                        .resolved_selected_provider_id()
+                        .map(str::to_string);
+                    let mut master = v_flex().w(px(184.)).flex_shrink_0().gap_1();
+                    master = master.child(
+                        h_flex()
+                            .justify_between()
+                            .mb_1()
+                            .child(div().text_xs().text_color(muted).child("Providers"))
+                            .child(
+                                Button::new("prov-add-custom")
+                                    .outline()
+                                    .small()
+                                    .label("+ 新增")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        let n = this.ai_custom_counter;
+                                        this.ai_custom_counter += 1;
+                                        let id = format!("custom-{n}");
+                                        let mut prov = ProviderConfig::from_preset(
+                                            id.clone(),
+                                            ProviderPreset::Custom,
+                                            Vec::new(),
+                                        );
+                                        prov.display_name = format!("Custom #{n}");
+                                        this.ai_settings.providers.push(prov);
+                                        this.ai_settings.inspect_provider(&id);
+                                        this.settings_status =
+                                            Some(format!("已新增 Custom #{n}（已保存）"));
+                                        this.persist_ai_settings();
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                    for prov in &self.ai_settings.providers {
+                        let pid = prov.id.clone();
+                        let is_sel = resolved_id.as_deref() == Some(prov.id.as_str());
+                        let state_tag = if prov.enabled { "" } else { "（禁用）" };
+                        master = master.child(
+                            div()
+                                .id(SharedString::from(format!("prov-item-{}", prov.id)))
+                                .px(px(10.))
+                                .py(px(7.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(if is_sel {
+                                    hsla(210. / 360., 0.75, 0.55, 0.7)
+                                } else {
+                                    border
+                                })
+                                .bg(if is_sel { active_bg } else { card_bg })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.ai_settings.inspect_provider(&pid);
+                                    this.settings_status = None;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if prov.enabled {
+                                            cx.theme().foreground
+                                        } else {
+                                            muted
+                                        })
+                                        .child(SharedString::from(format!(
+                                            "{}{}",
+                                            prov.display_name, state_tag
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(prov.protocol.label()),
+                                ),
+                        );
+                    }
+
+                    let mut detail = v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(card_bg);
+
+                    if let Some(sel_id) = resolved_id.as_deref()
+                        && let Some(prov) = self.ai_settings.providers.iter().find(|p| p.id == sel_id)
+                    {
+                        let supported = prov.preset.supported_protocols();
+                        let mut proto_row = h_flex().flex_wrap().gap_1();
+                        for (idx, &proto) in supported.iter().enumerate() {
+                            let pid = prov.id.clone();
+                            let active_proto = prov.protocol == proto;
+                            let mut btn = Button::new(("proto-opt", idx)).small().label(proto.label());
+                            btn = if active_proto {
+                                btn.outline()
+                            } else {
+                                btn.ghost()
+                            };
+                            proto_row = proto_row.child(btn.on_click(cx.listener(
+                                move |this, _, _window, cx| {
+                                    if let Some(p) =
+                                        this.ai_settings.providers.iter_mut().find(|x| x.id == pid)
+                                    {
+                                        p.set_protocol(proto);
+                                        this.settings_status =
+                                            Some(format!("已切换协议为 {}（已保存）", proto.label()));
+                                    }
+                                    this.persist_ai_settings();
+                                    cx.notify();
+                                },
+                            )));
+                        }
+
+                        let endpoint_text = prov.endpoint.format_endpoint();
+                        let env_key = prov
+                            .api_key_env
+                            .as_deref()
+                            .unwrap_or("无需 API Key（本地）");
+                        let prov_id_actions = prov.id.clone();
+                        let prov_id_del = prov.id.clone();
+                        let prov_id_save = prov.id.clone();
+                        let prov_id_add_model = prov.id.clone();
+                        let prov_enabled = prov.enabled;
+
+                        let mut model_pills = h_flex().flex_wrap().gap_1();
+                        for (mi, model) in prov.models.iter().enumerate() {
+                            let is_default = self.ai_settings.default_reply_model.as_ref()
+                                == Some(&(prov.id.clone(), model.clone()));
+                            let pid_def = prov.id.clone();
+                            let m_def = model.clone();
+                            let pid_rm = prov.id.clone();
+                            let m_rm = model.clone();
+                            model_pills = model_pills.child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(if is_default {
+                                        hsla(42. / 360., 0.85, 0.55, 0.9)
+                                    } else {
+                                        border
+                                    })
+                                    .bg(if is_default { active_bg } else { sidebar })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("model-def-{mi}")))
+                                            .cursor_pointer()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.ai_settings.default_reply_model =
+                                                    Some((pid_def.clone(), m_def.clone()));
+                                                this.settings_status = Some(format!(
+                                                    "默认回复模型已设为 {m_def}（已保存）"
+                                                ));
+                                                this.persist_ai_settings();
+                                                cx.notify();
+                                            }))
+                                            .child(SharedString::from(if is_default {
+                                                format!("★ {model}")
+                                            } else {
+                                                model.clone()
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("model-rm-{mi}")))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                if let Some(p) = this
+                                                    .ai_settings
+                                                    .providers
+                                                    .iter_mut()
+                                                    .find(|x| x.id == pid_rm)
+                                                {
+                                                    p.models.retain(|m| m != &m_rm);
+                                                }
+                                                if this.ai_settings.default_reply_model.as_ref()
+                                                    == Some(&(pid_rm.clone(), m_rm.clone()))
+                                                {
+                                                    this.ai_settings.default_reply_model = None;
+                                                }
+                                                this.settings_status =
+                                                    Some(format!("已移除模型 {m_rm}（已保存）"));
+                                                this.persist_ai_settings();
+                                                cx.notify();
+                                            }))
+                                            .child("✕"),
+                                    ),
+                            );
+                        }
+
+                        detail = detail
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(SharedString::from(prov.display_name.clone())),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("prov-toggle-enabled")
+                                                    .ghost()
+                                                    .small()
+                                                    .label(if prov_enabled {
+                                                        "禁用"
+                                                    } else {
+                                                        "启用"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            if let Some(p) = this
+                                                                .ai_settings
+                                                                .providers
+                                                                .iter_mut()
+                                                                .find(|x| x.id == prov_id_actions)
+                                                            {
+                                                                p.enabled = !p.enabled;
+                                                                this.settings_status = Some(
+                                                                    if p.enabled {
+                                                                        "已启用该 Provider"
+                                                                    } else {
+                                                                        "已禁用该 Provider"
+                                                                    }
+                                                                    .to_string(),
+                                                                );
+                                                            }
+                                                            this.persist_ai_settings();
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("prov-delete")
+                                                    .ghost()
+                                                    .small()
+                                                    .label("删除")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            this.ai_settings
+                                                                .remove_provider(&prov_id_del);
+                                                            this.settings_status = Some(
+                                                                "已删除 Provider（已保存）".to_string(),
+                                                            );
+                                                            this.persist_ai_settings();
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(div().text_xs().text_color(muted).child("API 协议"))
+                            .child(proto_row)
+                            .child(div().h(px(1.)).w_full().bg(border))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(div().text_xs().text_color(muted).child("Endpoint"))
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(SharedString::from(endpoint_text)),
+                                    ),
+                            )
+                            .child(Input::new(&self.ai_endpoint_input).small())
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .child(div().text_xs().text_color(muted).child("凭证环境变量"))
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(SharedString::from(env_key.to_string())),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().flex_1().child(Input::new(&self.ai_env_input).small()))
+                                    .child(
+                                        Button::new("prov-save-fields")
+                                            .outline()
+                                            .small()
+                                            .label("保存修改")
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                let ep_val =
+                                                    this.ai_endpoint_input.read(cx).value().to_string();
+                                                let env_val =
+                                                    this.ai_env_input.read(cx).value().to_string();
+                                                if let Some(p) = this
+                                                    .ai_settings
+                                                    .providers
+                                                    .iter_mut()
+                                                    .find(|x| x.id == prov_id_save)
+                                                {
+                                                    if !ep_val.trim().is_empty() {
+                                                        if let Some(parsed) =
+                                                            EndpointSpec::parse_endpoint(&ep_val)
+                                                        {
+                                                            p.endpoint = parsed;
+                                                        } else {
+                                                            this.settings_status = Some(
+                                                                "Endpoint 格式无效，请填写 host/path"
+                                                                    .to_string(),
+                                                            );
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                    }
+                                                    if !env_val.trim().is_empty() {
+                                                        p.api_key_env =
+                                                            Some(env_val.trim().to_string());
+                                                    }
+                                                    this.settings_status = Some(
+                                                        "已更新 Provider 配置（已保存）".to_string(),
+                                                    );
+                                                }
+                                                this.persist_ai_settings();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(div().h(px(1.)).w_full().bg(border))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("已配置模型（点击设默认 ★，点 ✕ 移除）"),
+                            )
+                            .child(model_pills)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&self.ai_model_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("prov-add-model")
+                                            .outline()
+                                            .small()
+                                            .label("添加模型")
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                let model_val = this
+                                                    .ai_model_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if model_val.is_empty() {
+                                                    return;
+                                                }
+                                                if let Some(p) = this
+                                                    .ai_settings
+                                                    .providers
+                                                    .iter_mut()
+                                                    .find(|x| x.id == prov_id_add_model)
+                                                {
+                                                    if !p.models.contains(&model_val) {
+                                                        p.models.push(model_val.clone());
+                                                    }
+                                                    this.settings_status = Some(format!(
+                                                        "已添加模型 {model_val}（已保存）"
+                                                    ));
+                                                }
+                                                this.persist_ai_settings();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when_some(self.settings_status.clone(), |el, msg| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(hsla(142. / 360., 0.55, 0.52, 1.0))
+                                        .child(SharedString::from(msg)),
+                                )
+                            });
+                    } else {
+                        detail = detail.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("暂无 Provider，点击左侧「+ 新增」创建。"),
+                        );
+                    }
+
+                    content = content.child(h_flex().gap_3().items_start().child(master).child(detail));
+                } else {
+                    content = content.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("独立外部 CLI Agent 区（与直连 HTTP LLM Provider 分离管理）"),
+                    );
+                    for (ai, agent) in self.ai_settings.cli_agents.iter().enumerate() {
+                        let aid_toggle = agent.id.clone();
+                        let aid_reset = agent.id.clone();
+                        let enabled = agent.enabled;
+                        let is_default_model =
+                            agent.effective_model_label() == wirefin_ai::CLI_DEFAULT_MODEL_LABEL;
+                        content = content.child(
+                            h_flex()
+                                .p_3()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(border)
+                                .bg(card_bg)
+                                .child(
+                                    v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if enabled {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    muted
+                                                })
+                                                .child(SharedString::from(format!(
+                                                    "{}{}",
+                                                    agent.display_name,
+                                                    if enabled { "" } else { "（禁用）" }
+                                                ))),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(SharedString::from(agent.executable.clone())),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(border)
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(SharedString::from(
+                                                    agent.effective_model_label().to_string(),
+                                                )),
+                                        )
+                                        .when(!is_default_model, |el| {
+                                            el.child(
+                                                Button::new(("cli-reset-model", ai))
+                                                    .ghost()
+                                                    .small()
+                                                    .label("重置默认")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            if let Some(a) = this
+                                                                .ai_settings
+                                                                .cli_agents
+                                                                .iter_mut()
+                                                                .find(|x| x.id == aid_reset)
+                                                            {
+                                                                a.selected_model = None;
+                                                            }
+                                                            this.persist_ai_settings();
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new(("cli-toggle", ai))
+                                                .outline()
+                                                .small()
+                                                .label(if enabled { "禁用" } else { "启用" })
+                                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                                    if let Some(a) = this
+                                                        .ai_settings
+                                                        .cli_agents
+                                                        .iter_mut()
+                                                        .find(|x| x.id == aid_toggle)
+                                                    {
+                                                        a.enabled = !a.enabled;
+                                                    }
+                                                    this.persist_ai_settings();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+            }
+            "language" => {
+                let is_zh = self.ui_language == "zh-CN";
                 content = content
                     .child(
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("外观与主题"),
+                            .child("语言"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("参考三层材质层次（壳层 / 主画布 / 抬升卡片），点击下方示意图切换主题。"),
+                            .child("选择 Wirefin 桌面端界面显示语言。"),
                     )
                     .child(
                         h_flex()
                             .gap_3()
                             .child(
                                 v_flex()
-                                    .id("theme-card-dark")
+                                    .id("lang-zh-cn")
                                     .flex_1()
-                                    .p_3()
-                                    .gap_2()
-                                    .rounded(px(10.))
+                                    .p_4()
+                                    .gap_1()
+                                    .rounded(px(8.))
                                     .border_2()
-                                    .border_color(if dark { pal.primary } else { border })
+                                    .border_color(if is_zh { pal.accent } else { border })
                                     .bg(card_bg)
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_theme(ThemeMode::Dark, window, cx);
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ui_language = "zh-CN";
+                                        this.settings_status =
+                                            "界面语言已切换为简体中文".to_string();
+                                        cx.notify();
                                     }))
                                     .child(
                                         h_flex()
-                                            .h(px(74.))
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(dark_pal.border)
-                                            .overflow_hidden()
-                                            .child(
-                                                v_flex()
-                                                    .w(px(42.))
-                                                    .h_full()
-                                                    .p(px(6.))
-                                                    .gap(px(4.))
-                                                    .bg(dark_pal.shell)
-                                                    .border_r_1()
-                                                    .border_color(dark_pal.border)
-                                                    .child(div().h(px(6.)).w(px(22.)).rounded(px(2.)).bg(dark_pal.brand))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface_selected))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface)),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .h_full()
-                                                    .p(px(6.))
-                                                    .gap(px(5.))
-                                                    .bg(dark_pal.workspace)
-                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(dark_pal.surface))
-                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(dark_pal.surface))
-                                                    .child(div().h(px(6.)).w(px(90.)).rounded(px(2.)).bg(dark_pal.violet_bg)),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
                                             .justify_between()
-                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child("简体中文"),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.fg)
-                                                    .child("深色炭灰（Dark）"),
-                                            )
-                                            .when(dark, |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(pal.primary)
-                                                        .child("✓ 当前"),
-                                                )
-                                            }),
+                                                    .text_color(if is_zh {
+                                                        pal.accent
+                                                    } else {
+                                                        muted
+                                                    })
+                                                    .child(if is_zh { "● 当前" } else { "选择" }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("zh-CN · 默认中文排障界面与提示"),
                                     ),
                             )
                             .child(
                                 v_flex()
-                                    .id("theme-card-light")
+                                    .id("lang-en-us")
                                     .flex_1()
-                                    .p_3()
-                                    .gap_2()
-                                    .rounded(px(10.))
+                                    .p_4()
+                                    .gap_1()
+                                    .rounded(px(8.))
                                     .border_2()
-                                    .border_color(if !dark { pal.primary } else { border })
+                                    .border_color(if !is_zh { pal.accent } else { border })
                                     .bg(card_bg)
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_theme(ThemeMode::Light, window, cx);
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ui_language = "en-US";
+                                        this.settings_status =
+                                            "Language preference saved: English (en-US)".to_string();
+                                        cx.notify();
                                     }))
                                     .child(
                                         h_flex()
-                                            .h(px(74.))
-                                            .rounded(px(6.))
-                                            .border_1()
-                                            .border_color(light_pal.border)
-                                            .overflow_hidden()
-                                            .child(
-                                                v_flex()
-                                                    .w(px(42.))
-                                                    .h_full()
-                                                    .p(px(6.))
-                                                    .gap(px(4.))
-                                                    .bg(light_pal.shell)
-                                                    .border_r_1()
-                                                    .border_color(light_pal.border)
-                                                    .child(div().h(px(6.)).w(px(22.)).rounded(px(2.)).bg(light_pal.brand))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface_selected))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface)),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .h_full()
-                                                    .p(px(6.))
-                                                    .gap(px(5.))
-                                                    .bg(light_pal.workspace)
-                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(light_pal.border))
-                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(light_pal.shell))
-                                                    .child(div().h(px(6.)).w(px(90.)).rounded(px(2.)).bg(light_pal.violet_bg)),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
                                             .justify_between()
-                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child("English"),
+                                            )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.fg)
-                                                    .child("浅色亮白（Light）"),
-                                            )
-                                            .when(!dark, |el| {
-                                                el.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(pal.primary)
-                                                        .child("✓ 当前"),
-                                                )
-                                            }),
+                                                    .text_color(if !is_zh {
+                                                        pal.accent
+                                                    } else {
+                                                        muted
+                                                    })
+                                                    .child(if !is_zh { "● Active" } else { "Select" }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("en-US · English interface preference"),
                                     ),
                             ),
                     );
-            }
-            "providers" => {
-                let resolved_id = self
-                    .ai_settings
-                    .resolved_selected_provider_id()
-                    .map(str::to_string);
-                let mut master = v_flex().w(px(184.)).flex_shrink_0().gap_1();
-                master = master.child(
-                    h_flex()
-                        .justify_between()
-                        .mb_1()
-                        .child(div().text_xs().text_color(muted).child("Providers"))
-                        .child(
-                            Button::new("prov-add-custom")
-                                .outline()
-                                .small()
-                                .label("+ 新增")
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    let n = this.ai_custom_counter;
-                                    this.ai_custom_counter += 1;
-                                    let id = format!("custom-{n}");
-                                    let mut prov = ProviderConfig::from_preset(
-                                        id.clone(),
-                                        ProviderPreset::Custom,
-                                        Vec::new(),
-                                    );
-                                    prov.display_name = format!("Custom #{n}");
-                                    this.ai_settings.providers.push(prov);
-                                    this.ai_settings.inspect_provider(&id);
-                                    this.settings_status =
-                                        Some(format!("已新增 Custom #{n}（已保存）"));
-                                    this.persist_ai_settings();
-                                    cx.notify();
-                                })),
-                        ),
-                );
-                for prov in &self.ai_settings.providers {
-                    let pid = prov.id.clone();
-                    let is_sel = resolved_id.as_deref() == Some(prov.id.as_str());
-                    let state_tag = if prov.enabled { "" } else { "（禁用）" };
-                    master = master.child(
+                if !self.settings_status.is_empty() {
+                    content = content.child(
                         div()
-                            .id(SharedString::from(format!("prov-item-{}", prov.id)))
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(if is_sel {
-                                hsla(210. / 360., 0.75, 0.55, 0.7)
-                            } else {
-                                border
-                            })
-                            .bg(if is_sel { active_bg } else { card_bg })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.ai_settings.inspect_provider(&pid);
-                                this.settings_status = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if prov.enabled {
-                                        cx.theme().foreground
-                                    } else {
-                                        muted
-                                    })
-                                    .child(SharedString::from(format!(
-                                        "{}{}",
-                                        prov.display_name, state_tag
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(prov.protocol.label()),
-                            ),
+                            .text_xs()
+                            .text_color(pal.accent)
+                            .child(SharedString::from(self.settings_status.clone())),
                     );
                 }
-
-                let mut detail = v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .p_3()
-                    .gap_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg);
-
-                if let Some(sel_id) = resolved_id.as_deref()
-                    && let Some(prov) = self.ai_settings.providers.iter().find(|p| p.id == sel_id)
-                {
-                    let supported = prov.preset.supported_protocols();
-                    let mut proto_row = h_flex().flex_wrap().gap_1();
-                    for (idx, &proto) in supported.iter().enumerate() {
-                        let pid = prov.id.clone();
-                        let active_proto = prov.protocol == proto;
-                        let mut btn = Button::new(("proto-opt", idx)).small().label(proto.label());
-                        btn = if active_proto {
-                            btn.outline()
-                        } else {
-                            btn.ghost()
-                        };
-                        proto_row = proto_row.child(btn.on_click(cx.listener(
-                            move |this, _, _window, cx| {
-                                if let Some(p) =
-                                    this.ai_settings.providers.iter_mut().find(|x| x.id == pid)
-                                {
-                                    p.set_protocol(proto);
-                                    this.settings_status =
-                                        Some(format!("已切换协议为 {}（已保存）", proto.label()));
-                                }
-                                this.persist_ai_settings();
-                                cx.notify();
-                            },
-                        )));
-                    }
-
-                    let endpoint_text = prov.endpoint.format_endpoint();
-                    let env_key = prov
-                        .api_key_env
-                        .as_deref()
-                        .unwrap_or("无需 API Key（本地）");
-                    let prov_id_actions = prov.id.clone();
-                    let prov_id_del = prov.id.clone();
-                    let prov_id_save = prov.id.clone();
-                    let prov_id_add_model = prov.id.clone();
-                    let prov_enabled = prov.enabled;
-
-                    let mut model_pills = h_flex().flex_wrap().gap_1();
-                    for (mi, model) in prov.models.iter().enumerate() {
-                        let is_default = self.ai_settings.default_reply_model.as_ref()
-                            == Some(&(prov.id.clone(), model.clone()));
-                        let pid_def = prov.id.clone();
-                        let m_def = model.clone();
-                        let pid_rm = prov.id.clone();
-                        let m_rm = model.clone();
-                        model_pills = model_pills.child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(if is_default {
-                                    hsla(42. / 360., 0.85, 0.55, 0.9)
-                                } else {
-                                    border
-                                })
-                                .bg(if is_default { active_bg } else { sidebar })
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("model-def-{mi}")))
-                                        .cursor_pointer()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.ai_settings.default_reply_model =
-                                                Some((pid_def.clone(), m_def.clone()));
-                                            this.settings_status = Some(format!(
-                                                "默认回复模型已设为 {m_def}（已保存）"
-                                            ));
-                                            this.persist_ai_settings();
-                                            cx.notify();
-                                        }))
-                                        .child(SharedString::from(if is_default {
-                                            format!("★ {model}")
-                                        } else {
-                                            model.clone()
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("model-rm-{mi}")))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            if let Some(p) = this
-                                                .ai_settings
-                                                .providers
-                                                .iter_mut()
-                                                .find(|x| x.id == pid_rm)
-                                            {
-                                                p.models.retain(|m| m != &m_rm);
-                                            }
-                                            if this.ai_settings.default_reply_model.as_ref()
-                                                == Some(&(pid_rm.clone(), m_rm.clone()))
-                                            {
-                                                this.ai_settings.default_reply_model = None;
-                                            }
-                                            this.settings_status =
-                                                Some(format!("已移除模型 {m_rm}（已保存）"));
-                                            this.persist_ai_settings();
-                                            cx.notify();
-                                        }))
-                                        .child("✕"),
-                                ),
-                        );
-                    }
-
-                    detail = detail
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(SharedString::from(prov.display_name.clone())),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("prov-toggle-enabled")
-                                                .ghost()
-                                                .small()
-                                                .label(if prov_enabled {
-                                                    "禁用"
-                                                } else {
-                                                    "启用"
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        if let Some(p) = this
-                                                            .ai_settings
-                                                            .providers
-                                                            .iter_mut()
-                                                            .find(|x| x.id == prov_id_actions)
-                                                        {
-                                                            p.enabled = !p.enabled;
-                                                            this.settings_status = Some(
-                                                                if p.enabled {
-                                                                    "已启用该 Provider"
-                                                                } else {
-                                                                    "已禁用该 Provider"
-                                                                }
-                                                                .to_string(),
-                                                            );
-                                                        }
-                                                        this.persist_ai_settings();
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("prov-delete")
-                                                .ghost()
-                                                .small()
-                                                .label("删除")
-                                                .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        this.ai_settings
-                                                            .remove_provider(&prov_id_del);
-                                                        this.settings_status = Some(
-                                                            "已删除 Provider（已保存）".to_string(),
-                                                        );
-                                                        this.persist_ai_settings();
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(muted).child("API 协议"))
-                        .child(proto_row)
-                        .child(div().h(px(1.)).w_full().bg(border))
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .child(div().text_xs().text_color(muted).child("Endpoint"))
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(SharedString::from(endpoint_text)),
-                                ),
-                        )
-                        .child(Input::new(&self.ai_endpoint_input).small())
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .child(div().text_xs().text_color(muted).child("凭证环境变量"))
-                                .child(
-                                    div()
-                                        .font_family(mono.clone())
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child(SharedString::from(env_key.to_string())),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().flex_1().child(Input::new(&self.ai_env_input).small()))
-                                .child(
-                                    Button::new("prov-save-fields")
-                                        .outline()
-                                        .small()
-                                        .label("保存修改")
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            let ep_val =
-                                                this.ai_endpoint_input.read(cx).value().to_string();
-                                            let env_val =
-                                                this.ai_env_input.read(cx).value().to_string();
-                                            if let Some(p) = this
-                                                .ai_settings
-                                                .providers
-                                                .iter_mut()
-                                                .find(|x| x.id == prov_id_save)
-                                            {
-                                                if !ep_val.trim().is_empty() {
-                                                    if let Some(parsed) =
-                                                        EndpointSpec::parse_endpoint(&ep_val)
-                                                    {
-                                                        p.endpoint = parsed;
-                                                    } else {
-                                                        this.settings_status = Some(
-                                                            "Endpoint 格式无效，请填写 host/path"
-                                                                .to_string(),
-                                                        );
-                                                        cx.notify();
-                                                        return;
-                                                    }
-                                                }
-                                                if !env_val.trim().is_empty() {
-                                                    p.api_key_env =
-                                                        Some(env_val.trim().to_string());
-                                                }
-                                                this.settings_status = Some(
-                                                    "已更新 Provider 配置（已保存）".to_string(),
-                                                );
-                                            }
-                                            this.persist_ai_settings();
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(div().h(px(1.)).w_full().bg(border))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("已配置模型（点击设默认 ★，点 ✕ 移除）"),
-                        )
-                        .child(model_pills)
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.ai_model_input).small()),
-                                )
-                                .child(
-                                    Button::new("prov-add-model")
-                                        .outline()
-                                        .small()
-                                        .label("添加模型")
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            let model_val = this
-                                                .ai_model_input
-                                                .read(cx)
-                                                .value()
-                                                .trim()
-                                                .to_string();
-                                            if model_val.is_empty() {
-                                                return;
-                                            }
-                                            if let Some(p) = this
-                                                .ai_settings
-                                                .providers
-                                                .iter_mut()
-                                                .find(|x| x.id == prov_id_add_model)
-                                            {
-                                                if !p.models.contains(&model_val) {
-                                                    p.models.push(model_val.clone());
-                                                }
-                                                this.settings_status = Some(format!(
-                                                    "已添加模型 {model_val}（已保存）"
-                                                ));
-                                            }
-                                            this.persist_ai_settings();
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .when_some(self.settings_status.clone(), |el, msg| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(hsla(142. / 360., 0.55, 0.52, 1.0))
-                                    .child(SharedString::from(msg)),
-                            )
-                        });
-                } else {
-                    detail = detail.child(
+            }
+            "export" => {
+                content = content
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child("导出路径"),
+                    )
+                    .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("暂无 Provider，点击左侧「+ 新增」创建。"),
-                    );
-                }
-
-                content = content.child(h_flex().gap_3().items_start().child(master).child(detail));
-            }
-            "cli" => {
-                content = content.child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("独立外部 CLI Agent 区（与直连 HTTP LLM Provider 分离管理）"),
-                );
-                for (ai, agent) in self.ai_settings.cli_agents.iter().enumerate() {
-                    let aid_toggle = agent.id.clone();
-                    let aid_reset = agent.id.clone();
-                    let enabled = agent.enabled;
-                    let is_default_model =
-                        agent.effective_model_label() == wirefin_ai::CLI_DEFAULT_MODEL_LABEL;
-                    content = content.child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .gap_2()
-                            .rounded(px(6.))
+                            .child("设置导出 .pcapng 会话流时的默认保存目录（留空或相对路径将基于当前工作目录）。"),
+                    )
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .gap_3()
+                            .rounded(px(8.))
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
                             .child(
-                                v_flex()
-                                    .gap(px(2.))
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if enabled {
-                                                cx.theme().foreground
-                                            } else {
-                                                muted
-                                            })
-                                            .child(SharedString::from(format!(
-                                                "{}{}",
-                                                agent.display_name,
-                                                if enabled { "" } else { "（禁用）" }
-                                            ))),
+                                            .text_color(muted)
+                                            .child("当前导出目录"),
                                     )
                                     .child(
                                         div()
-                                            .font_family(mono.clone())
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(SharedString::from(agent.executable.clone())),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .px(px(6.))
+                                            .px_2()
                                             .py(px(2.))
                                             .rounded(px(4.))
-                                            .border_1()
-                                            .border_color(border)
+                                            .bg(sidebar)
+                                            .font_family(mono.clone())
                                             .text_xs()
-                                            .text_color(muted)
-                                            .child(SharedString::from(
-                                                agent.effective_model_label().to_string(),
-                                            )),
-                                    )
-                                    .when(!is_default_model, |el| {
-                                        el.child(
-                                            Button::new(("cli-reset-model", ai))
-                                                .ghost()
-                                                .small()
-                                                .label("重置默认")
-                                                .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        if let Some(a) = this
-                                                            .ai_settings
-                                                            .cli_agents
-                                                            .iter_mut()
-                                                            .find(|x| x.id == aid_reset)
-                                                        {
-                                                            a.selected_model = None;
-                                                        }
-                                                        this.persist_ai_settings();
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        )
-                                    })
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(self.export_dir.clone())),
+                                    ),
+                            )
+                            .child(Input::new(&self.export_dir_input).small())
+                            .child(
+                                h_flex()
+                                    .gap_2()
                                     .child(
-                                        Button::new(("cli-toggle", ai))
+                                        Button::new("export-dir-save")
+                                            .primary()
+                                            .small()
+                                            .label("保存路径")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                let val = this
+                                                    .export_dir_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_string();
+                                                if val.is_empty() {
+                                                    this.settings_status =
+                                                        "请输入有效的目录路径，或点击「选择文件夹…」"
+                                                            .to_string();
+                                                } else {
+                                                    this.export_dir = val.clone();
+                                                    this.settings_status =
+                                                        format!("已更新默认导出目录：{val}");
+                                                    this.export_dir_input = cx.new(|cx| {
+                                                        InputState::new(window, cx)
+                                                            .placeholder("例如 ~/Downloads/wirefin")
+                                                    });
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("export-dir-pick")
                                             .outline()
                                             .small()
-                                            .label(if enabled { "禁用" } else { "启用" })
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                if let Some(a) = this
-                                                    .ai_settings
-                                                    .cli_agents
-                                                    .iter_mut()
-                                                    .find(|x| x.id == aid_toggle)
-                                                {
-                                                    a.enabled = !a.enabled;
+                                            .label("选择文件夹…")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                match pick_export_dir_native() {
+                                                    Ok(Some(dir)) => {
+                                                        let clean = dir
+                                                            .trim_end_matches('/')
+                                                            .to_string();
+                                                        let clean = if clean.is_empty() {
+                                                            dir
+                                                        } else {
+                                                            clean
+                                                        };
+                                                        this.export_dir = clean.clone();
+                                                        this.settings_status = format!(
+                                                            "已选择默认导出目录：{clean}"
+                                                        );
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(err) => {
+                                                        this.settings_status =
+                                                            format!("选择目录失败：{err}");
+                                                    }
                                                 }
-                                                this.persist_ai_settings();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("export-dir-reset")
+                                            .ghost()
+                                            .small()
+                                            .label("恢复默认")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.export_dir = "pcapng".to_string();
+                                                this.settings_status =
+                                                    "已恢复默认导出目录：pcapng".to_string();
                                                 cx.notify();
                                             })),
                                     ),
                             ),
                     );
+                if !self.settings_status.is_empty() {
+                    content = content.child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.accent)
+                            .child(SharedString::from(self.settings_status.clone())),
+                    );
                 }
             }
-            "mcp" => {
+            "update" => {
                 content = content
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Headless MCP Server（stdio JSON-RPC 2.0，无 GUI 依赖）"),
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child("更新"),
                     )
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(card_bg)
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .child("wirefin mcp --stdio --file fixtures/demo.pcapng"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("已暴露工具（6）"),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child("• open_capture      打开并分析 .pcap / .pcapng")
-                            .child("• list_flows        列出并筛选会话链")
-                            .child("• get_flow_timeline 获取脱敏阶段时序与断口")
-                            .child("• get_packet_layers 获取 L7→L1 分层解析与字节偏移")
-                            .child("• get_packet_hex    获取 16 字节对齐 Hex+ASCII")
-                            .child("• compare_flows     对比两条会话协议/延迟/异常"),
-                    );
-            }
-            "shortcuts" => {
-                content = content
-                    .child(Self::shortcut_row("/", "聚焦过滤搜索", cx))
-                    .child(Self::shortcut_row("P", "置顶 / 取消置顶当前会话", cx))
-                    .child(Self::shortcut_row("T", "切换深浅色", cx))
-                    .child(Self::shortcut_row("A", "显示 / 收起 AI 面板", cx))
-                    .child(Self::shortcut_row("⌘, / Ctrl+,", "打开设置", cx))
-                    .child(Self::shortcut_row(
-                        "Esc",
-                        "关闭菜单 / 弹窗 / 清除 Hex 锁定 / 收起包详情",
-                        cx,
-                    ))
-                    .child(div().h(px(1.)).w_full().bg(border))
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .child(div().text_xs().text_color(muted).child(if dark {
-                                "外观主题：深色"
-                            } else {
-                                "外观主题：浅色"
-                            }))
-                            .child(
-                                Button::new("settings-theme-toggle")
-                                    .outline()
-                                    .small()
-                                    .label(if dark { "☀" } else { "☾" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_theme(window, cx)
-                                    })),
-                            ),
-                    );
-            }
-            "about" => {
-                content = content
                     .child(
                         v_flex()
                             .p_4()
                             .gap_2()
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
@@ -3855,6 +4649,7 @@ impl WirefinApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
                                     .child("Wirefin v0.1.0"),
                             )
                             .child(
@@ -3875,7 +4670,7 @@ impl WirefinApp {
                         h_flex()
                             .p_3()
                             .justify_between()
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
@@ -3886,6 +4681,7 @@ impl WirefinApp {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.fg)
                                             .child("软件更新"),
                                     )
                                     .child(
@@ -3899,7 +4695,7 @@ impl WirefinApp {
                                 h_flex()
                                     .gap_1()
                                     .child(
-                                        Button::new("about-check-update")
+                                        Button::new("update-check-btn")
                                             .outline()
                                             .small()
                                             .label("检查更新")
@@ -3910,7 +4706,7 @@ impl WirefinApp {
                                             })),
                                     )
                                     .child(
-                                        Button::new("about-restart-update")
+                                        Button::new("update-restart-btn")
                                             .ghost()
                                             .small()
                                             .label("↻ 重启更新")
@@ -3919,29 +4715,6 @@ impl WirefinApp {
                                                 cx.notify();
                                             })),
                                     ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(card_bg)
-                            .child(div().text_xs().text_color(muted).child(if dark {
-                                "外观主题：深色"
-                            } else {
-                                "外观主题：浅色"
-                            }))
-                            .child(
-                                Button::new("about-theme-toggle")
-                                    .outline()
-                                    .small()
-                                    .label(if dark { "☀" } else { "☾" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_theme(window, cx)
-                                    })),
                             ),
                     );
             }
@@ -3980,30 +4753,18 @@ impl WirefinApp {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("设置"),
+                                    .text_color(pal.fg)
+                                    .child("系统设置"),
                             )
                             .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("settings-hdr-theme-toggle")
-                                            .ghost()
-                                            .small()
-                                            .label(if dark { "☀" } else { "☾" })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_theme(window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("settings-close")
-                                            .ghost()
-                                            .small()
-                                            .label("关闭")
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.settings_open = false;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                Button::new("settings-close")
+                                    .ghost()
+                                    .small()
+                                    .label("关闭")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
@@ -4020,39 +4781,27 @@ impl WirefinApp {
                                     .border_color(border)
                                     .bg(sidebar)
                                     .child(nav_item(
-                                        "appearance",
-                                        "外观与主题",
-                                        self.settings_tab == "appearance",
+                                        "ai",
+                                        "AI 模型配置",
+                                        self.settings_tab == "ai",
                                         cx,
                                     ))
                                     .child(nav_item(
-                                        "providers",
-                                        "AI 模型",
-                                        self.settings_tab == "providers",
+                                        "language",
+                                        "语言",
+                                        self.settings_tab == "language",
                                         cx,
                                     ))
                                     .child(nav_item(
-                                        "cli",
-                                        "Agent CLI",
-                                        self.settings_tab == "cli",
+                                        "export",
+                                        "导出路径",
+                                        self.settings_tab == "export",
                                         cx,
                                     ))
                                     .child(nav_item(
-                                        "mcp",
-                                        "MCP Server",
-                                        self.settings_tab == "mcp",
-                                        cx,
-                                    ))
-                                    .child(nav_item(
-                                        "shortcuts",
-                                        "快捷键",
-                                        self.settings_tab == "shortcuts",
-                                        cx,
-                                    ))
-                                    .child(nav_item(
-                                        "about",
-                                        "关于",
-                                        self.settings_tab == "about",
+                                        "update",
+                                        "更新",
+                                        self.settings_tab == "update",
                                         cx,
                                     )),
                             )
@@ -4424,7 +5173,19 @@ impl Render for WirefinApp {
             .bg(background)
             .text_color(foreground)
             .child(self.render_title_bar(cx))
-            .child(div().flex_1().min_h_0().child(panels))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_left_nav(cx))
+                    .child(match self.active_nav {
+                        "interfaces" => self.render_interfaces_page(cx).into_any_element(),
+                        "view" => self.render_view_page(cx).into_any_element(),
+                        "mcp" => self.render_mcp_page(cx).into_any_element(),
+                        "shortcuts" => self.render_shortcuts_page(cx).into_any_element(),
+                        _ => div().flex_1().min_w_0().h_full().child(panels).into_any_element(),
+                    }),
+            )
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, cx))
@@ -4609,6 +5370,36 @@ end try"#;
     #[cfg(not(target_os = "macos"))]
     {
         Err("当前平台暂未实现原生文件对话框".to_string())
+    }
+}
+
+fn pick_export_dir_native() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let script = r#"try
+POSIX path of (choose folder with prompt "选择默认导出目录")
+on error number -128
+return ""
+end try"#;
+        let output = Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(stderr.trim().to_string());
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("当前平台暂未实现原生目录选择对话框".to_string())
     }
 }
 
