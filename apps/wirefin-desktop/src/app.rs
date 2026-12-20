@@ -4101,6 +4101,72 @@ impl WirefinApp {
             .p_2()
             .gap_1();
 
+        // 已解密 TLS / TLCP 应用数据卡片（复用按流覆盖与默认密钥）
+        if let Some(flow) = self.current_flow()
+            && let Some((log, _)) = self.effective_sslkeylog(flow.id)
+            && let Some(dec) = decrypt_flow_tls13(flow, log)
+            && let Some(plain_bytes) = dec.by_packet.get(&pkt.id)
+        {
+            let dec_text = format_decrypted_text(plain_bytes, 4096);
+            let dec_copy = dec_text.clone();
+            let dec_title = format!("已解密载荷 · {} ({} B)", dec.cipher_name, plain_bytes.len());
+            tree = tree.child(
+                v_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(pal.green_bd)
+                    .bg(pal.green_bg)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.green)
+                                    .child(SharedString::from(dec_title)),
+                            )
+                            .child(
+                                div()
+                                    .id("pkt-dec-copy")
+                                    .px_2()
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(pal.green)
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(
+                                                    dec_copy.clone(),
+                                                ),
+                                            );
+                                            this.update_status = "已复制解密载荷文本".to_string();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("复制"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(pal.fg)
+                            .child(SharedString::from(dec_text)),
+                    ),
+            );
+        }
+
         // 报文级异常提示条（RST / TLS 告警 / 超时 / 重传 / HTTP 4xx-5xx / DNS 错误）
         if let Some((is_err, reason)) = classify_packet_anomaly(pkt) {
             let (a_fg, a_bg, a_bd) = if is_err {

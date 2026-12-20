@@ -437,8 +437,11 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
         .as_deref()
         .and_then(|s| derive_traffic_keys(cipher, s));
 
+    const MAX_REASM_BUF: usize = 128 * 1024;
     let mut client_seq: u64 = 0;
     let mut server_seq: u64 = 0;
+    let mut cli_buf: Vec<u8> = Vec::new();
+    let mut srv_buf: Vec<u8> = Vec::new();
     let mut decrypted_count = 0usize;
     let mut failed_count = 0usize;
     let mut by_packet: HashMap<PacketId, Vec<u8>> = HashMap::new();
@@ -451,32 +454,39 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
             let Some(slice) = pkt.raw_bytes.get(l7.byte_range.start..l7.byte_range.end) else {
                 continue;
             };
-            let (keys_opt, seq_ref) = match pkt.direction {
-                Direction::Outbound => (client_keys.as_ref(), &mut client_seq),
-                Direction::Inbound => (server_keys.as_ref(), &mut server_seq),
+            if slice.is_empty() {
+                continue;
+            }
+            let (keys_opt, seq_ref, buf_ref) = match pkt.direction {
+                Direction::Outbound => (client_keys.as_ref(), &mut client_seq, &mut cli_buf),
+                Direction::Inbound => (server_keys.as_ref(), &mut server_seq, &mut srv_buf),
                 _ => continue,
             };
             let Some(keys) = keys_opt else {
                 continue;
             };
+            if buf_ref.len() + slice.len() > MAX_REASM_BUF {
+                buf_ref.clear();
+            }
+            buf_ref.extend_from_slice(slice);
 
             let mut off = 0usize;
-            while off + 5 <= slice.len() {
-                let rec_type = slice[off];
-                let rec_len = u16::from_be_bytes([slice[off + 3], slice[off + 4]]) as usize;
+            while off + 5 <= buf_ref.len() {
+                let rec_type = buf_ref[off];
+                let rec_len = u16::from_be_bytes([buf_ref[off + 3], buf_ref[off + 4]]) as usize;
                 let end = off + 5 + rec_len;
-                if end > slice.len() {
+                if end > buf_ref.len() {
                     break;
                 }
                 if rec_type == 0x17 {
                     let hdr: [u8; 5] = [
-                        slice[off],
-                        slice[off + 1],
-                        slice[off + 2],
-                        slice[off + 3],
-                        slice[off + 4],
+                        buf_ref[off],
+                        buf_ref[off + 1],
+                        buf_ref[off + 2],
+                        buf_ref[off + 3],
+                        buf_ref[off + 4],
                     ];
-                    let body = &slice[off + 5..end];
+                    let body = &buf_ref[off + 5..end];
                     let cur_seq = *seq_ref;
                     *seq_ref += 1;
                     match decrypt_tls13_record(keys, cur_seq, &hdr, body) {
@@ -494,6 +504,9 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
                     }
                 }
                 off = end;
+            }
+            if off > 0 {
+                buf_ref.drain(..off);
             }
         }
     }
@@ -538,8 +551,11 @@ fn decrypt_flow_tlcp(
     let cli_iv = &block[iv_off..iv_off + iv_len];
     let srv_iv = &block[iv_off + iv_len..iv_off + 2 * iv_len];
 
+    const MAX_REASM_BUF: usize = 128 * 1024;
     let mut client_seq: u64 = 0;
     let mut server_seq: u64 = 0;
+    let mut cli_buf: Vec<u8> = Vec::new();
+    let mut srv_buf: Vec<u8> = Vec::new();
     let mut decrypted_count = 0usize;
     let mut failed_count = 0usize;
     let mut by_packet: HashMap<PacketId, Vec<u8>> = HashMap::new();
@@ -552,23 +568,30 @@ fn decrypt_flow_tlcp(
             let Some(slice) = pkt.raw_bytes.get(l7.byte_range.start..l7.byte_range.end) else {
                 continue;
             };
-            let (key, mac_key, iv, seq_ref) = match pkt.direction {
-                Direction::Outbound => (&cli_key, cli_mac, cli_iv, &mut client_seq),
-                Direction::Inbound => (&srv_key, srv_mac, srv_iv, &mut server_seq),
+            if slice.is_empty() {
+                continue;
+            }
+            let (key, mac_key, iv, seq_ref, buf_ref) = match pkt.direction {
+                Direction::Outbound => (&cli_key, cli_mac, cli_iv, &mut client_seq, &mut cli_buf),
+                Direction::Inbound => (&srv_key, srv_mac, srv_iv, &mut server_seq, &mut srv_buf),
                 _ => continue,
             };
+            if buf_ref.len() + slice.len() > MAX_REASM_BUF {
+                buf_ref.clear();
+            }
+            buf_ref.extend_from_slice(slice);
 
             let mut off = 0usize;
-            while off + 5 <= slice.len() {
-                let rec_type = slice[off];
-                let version = [slice[off + 1], slice[off + 2]];
-                let rec_len = u16::from_be_bytes([slice[off + 3], slice[off + 4]]) as usize;
+            while off + 5 <= buf_ref.len() {
+                let rec_type = buf_ref[off];
+                let version = [buf_ref[off + 1], buf_ref[off + 2]];
+                let rec_len = u16::from_be_bytes([buf_ref[off + 3], buf_ref[off + 4]]) as usize;
                 let end = off + 5 + rec_len;
-                if end > slice.len() {
+                if end > buf_ref.len() {
                     break;
                 }
                 if rec_type == 0x17 {
-                    let body = &slice[off + 5..end];
+                    let body = &buf_ref[off + 5..end];
                     let cur_seq = *seq_ref;
                     *seq_ref += 1;
                     let dec = match cipher {
@@ -596,6 +619,9 @@ fn decrypt_flow_tlcp(
                     }
                 }
                 off = end;
+            }
+            if off > 0 {
+                buf_ref.drain(..off);
             }
         }
     }
@@ -734,6 +760,39 @@ mod tests {
 
         let plain = decrypt_tlcp_sm4_cbc_record(&key, &mac_key, seq, 0x17, version, &body)
             .expect("decrypt tlcp sm4-cbc");
+        assert_eq!(plain, http);
+    }
+
+    #[test]
+    fn reassembles_split_tcp_segments_before_tls13_decrypt() {
+        let secret = [0x55u8; 32];
+        let keys = derive_traffic_keys(Tls13Cipher::Aes128GcmSha256, &secret).unwrap();
+        let http = b"GET /split HTTP/1.1\r\nHost: test.local\r\n\r\n";
+        let mut inner = http.to_vec();
+        inner.push(0x17);
+        let enc_len = inner.len() + 16;
+        let hdr: [u8; 5] = [
+            0x17,
+            0x03,
+            0x03,
+            ((enc_len >> 8) & 0xff) as u8,
+            (enc_len & 0xff) as u8,
+        ];
+        let ct = Aes128Gcm::new_from_slice(&keys.key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&make_nonce(&keys.iv, 0)), Payload { msg: &inner, aad: &hdr })
+            .unwrap();
+        let mut full = hdr.to_vec();
+        full.extend_from_slice(&ct);
+
+        let mid = full.len() / 2;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&full[..mid]);
+        assert!(buf.len() < 5 + enc_len);
+        buf.extend_from_slice(&full[mid..]);
+        let (it, plain) =
+            decrypt_tls13_record(&keys, 0, &hdr, &buf[5..5 + enc_len]).expect("reassembled decrypt");
+        assert_eq!(it, 0x17);
         assert_eq!(plain, http);
     }
 }
