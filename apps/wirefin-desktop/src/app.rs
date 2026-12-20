@@ -29,8 +29,9 @@ use wirefin_core::{
 };
 
 use crate::view_model::{
-    ascii_glyph, build_hex_rows, format_duration_ns, format_timestamp, gantt_ratio,
-    next_sort_order, next_time_mode, sort_order_label, time_mode_label, visible_flows,
+    ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
+    format_timestamp, gantt_ratio, next_sort_order, next_time_mode, sort_order_label,
+    time_mode_label, visible_flows,
 };
 
 actions!(
@@ -104,8 +105,8 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的 Endpoint 后点保存"));
         let ai_env_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如 OPENAI_API_KEY（留空清除）"));
-        let ai_prompt_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入排障问题（基于下方脱敏摘要）"));
+        let ai_prompt_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("输入排障问题（基于下方脱敏摘要）"));
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
         let (flows, source_label) = load_initial_flows();
@@ -186,7 +187,12 @@ impl WirefinApp {
         let slot = Arc::clone(&self.ai_pending);
 
         if self.ai_use_cli {
-            let Some(agent) = self.ai_settings.cli_agents.iter().find(|a| a.enabled).cloned()
+            let Some(agent) = self
+                .ai_settings
+                .cli_agents
+                .iter()
+                .find(|a| a.enabled)
+                .cloned()
             else {
                 self.ai_reply = Some(Err("没有启用的外部 CLI Agent，请先在设置中启用".to_string()));
                 cx.notify();
@@ -292,7 +298,10 @@ impl WirefinApp {
     fn refresh_capture_probe(&mut self, cx: &mut Context<Self>) {
         self.capture_perm = check_capture_permission();
         self.capture_ifaces = load_capture_interfaces();
-        if !self.capture_ifaces.iter().any(|i| i.name == self.selected_iface)
+        if !self
+            .capture_ifaces
+            .iter()
+            .any(|i| i.name == self.selected_iface)
             && let Some(first) = self.capture_ifaces.first()
         {
             self.selected_iface = first.name.clone();
@@ -1579,6 +1588,11 @@ impl WirefinApp {
             .current_flow()
             .and_then(|f| f.find_peer(pkt.id))
             .map(|p| (p.id, p.frame_no));
+        let curl_cmd = self
+            .current_flow()
+            .and_then(|f| build_curl_command(f, pkt));
+        let raw_hex = format_raw_hex(&pkt.raw_bytes);
+        let pkt_no = pkt.frame_no;
         let header_title = format!(
             "#{} · +{} · {}B",
             pkt.frame_no,
@@ -1817,6 +1831,36 @@ impl WirefinApp {
                     .child(
                         h_flex()
                             .gap_1()
+                            .when_some(curl_cmd, |el, cmd| {
+                                el.child(
+                                    Button::new("drawer-copy-curl")
+                                        .ghost()
+                                        .small()
+                                        .label("cURL")
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.update_status = match copy_text_to_clipboard(&cmd)
+                                            {
+                                                Ok(()) => format!("已复制 #{pkt_no} cURL"),
+                                                Err(err) => format!("复制失败：{err}"),
+                                            };
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("drawer-copy-hex")
+                                    .ghost()
+                                    .small()
+                                    .label("Hex")
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.update_status =
+                                            match copy_text_to_clipboard(&raw_hex) {
+                                                Ok(()) => format!("已复制 #{pkt_no} Raw Hex"),
+                                                Err(err) => format!("复制失败：{err}"),
+                                            };
+                                        cx.notify();
+                                    })),
+                            )
                             .when_some(peer_info, |el, (peer_id, peer_no)| {
                                 el.child(
                                     Button::new("drawer-pair-jump")
@@ -2224,7 +2268,11 @@ impl WirefinApp {
                                 Button::new("ai-send")
                                     .outline()
                                     .small()
-                                    .label(if self.ai_in_flight { "分析中…" } else { "发送" })
+                                    .label(if self.ai_in_flight {
+                                        "分析中…"
+                                    } else {
+                                        "发送"
+                                    })
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.send_ai_prompt(digest_for_send.clone(), cx);
                                     })),
@@ -3295,6 +3343,34 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_focus_search))
+    }
+}
+
+fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("pbcopy 退出异常".to_string())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err("当前平台暂未实现剪贴板写入".to_string())
     }
 }
 
