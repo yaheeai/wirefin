@@ -2255,7 +2255,7 @@ impl WirefinApp {
                         }))
                         .child(
                             div()
-                                .w(px(38.))
+                                .w(px(42.))
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(muted)
@@ -2271,10 +2271,21 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(16.))
+                                .w(px(28.))
+                                .flex()
+                                .justify_center()
                                 .text_xs()
                                 .text_color(glyph_color)
                                 .child(pkt.direction.glyph()),
+                        )
+                        .child(
+                            div()
+                                .w(px(48.))
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(muted)
+                                .text_right()
+                                .child(SharedString::from(format!("{}B", pkt.wire_len))),
                         )
                         .child(
                             div()
@@ -2423,104 +2434,156 @@ impl WirefinApp {
             }
         }
 
+        let server_ip = flow.key.server.ip().to_string();
+        let show_distinct_service = !service_name.is_empty() && service_name != server_ip;
+        let proto_label = flow.app_proto.label();
+        let meta_stats = format!(
+            "{} · {} pkts",
+            format_duration_ns(flow.duration_ns()),
+            flow.packet_count()
+        );
+        let _ = flow_summary;
+
         v_flex()
             .size_full()
             .bg(bg)
             .child(
-                v_flex()
+                h_flex()
+                    .h(px(36.))
                     .px_3()
-                    .py(px(6.))
-                    .gap(px(2.))
+                    .gap_2()
+                    .justify_between()
+                    .items_center()
                     .border_b_1()
                     .border_color(border)
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_2()
-                            .justify_between()
+                            .items_center()
+                            .when(show_distinct_service, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(service_name.clone())),
+                                )
+                            })
                             .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(SharedString::from(service_name.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .font_family(mono.clone())
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(SharedString::from(endpoints)),
-                                    ),
+                                div()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .font_weight(if show_distinct_service {
+                                        FontWeight::NORMAL
+                                    } else {
+                                        FontWeight::SEMIBOLD
+                                    })
+                                    .text_color(if show_distinct_service {
+                                        muted
+                                    } else {
+                                        pal.fg
+                                    })
+                                    .child(SharedString::from(endpoints)),
                             )
                             .child(
-                                h_flex()
+                                div()
                                     .flex_shrink_0()
-                                    .gap(px(4.))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .id("time-mode")
-                                            .h(px(24.))
-                                            .px(px(8.))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(border)
-                                            .bg(pal.surface)
-                                            .cursor_pointer()
-                                            .font_family(mono.clone())
-                                            .text_xs()
-                                            .text_color(pal.fg)
-                                            .hover(|s| s.bg(pal.surface_hover))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.time_mode = next_time_mode(this.time_mode);
-                                                cx.notify();
-                                            }))
-                                            .child(time_mode_label(self.time_mode)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("flow-more-btn")
-                                            .w(px(28.))
-                                            .h(px(24.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(border)
-                                            .bg(if self.open_menu == Some("flow_more") {
-                                                pal.surface_hover
-                                            } else {
-                                                pal.surface
-                                            })
-                                            .cursor_pointer()
-                                            .text_sm()
-                                            .text_color(pal.fg)
-                                            .hover(|s| s.bg(pal.surface_hover))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.toggle_menu("flow_more", cx);
-                                            }))
-                                            .child("⋯"),
-                                    ),
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(pal.surface)
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(pal.blue)
+                                    .child(proto_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(SharedString::from(meta_stats)),
                             ),
                     )
                     .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(flow_summary)),
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(px(4.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("time-mode")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.time_mode = next_time_mode(this.time_mode);
+                                        cx.notify();
+                                    }))
+                                    .child(time_mode_label(self.time_mode)),
+                            )
+                            .child(
+                                div()
+                                    .id("flow-more-btn")
+                                    .w(px(28.))
+                                    .h(px(24.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(if self.open_menu == Some("flow_more") {
+                                        pal.surface_hover
+                                    } else {
+                                        pal.surface
+                                    })
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(pal.fg)
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.toggle_menu("flow_more", cx);
+                                    }))
+                                    .child("⋯"),
+                            ),
                     ),
+            )
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .px_4()
+                    .gap_3()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(pal.shell)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child(div().w(px(42.)).child("序号"))
+                    .child(div().w(px(72.)).child("时间"))
+                    .child(div().w(px(28.)).flex().justify_center().child("方向"))
+                    .child(div().w(px(48.)).text_right().child("长度"))
+                    .child(div().flex_1().min_w_0().child("报文摘要"))
+                    .child(div().w(px(80.)).flex_shrink_0().text_right().child("时间轴")),
             )
             .child(timeline)
     }
@@ -2567,29 +2630,101 @@ impl WirefinApp {
             .p_2()
             .gap_1();
 
-        for (idx, layer) in pkt.layers.iter().enumerate() {
+        // 报文级异常提示条（RST / TLS 告警 / 超时 / 重传 / HTTP 4xx-5xx / DNS 错误）
+        if let Some((is_err, reason)) = classify_packet_anomaly(pkt) {
+            let (a_fg, a_bg, a_bd) = if is_err {
+                (pal.red, pal.red_bg, pal.red_bd)
+            } else {
+                (pal.amber, pal.amber_bg, pal.amber)
+            };
+            tree = tree.child(
+                h_flex()
+                    .px_3()
+                    .py(px(6.))
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(a_bd)
+                    .bg(a_bg)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(a_fg)
+                            .child(if is_err { "⚠ 异常报文" } else { "△ 告警报文" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(a_fg)
+                            .child(SharedString::from(reason)),
+                    ),
+            );
+        }
+
+        // 按 Wireshark 习惯从外层到内层展示（L1 Frame → L2 Ethernet → L3 IP → L4 TCP/UDP → L7 应用层）
+        let outer_to_inner_breadcrumb = pkt
+            .layers
+            .iter()
+            .rev()
+            .map(|l| l.level.label())
+            .collect::<Vec<_>>()
+            .join(" › ");
+
+        for (display_idx, (orig_idx, layer)) in pkt.layers.iter().enumerate().rev().enumerate() {
             let level = layer.level;
-            let open = self.is_layer_open(idx, level);
+            let layer_anomaly = layer.fields.iter().find_map(|f| {
+                classify_field_anomaly(&layer.title, &f.name, &f.value, pkt.direction)
+            });
+            let has_anomaly = layer_anomaly.is_some();
+            let anomaly_is_err = layer_anomaly.is_some_and(|(is_err, _)| is_err);
+            // 若该层存在异常且用户未手动折叠，优先展开以便排障
+            let open = if has_anomaly && !self.toggled_layers.contains(&level) {
+                true
+            } else {
+                self.is_layer_open(orig_idx, level)
+            };
             let l_range = layer.byte_range;
             let l_label = format!("{} · {}", level.label(), layer.title);
             let is_layer_focused = focus_range == Some(l_range);
             let (layer_fg, layer_bg, layer_bd) = layer_badge_colors(level, dark);
+            let card_border = if has_anomaly {
+                if anomaly_is_err {
+                    pal.red_bd
+                } else {
+                    pal.amber
+                }
+            } else {
+                border
+            };
+            let hdr_bg = if is_layer_focused {
+                active_bg
+            } else if has_anomaly {
+                if anomaly_is_err {
+                    pal.red_bg
+                } else {
+                    pal.amber_bg
+                }
+            } else {
+                cx.theme().sidebar
+            };
 
             let mut card = v_flex()
-                .rounded(px(4.))
+                .rounded(px(5.))
                 .border_1()
-                .border_color(border)
+                .border_color(card_border)
                 .child(
                     h_flex()
-                        .id(("layer-hdr", idx))
+                        .id(("layer-hdr", orig_idx))
                         .px_2()
                         .py_1()
                         .justify_between()
-                        .bg(if is_layer_focused {
-                            active_bg
-                        } else {
-                            cx.theme().sidebar
-                        })
+                        .bg(hdr_bg)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.toggle_layer(level, cx);
@@ -2599,6 +2734,7 @@ impl WirefinApp {
                             h_flex()
                                 .gap_2()
                                 .min_w_0()
+                                .items_center()
                                 .child(div().text_xs().text_color(muted).child(if open {
                                     "▾"
                                 } else {
@@ -2623,10 +2759,30 @@ impl WirefinApp {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(SharedString::from(layer.title.clone())),
-                                ),
+                                )
+                                .when_some(layer_anomaly, |el, (is_err, tag)| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.))
+                                            .rounded(px(4.))
+                                            .bg(if is_err { pal.red_bg } else { pal.amber_bg })
+                                            .border_1()
+                                            .border_color(if is_err {
+                                                pal.red_bd
+                                            } else {
+                                                pal.amber
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_err { pal.red } else { pal.amber })
+                                            .child(tag),
+                                    )
+                                }),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(muted)
@@ -2642,25 +2798,70 @@ impl WirefinApp {
                     let fr = field.byte_range;
                     let flabel = format!("{} · {}: {}", level.label(), field.name, field.value);
                     let f_focused = focus_range == Some(fr);
+                    let field_anom = classify_field_anomaly(
+                        &layer.title,
+                        &field.name,
+                        &field.value,
+                        pkt.direction,
+                    );
+                    let row_bg = if f_focused {
+                        active_bg
+                    } else if let Some((is_err, _)) = field_anom {
+                        if is_err { pal.red_bg } else { pal.amber_bg }
+                    } else {
+                        bg
+                    };
+                    let val_color = if let Some((is_err, _)) = field_anom {
+                        if is_err { pal.red } else { pal.amber }
+                    } else {
+                        pal.fg
+                    };
+
                     card = card.child(
                         h_flex()
-                            .id(("field-row", idx * 1000 + fi))
+                            .id(("field-row", orig_idx * 1000 + fi))
                             .px_3()
                             .py(px(3.))
                             .justify_between()
+                            .items_center()
                             .gap_2()
                             .border_t_1()
                             .border_color(border)
-                            .bg(if f_focused { active_bg } else { bg })
+                            .bg(row_bg)
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.pin_hex_range(fr, flabel.clone(), cx);
                             }))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(SharedString::from(field.name.clone())),
+                                h_flex()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if field_anom.is_some() {
+                                                val_color
+                                            } else {
+                                                muted
+                                            })
+                                            .child(SharedString::from(field.name.clone())),
+                                    )
+                                    .when_some(field_anom, |el, (is_err, tag)| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded(px(3.))
+                                                .border_1()
+                                                .border_color(if is_err {
+                                                    pal.red_bd
+                                                } else {
+                                                    pal.amber
+                                                })
+                                                .text_xs()
+                                                .text_color(val_color)
+                                                .child(tag),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -2669,17 +2870,25 @@ impl WirefinApp {
                                     .truncate()
                                     .font_family(mono.clone())
                                     .text_xs()
+                                    .font_weight(if field_anom.is_some() {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(val_color)
                                     .text_right()
                                     .child(SharedString::from(field.value.clone())),
                             ),
                     );
                 }
             }
-            let indent = (idx.min(4) as f32) * 8.0;
+            let indent = (display_idx.min(4) as f32) * 10.0;
             tree = tree.child(
                 div()
                     .pl(px(indent))
-                    .when(idx > 0, |el| el.border_l_2().border_color(layer_bd))
+                    .when(display_idx > 0, |el| {
+                        el.border_l_2().border_color(layer_bd)
+                    })
                     .child(card),
             );
         }
@@ -2846,18 +3055,29 @@ impl WirefinApp {
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child("L7 › L4 › L3 › L2 › L1"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("外层 → 内层"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(outer_to_inner_breadcrumb)),
+                            ),
                     )
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(self.depth_pill("depth-1", "Top", 1, cx))
-                            .child(self.depth_pill("depth-2", "L7–L4", 2, cx))
-                            .child(self.depth_pill("depth-5", "All", 5, cx)),
+                            .child(self.depth_pill("depth-1", "内层", 1, cx))
+                            .child(self.depth_pill("depth-2", "L4–L7", 2, cx))
+                            .child(self.depth_pill("depth-5", "全部", 5, cx)),
                     ),
             )
             .child(tree)
@@ -5536,6 +5756,84 @@ fn proto_badge_colors(proto: AppProto, dark: bool) -> (Hsla, Hsla, Hsla) {
             hsla(hue, 0.72, 0.46, 0.34),
         )
     }
+}
+
+fn classify_packet_anomaly(pkt: &DecodedPacket) -> Option<(bool, String)> {
+    match pkt.direction {
+        Direction::Error => Some((true, pkt.summary.clone())),
+        Direction::Retransmission => Some((false, format!("TCP 重传 · {}", pkt.summary))),
+        _ => {
+            let lower = pkt.summary.to_ascii_lowercase();
+            if lower.contains("rst")
+                || lower.contains("alert")
+                || lower.contains("timeout")
+                || lower.contains("nxdomain")
+                || lower.contains("servfail")
+                || lower.contains("refused")
+                || lower.contains("unreachable")
+            {
+                Some((true, pkt.summary.clone()))
+            } else if lower.contains("retrans")
+                || lower.contains("dup ack")
+                || lower.contains("zero window")
+            {
+                Some((false, pkt.summary.clone()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn classify_field_anomaly(
+    layer_title: &str,
+    field_name: &str,
+    field_value: &str,
+    direction: Direction,
+) -> Option<(bool, &'static str)> {
+    let name_l = field_name.to_ascii_lowercase();
+    let val_l = field_value.to_ascii_lowercase();
+    let layer_l = layer_title.to_ascii_lowercase();
+
+    if name_l.contains("flag") && val_l.contains("rst") {
+        return Some((true, "RST 断开"));
+    }
+    if name_l.contains("status") {
+        let code = field_value.trim();
+        if code.starts_with('5') {
+            return Some((true, "5xx 错误"));
+        }
+        if code.starts_with('4') {
+            return Some((true, "4xx 错误"));
+        }
+    }
+    if name_l.contains("alert") || (layer_l.contains("tls") && val_l.contains("alert")) {
+        return Some((true, "TLS 告警"));
+    }
+    if (name_l.contains("rcode") || name_l.contains("response code"))
+        && !val_l.contains("noerror")
+        && val_l.trim() != "0"
+    {
+        return Some((true, "DNS 错误"));
+    }
+    if name_l.contains("checksum")
+        && (val_l.contains("bad") || val_l.contains("invalid") || val_l.contains("incorrect"))
+    {
+        return Some((true, "校验错误"));
+    }
+    if name_l.contains("window") && val_l.trim() == "0" {
+        return Some((false, "零窗口"));
+    }
+    if val_l.contains("retrans") {
+        return Some((false, "重传"));
+    }
+    if val_l.contains("timeout") || val_l.contains("fatal") || val_l.contains("unreachable") {
+        return Some((true, "异常"));
+    }
+    if direction == Direction::Error && name_l.contains("flag") && val_l.contains("fin") {
+        return Some((true, "异常关闭"));
+    }
+    None
 }
 
 fn layer_badge_colors(level: LayerLevel, dark: bool) -> (Hsla, Hsla, Hsla) {
