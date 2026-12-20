@@ -45,7 +45,7 @@ pub fn check_capture_permission() -> PermissionState {
             Ok(_) => PermissionState::Ready,
             Err(_) => PermissionState::NeedsBpfAccess {
                 device: "/dev/bpf0".to_string(),
-                install_hint: "Install ChmodBPF (one-time authorization) or grant read access to /dev/bpf* so Wirefin can capture without running the GUI as sudo.".to_string(),
+                install_hint: "需 /dev/bpf 权限，点击「● 抓包」可一键授权".to_string(),
             },
         }
     }
@@ -94,4 +94,62 @@ pub fn default_interfaces() -> Vec<InterfaceInfo> {
             is_loopback: false,
         }]
     }
+}
+
+/// Installs a lightweight `com.wirefin.ChmodBPF` LaunchDaemon (~600B) via macOS native
+/// administrator authorization so `/dev/bpf*` stays readable by `access_bpf` across reboots.
+#[cfg(target_os = "macos")]
+pub fn request_bpf_permission_persistent() -> Result<(), String> {
+    use std::process::Command;
+
+    let user = std::env::var("USER").unwrap_or_default();
+    if user.is_empty()
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("无法校验当前用户名".to_string());
+    }
+
+    let plist_path = "/Library/LaunchDaemons/com.wirefin.ChmodBPF.plist";
+    let plist_content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.wirefin.ChmodBPF</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>chgrp access_bpf /dev/bpf* &amp;&amp; chmod 640 /dev/bpf*</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#;
+
+    let tmp_plist = "/tmp/com.wirefin.ChmodBPF.plist";
+    std::fs::write(tmp_plist, plist_content).map_err(|e| format!("写入临时 plist 失败：{e}"))?;
+
+    let shell_cmd = format!(
+        "dseditgroup -o read access_bpf >/dev/null 2>&1 || dseditgroup -o create access_bpf;          dseditgroup -o edit -a {user} -t user access_bpf;          mv {tmp_plist} {plist_path};          chown root:wheel {plist_path};          chmod 644 {plist_path};          chgrp access_bpf /dev/bpf* && chmod 640 /dev/bpf*;          launchctl bootstrap system {plist_path} >/dev/null 2>&1 || true"
+    );
+    let escaped = shell_cmd.replace('\', "\\").replace('"', "\"");
+    let script = format!("do shell script "{escaped}" with administrator privileges");
+    let output = Command::new("osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("拉起系统授权失败：{e}"))?;
+    let _ = std::fs::remove_file(tmp_plist);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("-128") {
+            return Err("已取消系统授权".to_string());
+        }
+        return Err(format!("授权失败：{}", stderr.trim()));
+    }
+    Ok(())
 }

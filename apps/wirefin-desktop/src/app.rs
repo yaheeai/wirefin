@@ -328,13 +328,35 @@ impl WirefinApp {
         }
         self.capture_perm = check_capture_permission();
         if !self.capture_perm.is_ready() {
-            self.update_status = self
-                .capture_perm
-                .hint()
-                .unwrap_or("需要 BPF/Npcap 权限才能实时抓包")
-                .to_string();
-            cx.notify();
-            return;
+            #[cfg(target_os = "macos")]
+            {
+                match wirefin_capture::request_bpf_permission_persistent() {
+                    Ok(()) => {
+                        self.capture_perm = check_capture_permission();
+                        if !self.capture_perm.is_ready() {
+                            self.update_status =
+                                "已配置 ChmodBPF；若仍无权限请重新登录系统".to_string();
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        self.update_status = err;
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.update_status = self
+                    .capture_perm
+                    .hint()
+                    .unwrap_or("需要 BPF/Npcap 权限才能实时抓包")
+                    .to_string();
+                cx.notify();
+                return;
+            }
         }
         #[cfg(target_os = "macos")]
         {

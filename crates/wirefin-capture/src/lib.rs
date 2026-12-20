@@ -12,6 +12,8 @@ pub mod source;
 pub use macos::{LibpcapSource, list_live_interfaces};
 pub use platform::{InterfaceInfo, PermissionState, check_capture_permission, default_interfaces};
 #[cfg(target_os = "macos")]
+pub use platform::request_bpf_permission_persistent;
+#[cfg(target_os = "macos")]
 pub use proc_macos::ProcessIndex;
 pub use replay::ReplaySource;
 pub use source::{
