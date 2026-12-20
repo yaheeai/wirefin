@@ -4,6 +4,7 @@ pub mod config;
 pub mod context;
 pub mod persist;
 pub mod redactor;
+pub mod runner;
 
 pub use config::{
     AiSettings, ApiProtocol, CLI_DEFAULT_MODEL_LABEL, CliAgentConfig, CliAgentKind, EndpointSpec,
@@ -12,6 +13,7 @@ pub use config::{
 pub use context::{AiAttachment, AiContextScope, build_flow_digest};
 pub use persist::{default_settings_path, load_settings, save_settings};
 pub use redactor::SecretRedactor;
+pub use runner::{CliInvocation, HttpChatRequest, build_cli_command, build_http_request, run_cli_agent};
 
 #[cfg(test)]
 mod tests {
