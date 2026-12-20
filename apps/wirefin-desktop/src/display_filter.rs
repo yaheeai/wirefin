@@ -534,6 +534,347 @@ fn parse_flag_bool(val: &str) -> Result<bool, String> {
     }
 }
 
+/// A single interactive Wireshark-style autocomplete suggestion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterSuggestion {
+    /// Complete filter text to place in the input box when this suggestion is clicked.
+    pub insert_text: String,
+    /// Primary monospace chip label (e.g. `ip.addr`, `==`, `443`, `&&`).
+    pub label: String,
+    /// Short localized description (zh-CN; translated via `crate::i18n::tr`).
+    pub desc: &'static str,
+    /// Category tag: `"field"`, `"proto"`, `"op"`, `"value"`, `"logic"`.
+    pub kind: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum FieldKind {
+    Ip,
+    Port,
+    UdpPort,
+    HttpStatus,
+    FrameLen,
+    TextHost,
+    TextProc,
+    BareProto,
+    BareFlag,
+}
+
+struct FieldSpec {
+    name: &'static str,
+    desc: &'static str,
+    kind: FieldKind,
+    starter: bool,
+}
+
+const FIELD_SPECS: &[FieldSpec] = &[
+    FieldSpec { name: "ip.addr", desc: "匹配源或目的 IP", kind: FieldKind::Ip, starter: true },
+    FieldSpec { name: "ip.src", desc: "源 IP 地址", kind: FieldKind::Ip, starter: false },
+    FieldSpec { name: "ip.dst", desc: "目的 IP 地址", kind: FieldKind::Ip, starter: false },
+    FieldSpec { name: "tcp.port", desc: "TCP 端口", kind: FieldKind::Port, starter: true },
+    FieldSpec { name: "tcp.srcport", desc: "TCP 源端口", kind: FieldKind::Port, starter: false },
+    FieldSpec { name: "tcp.dstport", desc: "TCP 目的端口", kind: FieldKind::Port, starter: false },
+    FieldSpec { name: "udp.port", desc: "UDP 端口", kind: FieldKind::UdpPort, starter: false },
+    FieldSpec { name: "udp.srcport", desc: "UDP 源端口", kind: FieldKind::UdpPort, starter: false },
+    FieldSpec { name: "udp.dstport", desc: "UDP 目的端口", kind: FieldKind::UdpPort, starter: false },
+    FieldSpec { name: "port", desc: "任意 TCP/UDP 端口", kind: FieldKind::Port, starter: false },
+    FieldSpec { name: "http.status", desc: "HTTP 状态码", kind: FieldKind::HttpStatus, starter: true },
+    FieldSpec { name: "http.response.code", desc: "HTTP 响应码", kind: FieldKind::HttpStatus, starter: false },
+    FieldSpec { name: "host", desc: "域名 / SNI 包含", kind: FieldKind::TextHost, starter: true },
+    FieldSpec { name: "sni", desc: "TLS SNI 包含", kind: FieldKind::TextHost, starter: false },
+    FieldSpec { name: "dns.qry.name", desc: "DNS 查询域名", kind: FieldKind::TextHost, starter: true },
+    FieldSpec { name: "service", desc: "服务名包含", kind: FieldKind::TextHost, starter: false },
+    FieldSpec { name: "proc", desc: "进程名包含", kind: FieldKind::TextProc, starter: true },
+    FieldSpec { name: "frame.len", desc: "报文长度 (字节)", kind: FieldKind::FrameLen, starter: true },
+    FieldSpec { name: "tcp.flags.reset", desc: "TCP RST 重置", kind: FieldKind::BareFlag, starter: true },
+    FieldSpec { name: "tcp.analysis.retransmission", desc: "TCP 重传异常", kind: FieldKind::BareFlag, starter: true },
+    FieldSpec { name: "tcp.flags.syn", desc: "TCP SYN 握手", kind: FieldKind::BareFlag, starter: false },
+    FieldSpec { name: "tcp.flags.fin", desc: "TCP FIN 挥手", kind: FieldKind::BareFlag, starter: false },
+    FieldSpec { name: "tls", desc: "仅 TLS/HTTPS 流量", kind: FieldKind::BareProto, starter: true },
+    FieldSpec { name: "http", desc: "仅 HTTP 流量", kind: FieldKind::BareProto, starter: true },
+    FieldSpec { name: "dns", desc: "仅 DNS 流量", kind: FieldKind::BareProto, starter: true },
+    FieldSpec { name: "tcp", desc: "仅 TCP 流量", kind: FieldKind::BareProto, starter: false },
+    FieldSpec { name: "udp", desc: "仅 UDP 流量", kind: FieldKind::BareProto, starter: false },
+    FieldSpec { name: "websocket", desc: "仅 WebSocket 流量", kind: FieldKind::BareProto, starter: false },
+];
+
+fn find_field(name: &str) -> Option<&'static FieldSpec> {
+    let lower = name.to_ascii_lowercase();
+    FIELD_SPECS.iter().find(|f| f.name == lower)
+}
+
+fn is_combinator(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "&&" | "||" | "and" | "or" | "!" | "not" | "("
+    )
+}
+
+fn is_operator(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "==" | "!=" | ">" | "<" | ">=" | "<=" | "contains"
+    )
+}
+
+fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        FieldKind::Ip => &[("==", "等于"), ("!=", "不等于")],
+        FieldKind::Port | FieldKind::UdpPort | FieldKind::HttpStatus | FieldKind::FrameLen => &[
+            ("==", "等于"),
+            ("!=", "不等于"),
+            (">=", "大于等于"),
+            ("<=", "小于等于"),
+            (">", "大于"),
+            ("<", "小于"),
+        ],
+        FieldKind::TextHost | FieldKind::TextProc => &[("contains", "包含子串")],
+        FieldKind::BareProto | FieldKind::BareFlag => &[],
+    }
+}
+
+fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        FieldKind::Port => &[
+            ("443", "HTTPS / TLS"),
+            ("80", "HTTP"),
+            ("8080", "代理 / Web"),
+            ("8443", "HTTPS 备用"),
+            ("22", "SSH"),
+            ("3306", "MySQL"),
+            ("6379", "Redis"),
+        ],
+        FieldKind::UdpPort => &[("53", "DNS"), ("443", "QUIC / HTTP3"), ("123", "NTP")],
+        FieldKind::HttpStatus => &[
+            ("200", "OK"),
+            ("301", "重定向"),
+            ("400", "错误请求"),
+            ("403", "拒绝访问"),
+            ("404", "未找到"),
+            ("500", "服务器错误"),
+            ("502", "网关错误"),
+        ],
+        FieldKind::FrameLen => &[("1000", ">1KB 大包"), ("1400", "接近 MTU"), ("64", "小包")],
+        FieldKind::Ip => &[
+            ("127.0.0.1", "本机回环"),
+            ("192.168.1.1", "内网网关"),
+            ("10.0.0.1", "内网网段"),
+        ],
+        FieldKind::TextHost => &[
+            ("\"api\"", "API 接口"),
+            ("\"google.com\"", "示例域名"),
+            ("\"github.com\"", "示例域名"),
+        ],
+        FieldKind::TextProc => &[
+            ("\"chrome\"", "浏览器"),
+            ("\"curl\"", "命令行"),
+            ("\"node\"", "Node.js"),
+        ],
+        FieldKind::BareProto | FieldKind::BareFlag => &[],
+    }
+}
+
+/// Produce step-by-step Wireshark display-filter completion suggestions for `input`.
+pub fn suggest_completions(input: &str) -> Vec<FilterSuggestion> {
+    let trailing_space = input.ends_with(char::is_whitespace);
+    let trimmed = input.trim();
+
+    if trimmed.is_empty() {
+        return FIELD_SPECS
+            .iter()
+            .filter(|f| f.starter)
+            .take(10)
+            .map(|f| FilterSuggestion {
+                insert_text: format!("{} ", f.name),
+                label: f.name.to_string(),
+                desc: f.desc,
+                kind: if matches!(f.kind, FieldKind::BareProto) {
+                    "proto"
+                } else {
+                    "field"
+                },
+            })
+            .collect();
+    }
+
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let last = *words.last().unwrap_or(&"");
+    let prev = if words.len() >= 2 {
+        Some(words[words.len() - 2])
+    } else {
+        None
+    };
+    let prev2 = if words.len() >= 3 {
+        Some(words[words.len() - 3])
+    } else {
+        None
+    };
+
+    // Prefix string excluding the last token (used when replacing a partial token)
+    let prefix_before_last = if words.len() <= 1 {
+        String::new()
+    } else {
+        format!("{} ", words[..words.len() - 1].join(" "))
+    };
+    let prefix_all = format!("{trimmed} ");
+
+    // Case 1: Ends with a boolean combinator (e.g. "tcp.port == 443 &&" or "&& ")
+    if is_combinator(last) {
+        return FIELD_SPECS
+            .iter()
+            .filter(|f| f.starter)
+            .take(9)
+            .map(|f| FilterSuggestion {
+                insert_text: format!("{prefix_all}{} ", f.name),
+                label: f.name.to_string(),
+                desc: f.desc,
+                kind: if matches!(f.kind, FieldKind::BareProto) {
+                    "proto"
+                } else {
+                    "field"
+                },
+            })
+            .collect();
+    }
+
+    // Case 2: Previous token is a field and last token is an operator (e.g. "tcp.port ==" or "tcp.port == ")
+    if is_operator(last) {
+        if let Some(field_tok) = prev {
+            if let Some(spec) = find_field(field_tok) {
+                return sample_values_for(spec.kind)
+                    .iter()
+                    .map(|(val, desc)| FilterSuggestion {
+                        insert_text: format!("{prefix_all}{val} "),
+                        label: (*val).to_string(),
+                        desc,
+                        kind: "value",
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    // Case 3: Typing a partial value right after "<field> <op> <partial_val>" (no trailing space)
+    if !trailing_space {
+        if let (Some(op_tok), Some(field_tok)) = (prev, prev2) {
+            if is_operator(op_tok) {
+                if let Some(spec) = find_field(field_tok) {
+                    let needle = last.trim_matches('"').to_ascii_lowercase();
+                    let matches: Vec<FilterSuggestion> = sample_values_for(spec.kind)
+                        .iter()
+                        .filter(|(val, _)| {
+                            let clean = val.trim_matches('"').to_ascii_lowercase();
+                            clean.starts_with(&needle) && clean != needle
+                        })
+                        .map(|(val, desc)| FilterSuggestion {
+                            insert_text: format!("{prefix_before_last}{val} "),
+                            label: (*val).to_string(),
+                            desc,
+                            kind: "value",
+                        })
+                        .collect();
+                    if !matches.is_empty() {
+                        return matches;
+                    }
+                }
+            }
+        }
+    }
+
+    // Case 4: Last token is an exact known field name
+    if let Some(spec) = find_field(last) {
+        let ops = operators_for(spec.kind);
+        if !ops.is_empty() {
+            // If no trailing space yet, still offer operators directly (inserting a space first)
+            return ops
+                .iter()
+                .map(|(op, desc)| FilterSuggestion {
+                    insert_text: format!("{prefix_all}{op} "),
+                    label: (*op).to_string(),
+                    desc,
+                    kind: "op",
+                })
+                .collect();
+        } else if trailing_space {
+            // Bare protocol / flag followed by space -> offer boolean combinators
+            return vec![
+                FilterSuggestion {
+                    insert_text: format!("{prefix_all}&& "),
+                    label: "&&".to_string(),
+                    desc: "并且 (AND)",
+                    kind: "logic",
+                },
+                FilterSuggestion {
+                    insert_text: format!("{prefix_all}|| "),
+                    label: "||".to_string(),
+                    desc: "或者 (OR)",
+                    kind: "logic",
+                },
+            ];
+        }
+    }
+
+    // Case 5: Expression is already a valid complete Display Filter -> offer combinators
+    if matches!(parse_display_filter(trimmed), DisplayFilterStatus::Expr(_)) {
+        return vec![
+            FilterSuggestion {
+                insert_text: format!("{prefix_all}&& "),
+                label: "&&".to_string(),
+                desc: "并且 (AND)",
+                kind: "logic",
+            },
+            FilterSuggestion {
+                insert_text: format!("{prefix_all}|| "),
+                label: "||".to_string(),
+                desc: "或者 (OR)",
+                kind: "logic",
+            },
+        ];
+    }
+
+    // Case 6: Partial field name match (when not ending with space)
+    if !trailing_space {
+        let needle = last.to_ascii_lowercase();
+        let mut out: Vec<FilterSuggestion> = Vec::new();
+        // Prefix matches first
+        for f in FIELD_SPECS {
+            if f.name.starts_with(&needle) {
+                out.push(FilterSuggestion {
+                    insert_text: format!("{prefix_before_last}{} ", f.name),
+                    label: f.name.to_string(),
+                    desc: f.desc,
+                    kind: if matches!(f.kind, FieldKind::BareProto) {
+                        "proto"
+                    } else {
+                        "field"
+                    },
+                });
+            }
+        }
+        // Then substring matches
+        for f in FIELD_SPECS {
+            if !f.name.starts_with(&needle) && f.name.contains(&needle) {
+                out.push(FilterSuggestion {
+                    insert_text: format!("{prefix_before_last}{} ", f.name),
+                    label: f.name.to_string(),
+                    desc: f.desc,
+                    kind: if matches!(f.kind, FieldKind::BareProto) {
+                        "proto"
+                    } else {
+                        "field"
+                    },
+                });
+            }
+        }
+        if !out.is_empty() {
+            out.truncate(10);
+            return out;
+        }
+    }
+
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,5 +920,42 @@ mod tests {
             parse_display_filter("tcp.analysis.retransmission"),
             DisplayFilterStatus::Expr(_)
         ));
+    }
+
+    #[test]
+    fn suggests_step_by_step_wireshark_completions() {
+        // Step 1: empty -> starter fields
+        let s0 = suggest_completions("");
+        assert!(s0.iter().any(|s| s.label == "ip.addr"));
+        assert!(s0.iter().any(|s| s.label == "tcp.port"));
+
+        // Step 2: prefix -> matching fields
+        let s1 = suggest_completions("tcp.");
+        assert!(s1.iter().any(|s| s.label == "tcp.port"));
+        assert!(s1.iter().any(|s| s.label == "tcp.flags.reset"));
+
+        // Step 3: complete field -> valid operators
+        let s2 = suggest_completions("tcp.port ");
+        assert!(s2.iter().any(|s| s.label == "=="));
+        assert!(s2.iter().any(|s| s.label == ">="));
+        assert!(!s2.iter().any(|s| s.label == "contains"));
+
+        let s2_host = suggest_completions("host ");
+        assert_eq!(s2_host.len(), 1);
+        assert_eq!(s2_host[0].label, "contains");
+
+        // Step 4: field + op -> sample values
+        let s3 = suggest_completions("tcp.port == ");
+        assert!(s3.iter().any(|s| s.label == "443"));
+        assert!(s3.iter().any(|s| s.insert_text == "tcp.port == 443 "));
+
+        // Step 5: valid expression -> boolean combinators
+        let s4 = suggest_completions("tcp.port == 443 ");
+        assert!(s4.iter().any(|s| s.label == "&&"));
+        assert!(s4.iter().any(|s| s.label == "||"));
+
+        // Step 6: after combinator -> next field
+        let s5 = suggest_completions("tcp.port == 443 && ");
+        assert!(s5.iter().any(|s| s.label == "ip.addr"));
     }
 }

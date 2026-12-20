@@ -1757,6 +1757,7 @@ impl WirefinApp {
                         h_flex()
                             .h(tokens::MODAL_HEADER_H)
                             .px_4()
+                            .rounded_t(tokens::RADIUS_MODAL)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -2705,7 +2706,7 @@ impl WirefinApp {
         let warn_color = pal.amber;
         let ok_color = pal.green;
 
-        let (flows, df_status) = self.compute_visible_flows();
+        let (flows, _df_status) = self.compute_visible_flows();
         let count_text = if flows.len() != self.flows.len() {
             format!("{} / {}", flows.len(), self.flows.len())
         } else {
@@ -3165,51 +3166,19 @@ impl WirefinApp {
             .child(
                 v_flex()
                     .px_3()
-                    .pt_2()
-                    .pb_2()
+                    .py_2()
                     .gap_2()
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(match &df_status {
-                                        DisplayFilterStatus::Expr(_) => pal.green,
-                                        DisplayFilterStatus::Invalid(_) => pal.red,
-                                        _ => border,
-                                    })
-                                    .child(Input::new(&self.search_input).small()),
-                            )
-                            .when_some(
-                                match &df_status {
-                                    DisplayFilterStatus::Expr(_) => {
-                                        Some((crate::i18n::tr("Display Filter 生效").to_string(), pal.green))
-                                    }
-                                    DisplayFilterStatus::Invalid(err) => {
-                                        Some((err.clone(), pal.red))
-                                    }
-                                    _ => None,
-                                },
-                                |el, (msg, col)| {
-                                    el.child(
-                                        div()
-                                            .px_1()
-                                            .text_size(px(10.))
-                                            .text_color(col)
-                                            .truncate()
-                                            .child(msg),
-                                    )
-                                },
-                            ),
-                    )
-                    .child(
                         h_flex()
-                            .flex_wrap()
-                            .gap_1()
+                            .w_full()
+                            .p(px(2.))
+                            .gap(px(2.))
+                            .rounded(tokens::RADIUS_CONTROL)
+                            .bg(pal.workspace)
+                            .border_1()
+                            .border_color(border)
                             .child(self.filter_pill(
                                 "f-all",
                                 self.t("filter.all"),
@@ -3267,21 +3236,26 @@ impl WirefinApp {
                                     };
                                 },
                                 cx,
-                            ))
-                            .when(self.filter.has_active_chips(), |el| {
-                                el.child(
-                                    Button::new("clear-filters")
-                                        .ghost()
-                                        .small()
-                                        .label(crate::i18n::tr("清除筛选"))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.filter.clear_all();
-                                            this.reconcile_selection();
-                                            cx.notify();
-                                        })),
-                                )
-                            }),
+                            )),
                     )
+                    .when(self.filter.has_active_chips(), |el| {
+                        el.child(
+                            h_flex().justify_end().child(
+                                Button::new("clear-filters")
+                                    .ghost()
+                                    .small()
+                                    .label(crate::i18n::tr("清除筛选"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.filter.clear_all();
+                                        this.search_input.update(cx, |input, cx| {
+                                            input.set_value("", window, cx);
+                                        });
+                                        this.reconcile_selection();
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    })
                     .when(!only_hosts.is_empty() || !excluded_hosts.is_empty(), |el| {
                         el.child(
                             h_flex()
@@ -3336,13 +3310,220 @@ impl WirefinApp {
         mutate: impl Fn(&mut FlowFilter) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut btn = Button::new(id).small().label(label);
-        btn = if active { btn.outline() } else { btn.ghost() };
-        btn.on_click(cx.listener(move |this, _, _window, cx| {
-            mutate(&mut this.filter);
-            this.reconcile_selection();
-            cx.notify();
-        }))
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        div()
+            .id(id)
+            .flex_1()
+            .h(px(26.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_size(tokens::TEXT_CAPTION)
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active { pal.fg } else { pal.muted })
+            .bg(if active {
+                pal.surface
+            } else {
+                hsla(0., 0., 0., 0.)
+            })
+            .border_1()
+            .border_color(if active {
+                pal.border
+            } else {
+                hsla(0., 0., 0., 0.)
+            })
+            .when(active, |el| el.shadow_xs())
+            .when(!active, |el| {
+                el.hover(move |s| s.text_color(pal.fg).bg(pal.surface_hover))
+            })
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                mutate(&mut this.filter);
+                this.reconcile_selection();
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn render_display_filter_bar(
+        &self,
+        search_focused: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let df_status = crate::display_filter::parse_display_filter(&self.filter.search_text);
+        let has_text = !self.filter.search_text.trim().is_empty();
+        let show_suggestions = search_focused || has_text;
+        let suggestions = if show_suggestions {
+            crate::display_filter::suggest_completions(&self.filter.search_text)
+        } else {
+            Vec::new()
+        };
+
+        let border_col = match &df_status {
+            DisplayFilterStatus::Expr(_) => pal.green,
+            DisplayFilterStatus::Invalid(_) => pal.red,
+            _ if search_focused => pal.primary,
+            _ => pal.border,
+        };
+
+        v_flex()
+            .w_full()
+            .px_3()
+            .py(px(6.))
+            .gap(px(6.))
+            .bg(pal.shell)
+            .border_b_1()
+            .border_color(pal.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(tokens::TEXT_CAPTION)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(crate::i18n::tr("显示过滤")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(tokens::RADIUS_CONTROL)
+                            .border_1()
+                            .border_color(border_col)
+                            .bg(pal.surface)
+                            .child(Input::new(&self.search_input)),
+                    )
+                    .when_some(
+                        match &df_status {
+                            DisplayFilterStatus::Expr(_) => Some((
+                                crate::i18n::tr("规则生效").to_string(),
+                                pal.green,
+                                pal.green_bg,
+                            )),
+                            DisplayFilterStatus::Invalid(err) => {
+                                Some((err.clone(), pal.red, pal.red_bg))
+                            }
+                            _ => None,
+                        },
+                        |el, (msg, fg_col, bg_col)| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w(px(280.))
+                                    .px_2()
+                                    .py(px(4.))
+                                    .rounded(tokens::RADIUS_BADGE)
+                                    .bg(bg_col)
+                                    .text_size(tokens::TEXT_CAPTION)
+                                    .text_color(fg_col)
+                                    .truncate()
+                                    .child(msg),
+                            )
+                        },
+                    )
+                    .when(has_text, |el| {
+                        el.child(
+                            Button::new("df-clear-btn")
+                                .ghost()
+                                .small()
+                                .label(crate::i18n::tr("清空"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.filter.search_text.clear();
+                                    this.search_input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                    this.reconcile_selection();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(!suggestions.is_empty(), |el| {
+                let mut row = h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(pal.muted)
+                            .child(crate::i18n::tr("补全建议：")),
+                    );
+
+                for (idx, sug) in suggestions.into_iter().take(10).enumerate() {
+                    let insert = sug.insert_text.clone();
+                    let label = sug.label.clone();
+                    let desc = crate::i18n::tr(sug.desc);
+                    let kind_color = match sug.kind {
+                        "field" => pal.primary,
+                        "proto" => pal.brand,
+                        "op" => pal.amber,
+                        "value" => pal.green,
+                        _ => pal.fg,
+                    };
+                    row = row.child(
+                        h_flex()
+                            .id(("df-sug", idx))
+                            .px(px(7.))
+                            .py(px(3.))
+                            .gap(px(5.))
+                            .items_center()
+                            .rounded(tokens::RADIUS_CONTROL)
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.surface)
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(kind_color).bg(pal.surface_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let next_val = insert.clone();
+                                    this.filter.search_text = next_val.clone();
+                                    this.search_input.update(cx, |input, cx| {
+                                        input.set_value(next_val, window, cx);
+                                    });
+                                    let handle = this.search_input.read(cx).focus_handle(cx);
+                                    handle.focus(window, cx);
+                                    this.reconcile_selection();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(kind_color)
+                                    .child(SharedString::from(label)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(pal.muted)
+                                    .child(desc),
+                            ),
+                    );
+                }
+
+                el.child(row)
+            })
     }
 
     fn render_timeflow(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5908,13 +6089,13 @@ impl WirefinApp {
             |id: &'static str, label: &'static str, active: bool, cx: &mut Context<Self>| {
                 div()
                     .id(SharedString::from(format!("settings-nav-{id}")))
-                    .h(px(30.))
+                    .h(px(36.))
                     .px_3()
                     .flex()
                     .items_center()
-                    .rounded(px(5.))
+                    .rounded(tokens::RADIUS_CONTROL)
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(tokens::TEXT_BODY)
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -5934,8 +6115,9 @@ impl WirefinApp {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .p_4()
-            .gap_3();
+            .p_6()
+            .gap_4()
+            .text_size(tokens::TEXT_BODY);
 
         match self.settings_tab {
             "ai" => {
@@ -5950,7 +6132,7 @@ impl WirefinApp {
                                     .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_size(tokens::TEXT_SECTION)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.fg)
                                             .child(crate::i18n::tr("AI 模型配置")),
@@ -5974,7 +6156,7 @@ impl WirefinApp {
                                             .items_center()
                                             .rounded(px(4.))
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .font_weight(if is_prov {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -5997,7 +6179,7 @@ impl WirefinApp {
                                             .items_center()
                                             .rounded(px(4.))
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .font_weight(if !is_prov {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -6024,7 +6206,7 @@ impl WirefinApp {
                         h_flex()
                             .justify_between()
                             .mb_1()
-                            .child(div().text_xs().text_color(muted).child("Providers"))
+                            .child(div().text_size(tokens::TEXT_BODY).text_color(muted).child("Providers"))
                             .child(
                                 Button::new("prov-add-custom")
                                     .outline()
@@ -6074,7 +6256,7 @@ impl WirefinApp {
                                 }))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(tokens::TEXT_BODY)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if prov.enabled {
                                             cx.theme().foreground
@@ -6088,7 +6270,7 @@ impl WirefinApp {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(tokens::TEXT_BODY)
                                         .text_color(muted)
                                         .truncate()
                                         .child(prov.protocol.label()),
@@ -6177,7 +6359,7 @@ impl WirefinApp {
                                             .id(SharedString::from(format!("model-def-{mi}")))
                                             .cursor_pointer()
                                             .font_family(mono.clone())
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .on_click(cx.listener(move |this, _, _window, cx| {
                                                 this.ai_settings.default_reply_model =
                                                     Some((pid_def.clone(), m_def.clone()));
@@ -6197,7 +6379,7 @@ impl WirefinApp {
                                         div()
                                             .id(SharedString::from(format!("model-rm-{mi}")))
                                             .cursor_pointer()
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .text_color(muted)
                                             .on_click(cx.listener(move |this, _, _window, cx| {
                                                 if let Some(p) = this
@@ -6229,7 +6411,7 @@ impl WirefinApp {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_size(tokens::TEXT_SECTION)
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(SharedString::from(prov.display_name.clone())),
                                     )
@@ -6287,32 +6469,47 @@ impl WirefinApp {
                                             ),
                                     ),
                             )
-                            .child(div().text_xs().text_color(muted).child(crate::i18n::tr("API 协议")))
+                            .child(div().text_size(tokens::TEXT_BODY).text_color(muted).child(crate::i18n::tr("API 协议")))
                             .child(proto_row)
                             .child(div().h(px(1.)).w_full().bg(border))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .gap_3()
+                                    .items_center()
                                     .justify_between()
-                                    .child(div().flex_shrink_0().text_xs().text_color(muted).child("Endpoint"))
+                                    .child(div().flex_shrink_0().text_size(tokens::TEXT_BODY).text_color(muted).child("Endpoint"))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_right()
                                             .font_family(mono.clone())
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_CAPTION)
                                             .text_color(muted)
+                                            .truncate()
                                             .child(SharedString::from(endpoint_text)),
                                     ),
                             )
-                            .child(Input::new(&self.ai_endpoint_input).small())
+                            .child(Input::new(&self.ai_endpoint_input))
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_3()
+                                    .items_center()
                                     .justify_between()
-                                    .child(div().text_xs().text_color(muted).child(crate::i18n::tr("凭证环境变量")))
+                                    .child(div().flex_shrink_0().text_size(tokens::TEXT_BODY).text_color(muted).child(crate::i18n::tr("凭证环境变量")))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_right()
                                             .font_family(mono.clone())
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_CAPTION)
                                             .text_color(muted)
+                                            .truncate()
                                             .child(SharedString::from(env_key.to_string())),
                                     ),
                             )
@@ -6366,7 +6563,7 @@ impl WirefinApp {
                             .child(div().h(px(1.)).w_full().bg(border))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(tokens::TEXT_BODY)
                                     .text_color(muted)
                                     .child(crate::i18n::tr("已配置模型（点击设默认 ★，点 ✕ 移除）")),
                             )
@@ -6415,7 +6612,7 @@ impl WirefinApp {
                             .when_some(self.settings_status.clone(), |el, msg| {
                                 el.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(tokens::TEXT_BODY)
                                         .text_color(hsla(142. / 360., 0.55, 0.52, 1.0))
                                         .child(SharedString::from(msg)),
                                 )
@@ -6423,7 +6620,7 @@ impl WirefinApp {
                     } else {
                         detail = detail.child(
                             div()
-                                .text_xs()
+                                .text_size(tokens::TEXT_BODY)
                                 .text_color(muted)
                                 .child(crate::i18n::tr("暂无 Provider，点击左侧「+ 新增」创建。")),
                         );
@@ -6434,7 +6631,7 @@ impl WirefinApp {
                 } else {
                     content = content.child(
                         div()
-                            .text_xs()
+                            .text_size(tokens::TEXT_BODY)
                             .text_color(muted)
                             .child(crate::i18n::tr("独立外部 CLI Agent 区（与直连 HTTP LLM Provider 分离管理）")),
                     );
@@ -6458,7 +6655,7 @@ impl WirefinApp {
                                         .gap(px(2.))
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(tokens::TEXT_BODY)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(if enabled {
                                                     cx.theme().foreground
@@ -6474,7 +6671,7 @@ impl WirefinApp {
                                         .child(
                                             div()
                                                 .font_family(mono.clone())
-                                                .text_xs()
+                                                .text_size(tokens::TEXT_BODY)
                                                 .text_color(muted)
                                                 .child(SharedString::from(
                                                     agent.executable.clone(),
@@ -6491,7 +6688,7 @@ impl WirefinApp {
                                                 .rounded(px(4.))
                                                 .border_1()
                                                 .border_color(border)
-                                                .text_xs()
+                                                .text_size(tokens::TEXT_BODY)
                                                 .text_color(muted)
                                                 .child(SharedString::from(
                                                     agent.effective_model_label().to_string(),
@@ -6562,7 +6759,7 @@ impl WirefinApp {
                 content = content
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(tokens::TEXT_SECTION)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
                             .child(self.t("lang.title")),
@@ -6592,14 +6789,14 @@ impl WirefinApp {
                                             .justify_between()
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .text_size(tokens::TEXT_SECTION)
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.fg)
                                                     .child(self.t("lang.auto.title")),
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(tokens::TEXT_BODY)
                                                     .text_color(if is_auto {
                                                         pal.brand
                                                     } else {
@@ -6614,7 +6811,7 @@ impl WirefinApp {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .text_color(muted)
                                             .child(SharedString::from(format!(
                                                 "{}{}",
@@ -6648,14 +6845,14 @@ impl WirefinApp {
                                                     .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_sm()
+                                                            .text_size(tokens::TEXT_SECTION)
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(pal.fg)
                                                             .child(self.t("lang.zh_cn.title")),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(tokens::TEXT_BODY)
                                                             .text_color(if is_zh {
                                                                 pal.brand
                                                             } else {
@@ -6670,7 +6867,7 @@ impl WirefinApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(tokens::TEXT_BODY)
                                                     .text_color(muted)
                                                     .child(self.t("lang.zh_cn.desc")),
                                             ),
@@ -6697,14 +6894,14 @@ impl WirefinApp {
                                                     .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_sm()
+                                                            .text_size(tokens::TEXT_SECTION)
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(pal.fg)
                                                             .child(self.t("lang.en_us.title")),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_xs()
+                                                            .text_size(tokens::TEXT_BODY)
                                                             .text_color(if is_en {
                                                                 pal.brand
                                                             } else {
@@ -6719,7 +6916,7 @@ impl WirefinApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(tokens::TEXT_BODY)
                                                     .text_color(muted)
                                                     .child(self.t("lang.en_us.desc")),
                                             ),
@@ -6730,7 +6927,7 @@ impl WirefinApp {
                 if let Some(ref status) = self.settings_status {
                     content = content.child(
                         div()
-                            .text_xs()
+                            .text_size(tokens::TEXT_BODY)
                             .text_color(pal.brand)
                             .child(SharedString::from(status.clone())),
                     );
@@ -6740,7 +6937,7 @@ impl WirefinApp {
                 content = content
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(tokens::TEXT_SECTION)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
                             .child(crate::i18n::tr("导出路径")),
@@ -6760,7 +6957,7 @@ impl WirefinApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .text_color(muted)
                                             .child(crate::i18n::tr("当前导出目录")),
                                     )
@@ -6771,7 +6968,7 @@ impl WirefinApp {
                                             .rounded(px(4.))
                                             .bg(sidebar)
                                             .font_family(mono.clone())
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .text_color(pal.fg)
                                             .child(SharedString::from(self.export_dir.clone())),
                                     ),
@@ -6855,7 +7052,7 @@ impl WirefinApp {
                 if let Some(ref status) = self.settings_status {
                     content = content.child(
                         div()
-                            .text_xs()
+                            .text_size(tokens::TEXT_BODY)
                             .text_color(pal.brand)
                             .child(SharedString::from(status.clone())),
                     );
@@ -6865,7 +7062,7 @@ impl WirefinApp {
                 content = content
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(tokens::TEXT_SECTION)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
                             .child(crate::i18n::tr("更新")),
@@ -6880,21 +7077,21 @@ impl WirefinApp {
                             .bg(card_bg)
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(tokens::TEXT_SECTION)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
                                     .child("Wirefin v0.1.0"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(tokens::TEXT_BODY)
                                     .text_color(muted)
                                     .child(crate::i18n::tr("会话链优先的网络抓包与排障工具（Apache-2.0）")),
                             )
                             .child(
                                 div()
                                     .font_family(mono.clone())
-                                    .text_xs()
+                                    .text_size(tokens::TEXT_BODY)
                                     .text_color(muted)
                                     .child(crate::i18n::tr("后端：macOS libpcap + libproc · MCP stdio")),
                             ),
@@ -6912,14 +7109,14 @@ impl WirefinApp {
                                     .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
                                             .child(crate::i18n::tr("软件更新")),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(tokens::TEXT_BODY)
                                             .text_color(muted)
                                             .child(SharedString::from(self.update_status.clone())),
                                     ),
@@ -6976,8 +7173,8 @@ impl WirefinApp {
                 v_flex()
                     .id("settings-card")
                     .occlude()
-                    .w(tokens::MODAL_STANDARD_W)
-                    .h(tokens::MODAL_STANDARD_H)
+                    .w(tokens::MODAL_SETTINGS_W)
+                    .h(tokens::MODAL_SETTINGS_H)
                     .rounded(tokens::RADIUS_MODAL)
                     .border_1()
                     .border_color(pal.border_strong)
@@ -6991,6 +7188,7 @@ impl WirefinApp {
                         h_flex()
                             .h(tokens::MODAL_HEADER_H)
                             .px_4()
+                            .rounded_t(tokens::RADIUS_MODAL)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -7035,8 +7233,9 @@ impl WirefinApp {
                                 v_flex()
                                     .w(tokens::SETTINGS_SIDEBAR_W)
                                     .h_full()
-                                    .p_2()
+                                    .p_3()
                                     .gap_1()
+                                    .rounded_bl(tokens::RADIUS_MODAL)
                                     .border_r_1()
                                     .border_color(pal.border)
                                     .bg(pal.shell)
@@ -7211,6 +7410,7 @@ impl WirefinApp {
                         h_flex()
                             .h(tokens::MODAL_HEADER_H)
                             .px_4()
+                            .rounded_t(tokens::RADIUS_MODAL)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -7643,6 +7843,7 @@ impl WirefinApp {
                         h_flex()
                             .h(tokens::MODAL_HEADER_H)
                             .px_4()
+                            .rounded_t(tokens::RADIUS_MODAL)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -8137,6 +8338,7 @@ impl WirefinApp {
                         h_flex()
                             .h(tokens::MODAL_HEADER_H)
                             .px_4()
+                            .rounded_t(tokens::RADIUS_MODAL)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -8519,6 +8721,7 @@ impl WirefinApp {
                         h_flex()
                             .h(tokens::MODAL_HEADER_H)
                             .px_4()
+                            .rounded_t(tokens::RADIUS_MODAL)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -8695,6 +8898,7 @@ impl WirefinApp {
                         h_flex()
                             .h(tokens::MODAL_HEADER_H)
                             .px_4()
+                            .rounded_t(tokens::RADIUS_MODAL)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -9326,6 +9530,7 @@ impl Render for WirefinApp {
         }
 
         let is_empty_start = self.flows.is_empty() && !self.capture_running;
+        let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
 
         v_flex()
             .id("wirefin-root")
@@ -9342,6 +9547,9 @@ impl Render for WirefinApp {
                 }
             }))
             .child(self.render_title_bar(cx))
+            .when(!is_empty_start, |this| {
+                this.child(self.render_display_filter_bar(search_focused, cx))
+            })
             .child(if is_empty_start {
                 self.render_empty_workspace(cx).into_any_element()
             } else {
@@ -9606,13 +9814,12 @@ fn pick_capture_file_native() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        let script = r#"try
-POSIX path of (choose file with prompt crate::i18n::tr("选择 .pcap / .pcapng 抓包文件") of type {"pcap", "pcapng", "cap"})
-on error number -128
-return ""
-end try"#;
+        let prompt = crate::i18n::tr("选择 .pcap / .pcapng 抓包文件").replace('"', "\\\"");
+        let script = format!(
+            "try\nPOSIX path of (choose file with prompt \"{prompt}\" of type {{\"pcap\", \"pcapng\", \"cap\"}})\non error number -128\nreturn \"\"\nend try"
+        );
         let output = Command::new("osascript")
-            .args(["-e", script])
+            .args(["-e", &script])
             .output()
             .map_err(|e| e.to_string())?;
         if !output.status.success() {
@@ -9636,13 +9843,12 @@ fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        let script = r#"try
-POSIX path of (choose file with prompt crate::i18n::tr("选择 TLS 密钥文件（SSLKEYLOGFILE）"))
-on error number -128
-return ""
-end try"#;
+        let prompt = crate::i18n::tr("选择 TLS 密钥文件（SSLKEYLOGFILE）").replace('"', "\\\"");
+        let script = format!(
+            "try\nPOSIX path of (choose file with prompt \"{prompt}\")\non error number -128\nreturn \"\"\nend try"
+        );
         let output = Command::new("osascript")
-            .args(["-e", script])
+            .args(["-e", &script])
             .output()
             .map_err(|e| e.to_string())?;
         if !output.status.success() {
@@ -9666,13 +9872,12 @@ fn pick_export_dir_native() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        let script = r#"try
-POSIX path of (choose folder with prompt crate::i18n::tr("选择默认导出目录"))
-on error number -128
-return ""
-end try"#;
+        let prompt = crate::i18n::tr("选择默认导出目录").replace('"', "\\\"");
+        let script = format!(
+            "try\nPOSIX path of (choose folder with prompt \"{prompt}\")\non error number -128\nreturn \"\"\nend try"
+        );
         let output = Command::new("osascript")
-            .args(["-e", script])
+            .args(["-e", &script])
             .output()
             .map_err(|e| e.to_string())?;
         if !output.status.success() {
