@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 const ZH_CN_JSON: &str = include_str!("../locales/zh-CN.json");
 const EN_US_JSON: &str = include_str!("../locales/en-US.json");
+const ZH_TO_EN_JSON: &str = include_str!("../locales/zh-to-en.json");
+
+static CURRENT_LANG: AtomicU8 = AtomicU8::new(1); // 0 = ZhCn, 1 = EnUs
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiLang {
@@ -19,6 +23,33 @@ impl UiLang {
             Self::EnUs => "en-US",
         }
     }
+}
+
+pub fn set_current_lang(lang: UiLang) {
+    let val = match lang {
+        UiLang::ZhCn => 0,
+        UiLang::EnUs => 1,
+    };
+    CURRENT_LANG.store(val, Ordering::Relaxed);
+}
+
+pub fn current_lang() -> UiLang {
+    if CURRENT_LANG.load(Ordering::Relaxed) == 0 {
+        UiLang::ZhCn
+    } else {
+        UiLang::EnUs
+    }
+}
+
+#[macro_export]
+macro_rules! tr_fmt {
+    ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        if $crate::i18n::current_lang() == $crate::i18n::UiLang::EnUs {
+            format!($en $(, $arg)*)
+        } else {
+            format!($zh $(, $arg)*)
+        }
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -50,6 +81,11 @@ fn zh_map() -> &'static HashMap<String, String> {
 fn en_map() -> &'static HashMap<String, String> {
     static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
     MAP.get_or_init(|| serde_json::from_str(EN_US_JSON).expect("valid en-US.json"))
+}
+
+fn zh_to_en_map() -> &'static HashMap<String, String> {
+    static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
+    MAP.get_or_init(|| serde_json::from_str(ZH_TO_EN_JSON).expect("valid zh-to-en.json"))
 }
 
 pub fn lang_from_locale_tag(tag: &str) -> UiLang {
@@ -91,6 +127,15 @@ pub fn t<'a>(lang: UiLang, key: &'a str) -> &'a str {
     key
 }
 
+/// Looks up the English phrase for a static Chinese UI string when the active language is English.
+pub fn tr(zh: &'static str) -> &'static str {
+    if current_lang() == UiLang::EnUs {
+        zh_to_en_map().get(zh).map(|s| s.as_str()).unwrap_or(zh)
+    } else {
+        zh
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +165,13 @@ mod tests {
         assert_eq!(lang_from_locale_tag("zh_Hans_CN"), UiLang::ZhCn);
         assert_eq!(lang_from_locale_tag("en-US"), UiLang::EnUs);
         assert_eq!(lang_from_locale_tag("ja-JP"), UiLang::EnUs);
+    }
+
+    #[test]
+    fn phrase_map_translates_when_english() {
+        set_current_lang(UiLang::EnUs);
+        assert_eq!(tr("保存修改"), "Save Changes");
+        set_current_lang(UiLang::ZhCn);
+        assert_eq!(tr("保存修改"), "保存修改");
     }
 }

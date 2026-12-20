@@ -21,6 +21,7 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             let initial_settings = AppSettings::load();
+            i18n::set_current_lang(initial_settings.language.resolve());
             let initial_mode = initial_settings.theme.resolve(cx.window_appearance());
             Theme::change(initial_mode, None, cx);
             app::bind_keys(cx);

@@ -15,9 +15,9 @@ pub enum ExpertSeverity {
 impl ExpertSeverity {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Error => "错误",
-            Self::Warning => "警告",
-            Self::Note => "提示",
+            Self::Error => crate::i18n::tr("错误"),
+            Self::Warning => crate::i18n::tr("警告"),
+            Self::Note => crate::i18n::tr("提示"),
         }
     }
 }
@@ -37,9 +37,9 @@ impl ExpertCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::Rst => "RST",
-            Self::Break => "断口",
-            Self::Retransmission => "重传",
-            Self::HighLatency => "高延迟",
+            Self::Break => crate::i18n::tr("断口"),
+            Self::Retransmission => crate::i18n::tr("重传"),
+            Self::HighLatency => crate::i18n::tr("高延迟"),
             Self::TlsError => "TLS",
             Self::DnsError => "DNS",
             Self::HttpError => "HTTP",
@@ -151,9 +151,7 @@ pub fn collect_expert_info(flows: &[FlowChain]) -> ExpertSummary {
                     continue;
                 }
 
-                if lower.contains("tls")
-                    && (lower.contains("alert") || lower.contains("fatal"))
-                {
+                if lower.contains("tls") && (lower.contains("alert") || lower.contains("fatal")) {
                     summary.push_item(ExpertItem {
                         severity: ExpertSeverity::Error,
                         category: ExpertCategory::TlsError,

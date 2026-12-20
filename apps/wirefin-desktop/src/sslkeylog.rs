@@ -117,7 +117,7 @@ pub fn parse_sslkeylog_text(text: &str, source_path: &str) -> SslKeyLog {
 pub fn load_sslkeylog(path: &str) -> Result<SslKeyLog, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Err("请输入 SSLKEYLOGFILE 文件路径".to_string());
+        return Err(crate::i18n::tr("请输入 SSLKEYLOGFILE 文件路径").to_string());
     }
     let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
@@ -135,7 +135,7 @@ pub fn load_sslkeylog(path: &str) -> Result<SslKeyLog, String> {
     let content = fs::read_to_string(p).map_err(|e| format!("读取失败：{e}"))?;
     let log = parse_sslkeylog_text(&content, &expanded);
     if log.entry_count == 0 {
-        return Err("未在该文件中解析到有效的 TLS 密钥记录".to_string());
+        return Err(crate::i18n::tr("未在该文件中解析到有效的 TLS 密钥记录").to_string());
     }
     Ok(log)
 }

@@ -97,9 +97,9 @@ enum AnalysisScope {
 impl AnalysisScope {
     fn label(self) -> &'static str {
         match self {
-            Self::All => "全部",
-            Self::Filtered => "当前筛选",
-            Self::CurrentFlow => "当前会话",
+            Self::All => crate::i18n::tr("全部"),
+            Self::Filtered => crate::i18n::tr("当前筛选"),
+            Self::CurrentFlow => crate::i18n::tr("当前会话"),
         }
     }
 }
@@ -192,35 +192,35 @@ impl WirefinApp {
         .detach();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索 Host/端口，或 ip.addr == / tcp.port == 443")
+                .placeholder(crate::i18n::tr("搜索 Host/端口，或 ip.addr == / tcp.port == 443"))
         });
         let ai_endpoint_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新的 Endpoint 后点保存"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入新的 Endpoint 后点保存")));
         let ai_env_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如 OPENAI_API_KEY（留空清除）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("例如 OPENAI_API_KEY（留空清除）")));
         let ai_prompt_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入排障问题，或点上方快捷诊断…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入排障问题，或点上方快捷诊断…")));
         let ai_model_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）")));
         let export_dir_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如 ~/Downloads/wirefin"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("例如 ~/Downloads/wirefin")));
         let bpf_filter_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("例如: not port 5353 / tcp port 443 / host 1.2.3.4");
+                .placeholder(crate::i18n::tr("例如: not port 5353 / tcp port 443 / host 1.2.3.4"));
             s.set_value("not port 5353", window, cx);
             s
         });
         let default_keylog = std::env::var("SSLKEYLOGFILE").unwrap_or_default();
         let sslkeylog_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
-                .placeholder("输入 SSLKEYLOGFILE 路径，例如 ~/sslkeys.log");
+                .placeholder(crate::i18n::tr("输入 SSLKEYLOGFILE 路径，例如 ~/sslkeys.log"));
             if !default_keylog.is_empty() {
                 s.set_value(default_keylog, window, cx);
             }
             s
         });
         let flows: Vec<FlowChain> = Vec::new();
-        let source_label = "就绪".to_string();
+        let source_label = crate::i18n::tr("就绪").to_string();
         let capture_perm = check_capture_permission();
         let capture_ifaces = load_capture_interfaces();
         let selected_iface = pick_default_interface(&capture_ifaces);
@@ -252,7 +252,7 @@ impl WirefinApp {
             ai_model_input,
             ai_custom_counter: 1,
             settings_status: None,
-            update_status: "已是最新 v0.1.0".to_string(),
+            update_status: crate::i18n::tr("已是最新 v0.1.0").to_string(),
             capture_perm,
             capture_ifaces,
             selected_iface,
@@ -370,7 +370,7 @@ impl WirefinApp {
     fn persist_ai_settings(&mut self) {
         if let Some(path) = default_settings_path() {
             if let Err(err) = save_settings(&path, &self.ai_settings) {
-                self.settings_status = Some(format!("配置保存失败：{err}"));
+                self.settings_status = Some(crate::tr_fmt!("配置保存失败：{err}", "Failed to save settings: {err}"));
             }
         }
     }
@@ -403,8 +403,8 @@ impl WirefinApp {
         if q.is_empty() {
             self.ai_messages.push(AiChatMessage {
                 role: AiChatRole::Error,
-                meta: "提示".to_string(),
-                text: "请先输入排障问题，或直接点击上方快捷提问胶囊。".to_string(),
+                meta: crate::i18n::tr("提示").to_string(),
+                text: crate::i18n::tr("请先输入排障问题，或直接点击上方快捷提问胶囊。").to_string(),
             });
             cx.notify();
             return;
@@ -412,9 +412,9 @@ impl WirefinApp {
         self.ai_messages.push(AiChatMessage {
             role: AiChatRole::User,
             meta: if self.ai_use_cli {
-                "你 · CLI".to_string()
+                crate::i18n::tr("你 · CLI").to_string()
             } else {
-                "你 · API".to_string()
+                crate::i18n::tr("你 · API").to_string()
             },
             text: q.clone(),
         });
@@ -434,8 +434,8 @@ impl WirefinApp {
             else {
                 self.ai_messages.push(AiChatMessage {
                     role: AiChatRole::Error,
-                    meta: "CLI 未就绪".to_string(),
-                    text: "没有启用的外部 CLI Agent，请先在设置中启用。".to_string(),
+                    meta: crate::i18n::tr("CLI 未就绪").to_string(),
+                    text: crate::i18n::tr("没有启用的外部 CLI Agent，请先在设置中启用。").to_string(),
                 });
                 cx.notify();
                 return;
@@ -471,8 +471,8 @@ impl WirefinApp {
             let Some((provider, model)) = target else {
                 self.ai_messages.push(AiChatMessage {
                     role: AiChatRole::Error,
-                    meta: "模型未配置".to_string(),
-                    text: "未找到可用 Provider/模型，请点下方「去配置」设置。".to_string(),
+                    meta: crate::i18n::tr("模型未配置").to_string(),
+                    text: crate::i18n::tr("未找到可用 Provider/模型，请点下方「去配置」设置。").to_string(),
                 });
                 cx.notify();
                 return;
@@ -553,7 +553,7 @@ impl WirefinApp {
             guard.clear();
         }
         self.last_captured_len = 0;
-        self.source_label = "就绪".to_string();
+        self.source_label = crate::i18n::tr("就绪").to_string();
         self.open_menu = None;
         cx.notify();
     }
@@ -566,14 +566,14 @@ impl WirefinApp {
         {
             Ok(packets) => {
                 self.flows = analyze_packets(&packets);
-                self.source_label = format!("本地抓包 · {path}");
+                self.source_label = crate::tr_fmt!("本地抓包 · {path}", "Local capture · {path}");
                 self.collapsed_stages.clear();
                 self.toggled_layers.clear();
                 self.selection = SelectionState::new();
                 self.selection.selected_flow = self.flows.first().map(|f| f.id);
             }
             Err(err) => {
-                self.source_label = format!("打开失败 · {path} ({err})");
+                self.source_label = crate::tr_fmt!("打开失败 · {path} ({err})", "Open failed · {path} ({err})");
             }
         }
         cx.notify();
@@ -625,7 +625,7 @@ impl WirefinApp {
                         self.capture_perm = check_capture_permission();
                         if !self.capture_perm.is_ready() {
                             self.update_status =
-                                "已配置 ChmodBPF；请完全退出并重启应用/终端（或注销重登）使新用户组生效".to_string();
+                                crate::i18n::tr("已配置 ChmodBPF；请完全退出并重启应用/终端（或注销重登）使新用户组生效").to_string();
                             cx.notify();
                             return;
                         }
@@ -642,7 +642,7 @@ impl WirefinApp {
                 self.update_status = self
                     .capture_perm
                     .hint()
-                    .unwrap_or("需要 BPF/Npcap 权限才能实时抓包")
+                    .unwrap_or(crate::i18n::tr("需要 BPF/Npcap 权限才能实时抓包"))
                     .to_string();
                 cx.notify();
                 return;
@@ -693,16 +693,16 @@ impl WirefinApp {
             self.toggled_layers.clear();
             self.filter.clear_all();
             self.selection = SelectionState::new();
-            self.source_label = format!("实时抓包 · {} (等待报文…)", self.selected_iface);
+            self.source_label = crate::tr_fmt!("实时抓包 · {} (等待报文…)", "Live capture · {} (waiting…)", self.selected_iface);
             self.capture_thread = Some(handle);
             self.capture_running = true;
             self.last_capture_flush = Instant::now();
             self.last_captured_len = 0;
-            self.update_status = format!("正在 {} 上实时抓包…", self.selected_iface);
+            self.update_status = crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", self.selected_iface);
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.update_status = "当前平台暂未接入实时抓包后端".to_string();
+            self.update_status = crate::i18n::tr("当前平台暂未接入实时抓包后端").to_string();
         }
         cx.notify();
     }
@@ -719,7 +719,7 @@ impl WirefinApp {
         if let Ok(mut err) = self.capture_error.lock()
             && let Some(msg) = err.take()
         {
-            self.update_status = format!("抓包失败：{msg}");
+            self.update_status = crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
             cx.notify();
             return;
         }
@@ -734,7 +734,7 @@ impl WirefinApp {
             .map(|buf| buf.clone())
             .unwrap_or_default();
         if snapshot.is_empty() {
-            self.update_status = "实时抓包已停止（0 个报文）".to_string();
+            self.update_status = crate::i18n::tr("实时抓包已停止（0 个报文）").to_string();
             return;
         }
         let pkt_count = snapshot.len();
@@ -742,7 +742,7 @@ impl WirefinApp {
         let prev_pkt = self.selection.selected_packet;
         self.flows = analyze_packets(&snapshot);
         self.last_captured_len = pkt_count;
-        self.source_label = format!("实时抓包 · {} ({pkt_count} pkts)", self.selected_iface);
+        self.source_label = crate::tr_fmt!("实时抓包 · {} ({pkt_count} pkts)", "Live capture · {} ({pkt_count} pkts)", self.selected_iface);
         if let Some(fid) = prev_flow
             && self.flows.iter().any(|f| f.id == fid)
         {
@@ -752,7 +752,7 @@ impl WirefinApp {
             self.selection = SelectionState::new();
             self.selection.selected_flow = self.flows.first().map(|f| f.id);
         }
-        self.update_status = format!("已分析 {} 条实时会话（{pkt_count} pkts）", self.flows.len());
+        self.update_status = crate::tr_fmt!("已分析 {} 条实时会话（{pkt_count} pkts）", "Analyzed {} live flows ({pkt_count} pkts)", self.flows.len());
     }
 
     fn flush_captured_packets_live(&mut self) {
@@ -877,7 +877,7 @@ impl WirefinApp {
             }
         }
         if raw_packets.is_empty() {
-            self.update_status = "当前会话没有可导出的报文".to_string();
+            self.update_status = crate::i18n::tr("当前会话没有可导出的报文").to_string();
             cx.notify();
             return;
         }
@@ -901,8 +901,8 @@ impl WirefinApp {
         let bytes = write_pcapng(&raw_packets);
         let res = fs::create_dir_all(&dir).and_then(|()| fs::write(&file_name, bytes));
         self.update_status = match res {
-            Ok(()) => format!("已导出 {file_name} ({} pkts)", raw_packets.len()),
-            Err(err) => format!("导出失败：{err}"),
+            Ok(()) => crate::tr_fmt!("已导出 {file_name} ({} pkts)", "Exported {file_name} ({} pkts)", raw_packets.len()),
+            Err(err) => crate::tr_fmt!("导出失败：{err}", "Export failed: {err}"),
         };
         cx.notify();
     }
@@ -911,7 +911,7 @@ impl WirefinApp {
         let visible_flows: Vec<&FlowChain> = self.compute_visible_flows().0;
         let flow_count = visible_flows.len();
         if flow_count == 0 {
-            self.update_status = "当前筛选结果为空，无法导出".to_string();
+            self.update_status = crate::i18n::tr("当前筛选结果为空，无法导出").to_string();
             cx.notify();
             return;
         }
@@ -932,7 +932,7 @@ impl WirefinApp {
             }
         }
         if raw_packets.is_empty() {
-            self.update_status = "当前筛选结果没有可导出的报文".to_string();
+            self.update_status = crate::i18n::tr("当前筛选结果没有可导出的报文").to_string();
             cx.notify();
             return;
         }
@@ -953,7 +953,7 @@ impl WirefinApp {
                 "已导出筛选结果 {file_name} ({flow_count} flows / {} pkts)",
                 raw_packets.len()
             ),
-            Err(err) => format!("导出筛选结果失败：{err}"),
+            Err(err) => crate::tr_fmt!("导出筛选结果失败：{err}", "Export filtered failed: {err}"),
         };
         cx.notify();
     }
@@ -996,10 +996,10 @@ impl WirefinApp {
             }
         }
         if out.is_empty() {
-            self.update_status = "当前会话没有可复制的文本载荷".to_string();
+            self.update_status = crate::i18n::tr("当前会话没有可复制的文本载荷").to_string();
         } else {
             self.update_status = match copy_text_to_clipboard(&out) {
-                Ok(()) => format!("已复制载荷文本（{} 字符）", out.len()),
+                Ok(()) => crate::tr_fmt!("已复制载荷文本（{} 字符）", "Copied payload text ({} chars)", out.len()),
                 Err(e) => e,
             };
         }
@@ -1041,10 +1041,10 @@ impl WirefinApp {
             }
         }
         if out.is_empty() {
-            self.update_status = "当前会话没有可复制的 Hex 数据".to_string();
+            self.update_status = crate::i18n::tr("当前会话没有可复制的 Hex 数据").to_string();
         } else {
             self.update_status = match copy_text_to_clipboard(&out) {
-                Ok(()) => format!("已复制 Hex 流（{} 字符）", out.len()),
+                Ok(()) => crate::tr_fmt!("已复制 Hex 流（{} 字符）", "Copied hex stream ({} chars)", out.len()),
                 Err(e) => e,
             };
         }
@@ -1155,6 +1155,7 @@ impl WirefinApp {
 
     fn set_language_preference(&mut self, pref: LanguagePreference, cx: &mut Context<Self>) {
         self.app_settings.language = pref;
+        i18n::set_current_lang(pref.resolve());
         let status_key = match (pref, pref.resolve()) {
             (LanguagePreference::Auto, UiLang::ZhCn) => "lang.status.auto_zh",
             (LanguagePreference::Auto, UiLang::EnUs) => "lang.status.auto_en",
@@ -1570,7 +1571,7 @@ impl WirefinApp {
             chunks.len(),
             total_bytes,
             if truncated {
-                "（已截取前 120 段）"
+                crate::i18n::tr("（已截取前 120 段）")
             } else {
                 ""
             },
@@ -1596,13 +1597,13 @@ impl WirefinApp {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.fg)
-                            .child("当前会话没有可展示的应用层文本载荷"),
+                            .child(crate::i18n::tr("当前会话没有可展示的应用层文本载荷")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(pal.muted)
-                            .child("可点击右上角「Hex」切换为原始十六进制报文流查看。"),
+                            .child(crate::i18n::tr("可点击右上角「Hex」切换为原始十六进制报文流查看。")),
                     ),
             );
         } else {
@@ -1684,7 +1685,7 @@ impl WirefinApp {
                                             div()
                                                 .text_size(px(10.))
                                                 .text_color(fg_c)
-                                                .child("定位 ↗"),
+                                                .child(crate::i18n::tr("定位 ↗")),
                                         ),
                                 ),
                         )
@@ -1773,9 +1774,9 @@ impl WirefinApp {
                                             .outline()
                                             .small()
                                             .label(if hex_mode {
-                                                "切到文本"
+                                                crate::i18n::tr("切到文本")
                                             } else {
-                                                "切到 Hex"
+                                                crate::i18n::tr("切到 Hex")
                                             })
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.follow_stream_hex = !this.follow_stream_hex;
@@ -1786,14 +1787,14 @@ impl WirefinApp {
                                         Button::new("fs-copy-all")
                                             .outline()
                                             .small()
-                                            .label("复制全部")
+                                            .label(crate::i18n::tr("复制全部"))
                                             .on_click(cx.listener(move |this, _, _window, cx| {
                                                 this.update_status =
                                                     match copy_text_to_clipboard(&copy_buf) {
                                                         Ok(()) => {
-                                                            "已复制流内容到剪贴板".to_string()
+                                                            crate::i18n::tr("已复制流内容到剪贴板").to_string()
                                                         }
-                                                        Err(e) => format!("复制失败：{e}"),
+                                                        Err(e) => crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
                                                     };
                                                 cx.notify();
                                             })),
@@ -1842,7 +1843,7 @@ impl WirefinApp {
                         Ok(Some(path)) => this.load_capture_path(&path, cx),
                         Ok(None) => {}
                         Err(err) => {
-                            this.update_status = format!("打开文件对话框失败：{err}");
+                            this.update_status = crate::tr_fmt!("打开文件对话框失败：{err}", "File dialog failed: {err}");
                             cx.notify();
                         }
                     },
@@ -2088,7 +2089,7 @@ impl WirefinApp {
                     ))
                     .child(self.menu_item(
                         "fm-toggle-stages",
-                        "折叠 / 展开全部阶段",
+                        crate::i18n::tr("折叠 / 展开全部阶段"),
                         None,
                         |this, _, cx| this.toggle_all_stages(cx),
                         cx,
@@ -2476,7 +2477,7 @@ impl WirefinApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.muted)
-                            .child("抓包视图与样本操作"),
+                            .child(crate::i18n::tr("抓包视图与样本操作")),
                     )
                     .child(
                         h_flex()
@@ -2495,7 +2496,7 @@ impl WirefinApp {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
-                                            .child("时间轴显示格式"),
+                                            .child(crate::i18n::tr("时间轴显示格式")),
                                     )
                                     .child(div().text_xs().text_color(pal.muted).child(
                                         SharedString::from(format!(
@@ -2508,7 +2509,7 @@ impl WirefinApp {
                                 Button::new("view-cycle-time")
                                     .outline()
                                     .small()
-                                    .label("切换 (+ms / Δms / 时钟)")
+                                    .label(crate::i18n::tr("切换 (+ms / Δms / 时钟)"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.time_mode = next_time_mode(this.time_mode);
                                         cx.notify();
@@ -2532,7 +2533,7 @@ impl WirefinApp {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
-                                            .child("演示样本与本地文件"),
+                                            .child(crate::i18n::tr("演示样本与本地文件")),
                                     )
                                     .child(
                                         div()
@@ -2546,7 +2547,7 @@ impl WirefinApp {
                                     Button::new("view-clear-filters")
                                         .ghost()
                                         .small()
-                                        .label("清除筛选")
+                                        .label(crate::i18n::tr("清除筛选"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.filter.clear_all();
                                             this.reconcile_selection();
@@ -2573,10 +2574,10 @@ impl WirefinApp {
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("MCP 服务（Headless stdio）"),
+                            .child(crate::i18n::tr("MCP 服务（Headless stdio）")),
                     )
                     .child(div().text_xs().text_color(pal.muted).child(
-                        "供 Claude Code / Cursor / Codex 等外部 Agent 直接调用 Wirefin 分析抓包。",
+                        crate::i18n::tr("供 Claude Code / Cursor / Codex 等外部 Agent 直接调用 Wirefin 分析抓包。"),
                     )),
             )
             .child(
@@ -2601,11 +2602,11 @@ impl WirefinApp {
                         Button::new("mcp-copy-cmd")
                             .outline()
                             .small()
-                            .label("复制命令")
+                            .label(crate::i18n::tr("复制命令"))
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.update_status = match copy_text_to_clipboard(cmd) {
-                                    Ok(()) => "已复制 MCP 启动命令".to_string(),
-                                    Err(e) => format!("复制失败：{e}"),
+                                    Ok(()) => crate::i18n::tr("已复制 MCP 启动命令").to_string(),
+                                    Err(e) => crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
                                 };
                                 cx.notify();
                             })),
@@ -2625,7 +2626,7 @@ impl WirefinApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("已暴露工具（6）"),
+                            .child(crate::i18n::tr("已暴露工具（6）")),
                     )
                     .child(
                         v_flex()
@@ -2633,12 +2634,12 @@ impl WirefinApp {
                             .font_family(mono)
                             .text_xs()
                             .text_color(pal.muted)
-                            .child("• open_capture      打开并分析 .pcap / .pcapng")
-                            .child("• list_flows        列出并筛选会话链")
-                            .child("• get_flow_timeline 获取脱敏阶段时序与断口")
-                            .child("• get_packet_layers 获取 L7→L1 分层解析与字节偏移")
-                            .child("• get_packet_hex    获取 16 字节对齐 Hex+ASCII")
-                            .child("• compare_flows     对比两条会话协议/延迟/异常"),
+                            .child(crate::i18n::tr("• open_capture      打开并分析 .pcap / .pcapng"))
+                            .child(crate::i18n::tr("• list_flows        列出并筛选会话链"))
+                            .child(crate::i18n::tr("• get_flow_timeline 获取脱敏阶段时序与断口"))
+                            .child(crate::i18n::tr("• get_packet_layers 获取 L7→L1 分层解析与字节偏移"))
+                            .child(crate::i18n::tr("• get_packet_hex    获取 16 字节对齐 Hex+ASCII"))
+                            .child(crate::i18n::tr("• compare_flows     对比两条会话协议/延迟/异常")),
                     ),
             )
     }
@@ -2656,13 +2657,13 @@ impl WirefinApp {
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("键盘快捷键"),
+                            .child(crate::i18n::tr("键盘快捷键")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(pal.muted)
-                            .child("在输入框聚焦时，单键快捷键会自动暂停以避免误触。"),
+                            .child(crate::i18n::tr("在输入框聚焦时，单键快捷键会自动暂停以避免误触。")),
                     ),
             )
             .child(
@@ -2674,14 +2675,14 @@ impl WirefinApp {
                     .border_1()
                     .border_color(pal.border)
                     .bg(pal.surface)
-                    .child(Self::shortcut_row("/", "聚焦过滤搜索", cx))
-                    .child(Self::shortcut_row("P", "置顶 / 取消置顶当前会话", cx))
-                    .child(Self::shortcut_row("T", "切换深浅色主题", cx))
-                    .child(Self::shortcut_row("A", "显示 / 收起 AI 助手面板", cx))
-                    .child(Self::shortcut_row("⌘, / Ctrl+,", "打开系统设置", cx))
+                    .child(Self::shortcut_row("/", crate::i18n::tr("聚焦过滤搜索"), cx))
+                    .child(Self::shortcut_row("P", crate::i18n::tr("置顶 / 取消置顶当前会话"), cx))
+                    .child(Self::shortcut_row("T", crate::i18n::tr("切换深浅色主题"), cx))
+                    .child(Self::shortcut_row("A", crate::i18n::tr("显示 / 收起 AI 助手面板"), cx))
+                    .child(Self::shortcut_row("⌘, / Ctrl+,", crate::i18n::tr("打开系统设置"), cx))
                     .child(Self::shortcut_row(
                         "Esc",
-                        "关闭菜单 / 弹窗 / 清除 Hex 锁定 / 收起包详情",
+                        crate::i18n::tr("关闭菜单 / 弹窗 / 清除 Hex 锁定 / 收起包详情"),
                         cx,
                     )),
             )
@@ -2744,11 +2745,11 @@ impl WirefinApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("没有匹配的会话"),
+                                .child(crate::i18n::tr("没有匹配的会话")),
                         )
                         .child(
                             div().text_xs().text_color(muted).text_center().child(
-                                "当前筛选条件下无匹配会话，请点击「清除筛选」或切回「全部」。",
+                                crate::i18n::tr("当前筛选条件下无匹配会话，请点击「清除筛选」或切回「全部」。"),
                             ),
                         ),
                 );
@@ -2997,7 +2998,7 @@ impl WirefinApp {
                                     Button::new("flows-load-all")
                                         .ghost()
                                         .small()
-                                        .label("全部")
+                                        .label(crate::i18n::tr("全部"))
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.flows_render_limit = total_visible_flows;
                                             cx.notify();
@@ -3181,7 +3182,7 @@ impl WirefinApp {
                             .when_some(
                                 match &df_status {
                                     DisplayFilterStatus::Expr(_) => {
-                                        Some(("Display Filter 生效".to_string(), pal.green))
+                                        Some((crate::i18n::tr("Display Filter 生效").to_string(), pal.green))
                                     }
                                     DisplayFilterStatus::Invalid(err) => {
                                         Some((err.clone(), pal.red))
@@ -3267,7 +3268,7 @@ impl WirefinApp {
                                     Button::new("clear-filters")
                                         .ghost()
                                         .small()
-                                        .label("清除筛选")
+                                        .label(crate::i18n::tr("清除筛选"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.filter.clear_all();
                                             this.reconcile_selection();
@@ -3282,7 +3283,7 @@ impl WirefinApp {
                                 .flex_wrap()
                                 .gap_1()
                                 .children(only_hosts.into_iter().enumerate().map(|(i, host)| {
-                                    let label = format!("仅 {host} ✕");
+                                    let label = crate::tr_fmt!("仅 {host} ✕", "Only {host} ✕");
                                     Button::new(("only-host", i))
                                         .outline()
                                         .small()
@@ -3295,7 +3296,7 @@ impl WirefinApp {
                                 }))
                                 .children(excluded_hosts.into_iter().enumerate().map(
                                     |(i, host)| {
-                                        let label = format!("恢复 {host}");
+                                        let label = crate::tr_fmt!("恢复 {host}", "Restore {host}");
                                         Button::new(("excl-host", i))
                                             .outline()
                                             .small()
@@ -3354,7 +3355,7 @@ impl WirefinApp {
             return v_flex()
                 .size_full()
                 .bg(bg)
-                .child(Self::panel_header("TIMEFLOW", "阶段时序", cx))
+                .child(Self::panel_header("TIMEFLOW", crate::i18n::tr("阶段时序"), cx))
                 .child(
                     v_flex()
                         .flex_1()
@@ -3366,13 +3367,13 @@ impl WirefinApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("请选择一条会话"),
+                                .child(crate::i18n::tr("请选择一条会话")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("左栏点击会话链即可查看双向时序与中断断口。"),
+                                .child(crate::i18n::tr("左栏点击会话链即可查看双向时序与中断断口。")),
                         ),
                 );
         };
@@ -3557,7 +3558,7 @@ impl WirefinApp {
                                                 .bg(pal.red_bg)
                                                 .text_xs()
                                                 .text_color(err_color)
-                                                .child("✕ 断口"),
+                                                .child(crate::i18n::tr("✕ 断口")),
                                         )
                                     })
                                     .when(st_err_cnt > 0, |el| {
@@ -3871,7 +3872,7 @@ impl WirefinApp {
                                     Button::new(("stage-load-more", sid.0))
                                         .outline()
                                         .small()
-                                        .label("加载更多 (+200)")
+                                        .label(crate::i18n::tr("加载更多 (+200)"))
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             this.timeflow_pkt_limit =
                                                 this.timeflow_pkt_limit.saturating_add(200);
@@ -3882,7 +3883,7 @@ impl WirefinApp {
                                     Button::new(("stage-load-all", sid.0))
                                         .ghost()
                                         .small()
-                                        .label("显示全部")
+                                        .label(crate::i18n::tr("显示全部"))
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.timeflow_pkt_limit = total_in_stage;
                                             cx.notify();
@@ -4281,7 +4282,7 @@ impl WirefinApp {
         let focus_range = active_focus.map(|f| f.range);
         let focus_label = active_focus
             .map(|f| f.label.clone())
-            .unwrap_or_else(|| format!("Hex ({} B) · 点击字段或字节联动高亮", pkt.raw_bytes.len()));
+            .unwrap_or_else(|| crate::tr_fmt!("Hex ({} B) · 点击字段或字节联动高亮", "Hex ({} B) · Click field or byte to highlight", pkt.raw_bytes.len()));
         let focus_offset_text = focus_range
             .map(|r| format!("0x{:02x}..0x{:02x}", r.start, r.end))
             .unwrap_or_default();
@@ -4302,7 +4303,7 @@ impl WirefinApp {
         {
             let dec_text = format_decrypted_text(plain_bytes, 4096);
             let dec_copy = dec_text.clone();
-            let dec_title = format!("已解密载荷 · {} ({} B)", dec.cipher_name, plain_bytes.len());
+            let dec_title = crate::tr_fmt!("已解密载荷 · {} ({} B)", "Decrypted Payload · {} ({} B)", dec.cipher_name, plain_bytes.len());
             tree = tree.child(
                 v_flex()
                     .px_3()
@@ -4343,11 +4344,11 @@ impl WirefinApp {
                                                     dec_copy.clone(),
                                                 ),
                                             );
-                                            this.update_status = "已复制解密载荷文本".to_string();
+                                            this.update_status = crate::i18n::tr("已复制解密载荷文本").to_string();
                                             cx.notify();
                                         }),
                                     )
-                                    .child("复制"),
+                                    .child(crate::i18n::tr("复制")),
                             ),
                     )
                     .child(
@@ -4383,9 +4384,9 @@ impl WirefinApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(a_fg)
                             .child(if is_err {
-                                "⚠ 异常报文"
+                                crate::i18n::tr("⚠ 异常报文")
                             } else {
-                                "△ 告警报文"
+                                crate::i18n::tr("△ 告警报文")
                             }),
                     )
                     .child(
@@ -4406,10 +4407,10 @@ impl WirefinApp {
             "{} {}",
             pkt.direction.glyph(),
             match pkt.direction {
-                Direction::Outbound => "出站 (Client → Server)",
-                Direction::Inbound => "入站 (Server → Client)",
-                Direction::Retransmission => "重传 (Retransmission)",
-                Direction::Error => "异常 (Error / RST)",
+                Direction::Outbound => crate::i18n::tr("出站 (Client → Server)"),
+                Direction::Inbound => crate::i18n::tr("入站 (Server → Client)"),
+                Direction::Retransmission => crate::i18n::tr("重传 (Retransmission)"),
+                Direction::Error => crate::i18n::tr("异常 (Error / RST)"),
             }
         );
         let dir_color = match pkt.direction {
@@ -4426,7 +4427,7 @@ impl WirefinApp {
         );
         let rel_ts_text = format!("+{}", format_duration_ns(pkt.rel_ns));
         let delta_ts_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
-        let len_text = format!("{} B / 捕获 {} B", pkt.wire_len, pkt.raw_bytes.len());
+        let len_text = crate::tr_fmt!("{} B / 捕获 {} B", "{} B / captured {} B", pkt.wire_len, pkt.raw_bytes.len());
         let flow_ctx_info = self.current_flow().map(|f| {
             let proc_str = f
                 .process
@@ -4457,7 +4458,7 @@ impl WirefinApp {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pal.fg)
-                                .child(SharedString::from(format!("Frame #{} 概览", pkt.frame_no))),
+                                .child(SharedString::from(crate::tr_fmt!("Frame #{} 概览", "Frame #{} Overview", pkt.frame_no))),
                         )
                         .child(
                             div()
@@ -4485,7 +4486,7 @@ impl WirefinApp {
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("会话"),
+                                    .child(crate::i18n::tr("会话")),
                             )
                             .child(
                                 div()
@@ -4509,7 +4510,7 @@ impl WirefinApp {
                                         .flex_shrink_0()
                                         .text_xs()
                                         .text_color(muted)
-                                        .child("进程"),
+                                        .child(crate::i18n::tr("进程")),
                                 )
                                 .child(
                                     div()
@@ -4534,7 +4535,7 @@ impl WirefinApp {
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("时间"),
+                                .child(crate::i18n::tr("时间")),
                         )
                         .child(
                             div()
@@ -4559,7 +4560,7 @@ impl WirefinApp {
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("长度"),
+                                .child(crate::i18n::tr("长度")),
                         )
                         .child(
                             div()
@@ -4808,14 +4809,14 @@ impl WirefinApp {
                                                         match copy_text_to_clipboard(&copy_val) {
                                                             Ok(()) => {
                                                                 this.update_status =
-                                                                    "已复制字段完整值".to_string()
+                                                                    crate::i18n::tr("已复制字段完整值").to_string()
                                                             }
                                                             Err(e) => this.update_status = e,
                                                         }
                                                         cx.notify();
                                                     },
                                                 ))
-                                                .child("复制"),
+                                                .child(crate::i18n::tr("复制")),
                                         ),
                                 )
                                 .child(
@@ -4934,7 +4935,7 @@ impl WirefinApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(muted)
-                            .child("载荷预览 (Payload Preview)"),
+                            .child(crate::i18n::tr("载荷预览 (Payload Preview)")),
                     )
                     .child(
                         div()
@@ -5084,8 +5085,8 @@ impl WirefinApp {
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.update_status = match copy_text_to_clipboard(&cmd)
                                             {
-                                                Ok(()) => format!("已复制 #{pkt_no} cURL"),
-                                                Err(err) => format!("复制失败：{err}"),
+                                                Ok(()) => crate::tr_fmt!("已复制 #{pkt_no} cURL", "Copied #{pkt_no} cURL"),
+                                                Err(err) => crate::tr_fmt!("复制失败：{err}", "Copy failed: {err}"),
                                             };
                                             cx.notify();
                                         })),
@@ -5099,8 +5100,8 @@ impl WirefinApp {
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.update_status = match copy_text_to_clipboard(&raw_hex)
                                         {
-                                            Ok(()) => format!("已复制 #{pkt_no} Raw Hex"),
-                                            Err(err) => format!("复制失败：{err}"),
+                                            Ok(()) => crate::tr_fmt!("已复制 #{pkt_no} Raw Hex", "Copied #{pkt_no} Raw Hex"),
+                                            Err(err) => crate::tr_fmt!("复制失败：{err}", "Copy failed: {err}"),
                                         };
                                         cx.notify();
                                     })),
@@ -5196,7 +5197,7 @@ impl WirefinApp {
                 .iter()
                 .find(|a| a.enabled)
                 .map(|a| a.display_name.clone())
-                .unwrap_or_else(|| "CLI 未启用".to_string())
+                .unwrap_or_else(|| crate::i18n::tr("CLI 未启用").to_string())
         } else if let Some((_, ref model)) = self.ai_settings.default_reply_model {
             model.clone()
         } else {
@@ -5204,16 +5205,16 @@ impl WirefinApp {
                 .resolved_selected_provider_id()
                 .and_then(|id| self.ai_settings.providers.iter().find(|p| p.id == id))
                 .and_then(|p| p.models.first().cloned())
-                .unwrap_or_else(|| "未设模型".to_string())
+                .unwrap_or_else(|| crate::i18n::tr("未设模型").to_string())
         };
 
         let target_label = match self.ai_scope {
             AiContextScope::Current => self
                 .current_flow()
                 .map(|f| format!("#{} {}", f.id.0, f.service_name))
-                .unwrap_or_else(|| "未选中会话".to_string()),
-            AiContextScope::Attached => format!("置顶 {} 条会话", self.pinned_flows.len()),
-            AiContextScope::AllFlows => format!("全部 {} 条会话", self.flows.len().min(12)),
+                .unwrap_or_else(|| crate::i18n::tr("未选中会话").to_string()),
+            AiContextScope::Attached => crate::tr_fmt!("置顶 {} 条会话", "{} pinned flows", self.pinned_flows.len()),
+            AiContextScope::AllFlows => crate::tr_fmt!("全部 {} 条会话", "All {} flows", self.flows.len().min(12)),
         };
 
         let target_detail = match self.ai_scope {
@@ -5227,9 +5228,9 @@ impl WirefinApp {
                         f.packet_count()
                     )
                 })
-                .unwrap_or_else(|| "左栏点击任意会话即可自动绑定上下文".to_string()),
-            AiContextScope::Attached => "包含所有标星置顶的会话摘要".to_string(),
-            AiContextScope::AllFlows => "包含当前列表前 12 条会话摘要".to_string(),
+                .unwrap_or_else(|| crate::i18n::tr("左栏点击任意会话即可自动绑定上下文").to_string()),
+            AiContextScope::Attached => crate::i18n::tr("包含所有标星置顶的会话摘要").to_string(),
+            AiContextScope::AllFlows => crate::i18n::tr("包含当前列表前 12 条会话摘要").to_string(),
         };
 
         let digest_for_send = match self.ai_scope {
@@ -5254,7 +5255,7 @@ impl WirefinApp {
         };
 
         let digest_preview = if digest_for_send.is_empty() {
-            "暂无会话上下文，请先在左栏选择或置顶会话。".to_string()
+            crate::i18n::tr("暂无会话上下文，请先在左栏选择或置顶会话。").to_string()
         } else {
             digest_for_send.clone()
         };
@@ -5290,23 +5291,23 @@ impl WirefinApp {
         let quick_prompts: [(&'static str, &'static str, &'static str); 4] = [
             (
                 "qp-root",
-                "诊断根因",
-                "分析当前会话是否存在异常或中断，给出最可能的根因和验证步骤。",
+                crate::i18n::tr("诊断根因"),
+                crate::i18n::tr("分析当前会话是否存在异常或中断，给出最可能的根因和验证步骤。"),
             ),
             (
                 "qp-lat",
-                "分析耗时",
-                "拆解当前会话各阶段耗时，找出延迟瓶颈并给出优化建议。",
+                crate::i18n::tr("分析耗时"),
+                crate::i18n::tr("拆解当前会话各阶段耗时，找出延迟瓶颈并给出优化建议。"),
             ),
             (
                 "qp-sec",
-                "安全检查",
-                "检查当前会话的协议、加密状态与异常行为，指出潜在安全或配置风险。",
+                crate::i18n::tr("安全检查"),
+                crate::i18n::tr("检查当前会话的协议、加密状态与异常行为，指出潜在安全或配置风险。"),
             ),
             (
                 "qp-sum",
-                "交互总结",
-                "用 3-5 条要点简明总结这次网络交互的完整过程和结果。",
+                crate::i18n::tr("交互总结"),
+                crate::i18n::tr("用 3-5 条要点简明总结这次网络交互的完整过程和结果。"),
             ),
         ];
 
@@ -5348,9 +5349,9 @@ impl WirefinApp {
             "▸"
         };
         let redact_tag = if self.ai_settings.redaction_enabled {
-            "已脱敏"
+            crate::i18n::tr("已脱敏")
         } else {
-            "未脱敏"
+            crate::i18n::tr("未脱敏")
         };
         chat_stream = chat_stream.child(
             v_flex()
@@ -5383,7 +5384,7 @@ impl WirefinApp {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(pal.fg)
-                                        .child("↳ 读取会话摘要"),
+                                        .child(crate::i18n::tr("↳ 读取会话摘要")),
                                 ),
                         )
                         .child(
@@ -5460,7 +5461,7 @@ impl WirefinApp {
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.muted)
-                            .child("快速开始"),
+                            .child(crate::i18n::tr("快速开始")),
                     )
                     .child(quick_row),
             );
@@ -5522,14 +5523,14 @@ impl WirefinApp {
                                                             match copy_text_to_clipboard(&copy_body)
                                                             {
                                                                 Ok(()) => {
-                                                                    "已复制 AI 回复".to_string()
+                                                                    crate::i18n::tr("已复制 AI 回复").to_string()
                                                                 }
-                                                                Err(e) => format!("复制失败：{e}"),
+                                                                Err(e) => crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
                                                             };
                                                         cx.notify();
                                                     },
                                                 ))
-                                                .child("复制"),
+                                                .child(crate::i18n::tr("复制")),
                                         ),
                                 )
                                 .child(
@@ -5579,7 +5580,7 @@ impl WirefinApp {
                                                     };
                                                     this.open_settings(window, cx);
                                                 }))
-                                                .child("去配置"),
+                                                .child(crate::i18n::tr("去配置")),
                                         ),
                                 )
                                 .child(
@@ -5609,7 +5610,7 @@ impl WirefinApp {
                         div()
                             .text_xs()
                             .text_color(pal.violet)
-                            .child("正在分析会话，回复将自动显示…"),
+                            .child(crate::i18n::tr("正在分析会话，回复将自动显示…")),
                     ),
             );
         }
@@ -5636,7 +5637,7 @@ impl WirefinApp {
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
-                                    .child("AI 助手"),
+                                    .child(crate::i18n::tr("AI 助手")),
                             ),
                     )
                     .child(
@@ -5746,21 +5747,21 @@ impl WirefinApp {
                                     .gap(px(2.))
                                     .child(scope_chip(
                                         "ai-scope-cur",
-                                        "当前",
+                                        crate::i18n::tr("当前"),
                                         AiContextScope::Current,
                                         self.ai_scope == AiContextScope::Current,
                                         cx,
                                     ))
                                     .child(scope_chip(
                                         "ai-scope-att",
-                                        "置顶",
+                                        crate::i18n::tr("置顶"),
                                         AiContextScope::Attached,
                                         self.ai_scope == AiContextScope::Attached,
                                         cx,
                                     ))
                                     .child(scope_chip(
                                         "ai-scope-all",
-                                        "全部",
+                                        crate::i18n::tr("全部"),
                                         AiContextScope::AllFlows,
                                         self.ai_scope == AiContextScope::AllFlows,
                                         cx,
@@ -5877,7 +5878,7 @@ impl WirefinApp {
                                                 );
                                                 this.ai_prompt_input = cx.new(|cx| {
                                                     InputState::new(window, cx).placeholder(
-                                                        "输入排障问题，或点上方快捷诊断…",
+                                                        crate::i18n::tr("输入排障问题，或点上方快捷诊断…"),
                                                     )
                                                 });
                                             }))
@@ -5953,10 +5954,10 @@ impl WirefinApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.fg)
-                                            .child("AI 模型配置"),
+                                            .child(crate::i18n::tr("AI 模型配置")),
                                     )
                                     .child(div().text_xs().text_color(muted).child(
-                                        "管理直连 HTTP 大模型 Provider 与本地外部 Agent CLI",
+                                        crate::i18n::tr("管理直连 HTTP 大模型 Provider 与本地外部 Agent CLI"),
                                     )),
                             )
                             .child(
@@ -5988,7 +5989,7 @@ impl WirefinApp {
                                                 this.ai_settings_subtab = "providers";
                                                 cx.notify();
                                             }))
-                                            .child("HTTP 模型"),
+                                            .child(crate::i18n::tr("HTTP 模型")),
                                     )
                                     .child(
                                         div()
@@ -6031,7 +6032,7 @@ impl WirefinApp {
                                 Button::new("prov-add-custom")
                                     .outline()
                                     .small()
-                                    .label("+ 新增")
+                                    .label(crate::i18n::tr("+ 新增"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         let n = this.ai_custom_counter;
                                         this.ai_custom_counter += 1;
@@ -6045,7 +6046,7 @@ impl WirefinApp {
                                         this.ai_settings.providers.push(prov);
                                         this.ai_settings.inspect_provider(&id);
                                         this.settings_status =
-                                            Some(format!("已新增 Custom #{n}（已保存）"));
+                                            Some(crate::tr_fmt!("已新增 Custom #{n}（已保存）", "Added Custom #{n} (saved)"));
                                         this.persist_ai_settings();
                                         cx.notify();
                                     })),
@@ -6054,7 +6055,7 @@ impl WirefinApp {
                     for prov in &self.ai_settings.providers {
                         let pid = prov.id.clone();
                         let is_sel = resolved_id.as_deref() == Some(prov.id.as_str());
-                        let state_tag = if prov.enabled { "" } else { "（禁用）" };
+                        let state_tag = if prov.enabled { "" } else { crate::i18n::tr("（禁用）") };
                         master = master.child(
                             div()
                                 .id(SharedString::from(format!("prov-item-{}", prov.id)))
@@ -6145,7 +6146,7 @@ impl WirefinApp {
                         let env_key = prov
                             .api_key_env
                             .as_deref()
-                            .unwrap_or("无需 API Key（本地）");
+                            .unwrap_or(crate::i18n::tr("无需 API Key（本地）"));
                         let prov_id_actions = prov.id.clone();
                         let prov_id_del = prov.id.clone();
                         let prov_id_save = prov.id.clone();
@@ -6216,7 +6217,7 @@ impl WirefinApp {
                                                     this.ai_settings.default_reply_model = None;
                                                 }
                                                 this.settings_status =
-                                                    Some(format!("已移除模型 {m_rm}（已保存）"));
+                                                    Some(crate::tr_fmt!("已移除模型 {m_rm}（已保存）", "Removed model {m_rm} (saved)"));
                                                 this.persist_ai_settings();
                                                 cx.notify();
                                             }))
@@ -6243,9 +6244,9 @@ impl WirefinApp {
                                                     .ghost()
                                                     .small()
                                                     .label(if prov_enabled {
-                                                        "禁用"
+                                                        crate::i18n::tr("禁用")
                                                     } else {
-                                                        "启用"
+                                                        crate::i18n::tr("启用")
                                                     })
                                                     .on_click(cx.listener(
                                                         move |this, _, _window, cx| {
@@ -6258,9 +6259,9 @@ impl WirefinApp {
                                                                 p.enabled = !p.enabled;
                                                                 this.settings_status = Some(
                                                                     if p.enabled {
-                                                                        "已启用该 Provider"
+                                                                        crate::i18n::tr("已启用该 Provider")
                                                                     } else {
-                                                                        "已禁用该 Provider"
+                                                                        crate::i18n::tr("已禁用该 Provider")
                                                                     }
                                                                     .to_string(),
                                                                 );
@@ -6274,13 +6275,13 @@ impl WirefinApp {
                                                 Button::new("prov-delete")
                                                     .ghost()
                                                     .small()
-                                                    .label("删除")
+                                                    .label(crate::i18n::tr("删除"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _window, cx| {
                                                             this.ai_settings
                                                                 .remove_provider(&prov_id_del);
                                                             this.settings_status = Some(
-                                                                "已删除 Provider（已保存）".to_string(),
+                                                                crate::i18n::tr("已删除 Provider（已保存）").to_string(),
                                                             );
                                                             this.persist_ai_settings();
                                                             cx.notify();
@@ -6289,13 +6290,14 @@ impl WirefinApp {
                                             ),
                                     ),
                             )
-                            .child(div().text_xs().text_color(muted).child("API 协议"))
+                            .child(div().text_xs().text_color(muted).child(crate::i18n::tr("API 协议")))
                             .child(proto_row)
                             .child(div().h(px(1.)).w_full().bg(border))
                             .child(
                                 h_flex()
+                                    .gap_3()
                                     .justify_between()
-                                    .child(div().text_xs().text_color(muted).child("Endpoint"))
+                                    .child(div().flex_shrink_0().text_xs().text_color(muted).child("Endpoint"))
                                     .child(
                                         div()
                                             .font_family(mono.clone())
@@ -6308,7 +6310,7 @@ impl WirefinApp {
                             .child(
                                 h_flex()
                                     .justify_between()
-                                    .child(div().text_xs().text_color(muted).child("凭证环境变量"))
+                                    .child(div().text_xs().text_color(muted).child(crate::i18n::tr("凭证环境变量")))
                                     .child(
                                         div()
                                             .font_family(mono.clone())
@@ -6325,7 +6327,7 @@ impl WirefinApp {
                                         Button::new("prov-save-fields")
                                             .outline()
                                             .small()
-                                            .label("保存修改")
+                                            .label(crate::i18n::tr("保存修改"))
                                             .on_click(cx.listener(move |this, _, _window, cx| {
                                                 let ep_val =
                                                     this.ai_endpoint_input.read(cx).value().to_string();
@@ -6344,7 +6346,7 @@ impl WirefinApp {
                                                             p.endpoint = parsed;
                                                         } else {
                                                             this.settings_status = Some(
-                                                                "Endpoint 格式无效，请填写 host/path"
+                                                                crate::i18n::tr("Endpoint 格式无效，请填写 host/path")
                                                                     .to_string(),
                                                             );
                                                             cx.notify();
@@ -6356,7 +6358,7 @@ impl WirefinApp {
                                                             Some(env_val.trim().to_string());
                                                     }
                                                     this.settings_status = Some(
-                                                        "已更新 Provider 配置（已保存）".to_string(),
+                                                        crate::i18n::tr("已更新 Provider 配置（已保存）").to_string(),
                                                     );
                                                 }
                                                 this.persist_ai_settings();
@@ -6369,7 +6371,7 @@ impl WirefinApp {
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("已配置模型（点击设默认 ★，点 ✕ 移除）"),
+                                    .child(crate::i18n::tr("已配置模型（点击设默认 ★，点 ✕ 移除）")),
                             )
                             .child(model_pills)
                             .child(
@@ -6384,7 +6386,7 @@ impl WirefinApp {
                                         Button::new("prov-add-model")
                                             .outline()
                                             .small()
-                                            .label("添加模型")
+                                            .label(crate::i18n::tr("添加模型"))
                                             .on_click(cx.listener(move |this, _, _window, cx| {
                                                 let model_val = this
                                                     .ai_model_input
@@ -6426,7 +6428,7 @@ impl WirefinApp {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("暂无 Provider，点击左侧「+ 新增」创建。"),
+                                .child(crate::i18n::tr("暂无 Provider，点击左侧「+ 新增」创建。")),
                         );
                     }
 
@@ -6437,7 +6439,7 @@ impl WirefinApp {
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("独立外部 CLI Agent 区（与直连 HTTP LLM Provider 分离管理）"),
+                            .child(crate::i18n::tr("独立外部 CLI Agent 区（与直连 HTTP LLM Provider 分离管理）")),
                     );
                     for (ai, agent) in self.ai_settings.cli_agents.iter().enumerate() {
                         let aid_toggle = agent.id.clone();
@@ -6469,7 +6471,7 @@ impl WirefinApp {
                                                 .child(SharedString::from(format!(
                                                     "{}{}",
                                                     agent.display_name,
-                                                    if enabled { "" } else { "（禁用）" }
+                                                    if enabled { "" } else { crate::i18n::tr("（禁用）") }
                                                 ))),
                                         )
                                         .child(
@@ -6503,7 +6505,7 @@ impl WirefinApp {
                                                 Button::new(("cli-reset-model", ai))
                                                     .ghost()
                                                     .small()
-                                                    .label("重置默认")
+                                                    .label(crate::i18n::tr("重置默认"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _window, cx| {
                                                             if let Some(a) = this
@@ -6524,7 +6526,7 @@ impl WirefinApp {
                                             Button::new(("cli-toggle", ai))
                                                 .outline()
                                                 .small()
-                                                .label(if enabled { "禁用" } else { "启用" })
+                                                .label(if enabled { crate::i18n::tr("禁用") } else { crate::i18n::tr("启用") })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
                                                         if let Some(a) = this
@@ -6754,13 +6756,13 @@ impl WirefinApp {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("导出路径"),
+                            .child(crate::i18n::tr("导出路径")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child("设置导出 .pcapng 会话流时的默认保存目录（留空或相对路径将基于当前工作目录）。"),
+                            .child(crate::i18n::tr("设置导出 .pcapng 会话流时的默认保存目录（留空或相对路径将基于当前工作目录）。")),
                     )
                     .child(
                         v_flex()
@@ -6778,7 +6780,7 @@ impl WirefinApp {
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .child("当前导出目录"),
+                                            .child(crate::i18n::tr("当前导出目录")),
                                     )
                                     .child(
                                         div()
@@ -6800,7 +6802,7 @@ impl WirefinApp {
                                         Button::new("export-dir-save")
                                             .primary()
                                             .small()
-                                            .label("保存路径")
+                                            .label(crate::i18n::tr("保存路径"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let val = this
                                                     .export_dir_input
@@ -6810,15 +6812,15 @@ impl WirefinApp {
                                                     .to_string();
                                                 if val.is_empty() {
                                                     this.settings_status =
-                                                        Some("请输入有效的目录路径，或点击「选择文件夹…」"
+                                                        Some(crate::i18n::tr("请输入有效的目录路径，或点击「选择文件夹…」")
                                                             .to_string());
                                                 } else {
                                                     this.export_dir = val.clone();
                                                     this.settings_status =
-                                                        Some(format!("已更新默认导出目录：{val}"));
+                                                        Some(crate::tr_fmt!("已更新默认导出目录：{val}", "Updated default export dir: {val}"));
                                                     this.export_dir_input = cx.new(|cx| {
                                                         InputState::new(window, cx)
-                                                            .placeholder("例如 ~/Downloads/wirefin")
+                                                            .placeholder(crate::i18n::tr("例如 ~/Downloads/wirefin"))
                                                     });
                                                 }
                                                 cx.notify();
@@ -6828,7 +6830,7 @@ impl WirefinApp {
                                         Button::new("export-dir-pick")
                                             .outline()
                                             .small()
-                                            .label("选择文件夹…")
+                                            .label(crate::i18n::tr("选择文件夹…"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 match pick_export_dir_native() {
                                                     Ok(Some(dir)) => {
@@ -6848,7 +6850,7 @@ impl WirefinApp {
                                                     Ok(None) => {}
                                                     Err(err) => {
                                                         this.settings_status =
-                                                            Some(format!("选择目录失败：{err}"));
+                                                            Some(crate::tr_fmt!("选择目录失败：{err}", "Folder picker failed: {err}"));
                                                     }
                                                 }
                                                 cx.notify();
@@ -6858,11 +6860,11 @@ impl WirefinApp {
                                         Button::new("export-dir-reset")
                                             .ghost()
                                             .small()
-                                            .label("恢复默认")
+                                            .label(crate::i18n::tr("恢复默认"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.export_dir = "pcapng".to_string();
                                                 this.settings_status =
-                                                    Some("已恢复默认导出目录：pcapng".to_string());
+                                                    Some(crate::i18n::tr("已恢复默认导出目录：pcapng").to_string());
                                                 cx.notify();
                                             })),
                                     ),
@@ -6884,7 +6886,7 @@ impl WirefinApp {
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child("更新"),
+                            .child(crate::i18n::tr("更新")),
                     )
                     .child(
                         v_flex()
@@ -6905,14 +6907,14 @@ impl WirefinApp {
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("会话链优先的网络抓包与排障工具（Apache-2.0）"),
+                                    .child(crate::i18n::tr("会话链优先的网络抓包与排障工具（Apache-2.0）")),
                             )
                             .child(
                                 div()
                                     .font_family(mono.clone())
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("后端：macOS libpcap + libproc · MCP stdio"),
+                                    .child(crate::i18n::tr("后端：macOS libpcap + libproc · MCP stdio")),
                             ),
                     )
                     .child(
@@ -6931,7 +6933,7 @@ impl WirefinApp {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
-                                            .child("软件更新"),
+                                            .child(crate::i18n::tr("软件更新")),
                                     )
                                     .child(
                                         div()
@@ -6947,10 +6949,10 @@ impl WirefinApp {
                                         Button::new("update-check-btn")
                                             .outline()
                                             .small()
-                                            .label("检查更新")
+                                            .label(crate::i18n::tr("检查更新"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.update_status =
-                                                    "检查完成：当前已是最新版本 v0.1.0".to_string();
+                                                    crate::i18n::tr("检查完成：当前已是最新版本 v0.1.0").to_string();
                                                 cx.notify();
                                             })),
                                     )
@@ -6958,9 +6960,9 @@ impl WirefinApp {
                                         Button::new("update-restart-btn")
                                             .ghost()
                                             .small()
-                                            .label("↻ 重启更新")
+                                            .label(crate::i18n::tr("↻ 重启更新"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.update_status = "暂无待安装更新包".to_string();
+                                                this.update_status = crate::i18n::tr("暂无待安装更新包").to_string();
                                                 cx.notify();
                                             })),
                                     ),
@@ -7108,13 +7110,13 @@ impl WirefinApp {
             let is_active = iface.is_active();
             let is_sel = self.selected_iface == iface.name;
             let badge = if is_active {
-                "激活"
+                crate::i18n::tr("激活")
             } else if iface.is_loopback {
-                "回环"
+                crate::i18n::tr("回环")
             } else if iface.is_up && iface.is_running {
-                "无 IP"
+                crate::i18n::tr("无 IP")
             } else {
-                "未激活"
+                crate::i18n::tr("未激活")
             };
 
             list = list.child(
@@ -7203,17 +7205,17 @@ impl WirefinApp {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child("网卡与抓包权限"),
+                                            .child(crate::i18n::tr("网卡与抓包权限")),
                                     )
                                     .child(div().text_xs().text_color(muted).child(
-                                        SharedString::from(format!("{active_count} 个激活")),
+                                        SharedString::from(crate::tr_fmt!("{active_count} 个激活", "{active_count} active")),
                                     )),
                             )
                             .child(
                                 Button::new("iface-picker-close")
                                     .ghost()
                                     .small()
-                                    .label("关闭")
+                                    .label(crate::i18n::tr("关闭"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.iface_picker_open = false;
                                         cx.notify();
@@ -7242,16 +7244,16 @@ impl WirefinApp {
                                     ))
                                     .child(div().text_xs().text_color(muted).child(
                                         if self.capture_perm.is_ready() {
-                                            "抓包权限已就绪，点击下方网卡立即开始抓包".to_string()
+                                            crate::i18n::tr("抓包权限已就绪，点击下方网卡立即开始抓包").to_string()
                                         } else if self.update_status.contains("ChmodBPF")
-                                            || self.update_status.contains("授权")
+                                            || self.update_status.contains(crate::i18n::tr("授权"))
                                             || self.update_status.contains("BPF")
                                         {
                                             self.update_status.clone()
                                         } else {
                                             self.capture_perm
                                                 .hint()
-                                                .unwrap_or("未检测到 BPF 抓包权限，请先授权后再抓包")
+                                                .unwrap_or(crate::i18n::tr("未检测到 BPF 抓包权限，请先授权后再抓包"))
                                                 .to_string()
                                         },
                                     )),
@@ -7264,7 +7266,7 @@ impl WirefinApp {
                                             Button::new("iface-grant-bpf")
                                                 .primary()
                                                 .small()
-                                                .label("授权 BPF")
+                                                .label(crate::i18n::tr("授权 BPF"))
                                                 .on_click(cx.listener(|this, _, _window, cx| {
                                                     #[cfg(target_os = "macos")]
                                                     {
@@ -7272,9 +7274,9 @@ impl WirefinApp {
                                                             Ok(()) => {
                                                                 this.capture_perm = check_capture_permission();
                                                                 this.update_status = if this.capture_perm.is_ready() {
-                                                                    "BPF 抓包权限已就绪".to_string()
+                                                                    crate::i18n::tr("BPF 抓包权限已就绪").to_string()
                                                                 } else {
-                                                                    "已安装 ChmodBPF；请重启应用/终端（或注销重登）使 access_bpf 组生效".to_string()
+                                                                    crate::i18n::tr("已安装 ChmodBPF；请重启应用/终端（或注销重登）使 access_bpf 组生效").to_string()
                                                                 };
                                                             }
                                                             Err(err) => {
@@ -7290,7 +7292,7 @@ impl WirefinApp {
                                         Button::new("iface-refresh-btn")
                                             .ghost()
                                             .small()
-                                            .label("刷新")
+                                            .label(crate::i18n::tr("刷新"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.capture_perm = check_capture_permission();
                                                 this.capture_ifaces = load_capture_interfaces();
@@ -7316,7 +7318,7 @@ impl WirefinApp {
                                             .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(muted)
-                                            .child("BPF 捕获过滤器（libpcap 语法，开始抓包时生效）"),
+                                            .child(crate::i18n::tr("BPF 捕获过滤器（libpcap 语法，开始抓包时生效）")),
                                     ),
                             )
                             .child(Input::new(&self.bpf_filter_input).small())
@@ -7326,11 +7328,11 @@ impl WirefinApp {
                                     .flex_wrap()
                                     .children(
                                         [
-                                            ("默认", "not port 5353"),
+                                            (crate::i18n::tr("默认"), "not port 5353"),
                                             ("HTTP/S", "tcp port 80 or tcp port 443"),
-                                            ("仅 TCP", "tcp"),
-                                            ("仅 DNS", "port 53"),
-                                            ("清空", ""),
+                                            (crate::i18n::tr("仅 TCP"), "tcp"),
+                                            (crate::i18n::tr("仅 DNS"), "port 53"),
+                                            (crate::i18n::tr("清空"), ""),
                                         ]
                                         .into_iter()
                                         .map(|(lbl, expr)| {
@@ -7435,10 +7437,10 @@ impl WirefinApp {
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(pal.fg)
-                                .child("未检测到异常项"),
+                                .child(crate::i18n::tr("未检测到异常项")),
                         )
                         .child(div().text_xs().text_color(pal.muted).child(
-                            "当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。",
+                            crate::i18n::tr("当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。"),
                         )),
                 );
         } else {
@@ -7567,7 +7569,7 @@ impl WirefinApp {
                         .text_center()
                         .text_xs()
                         .text_color(pal.muted)
-                        .child("仅展示前 200 条异常项；总数已在上方面板汇总"),
+                        .child(crate::i18n::tr("仅展示前 200 条异常项；总数已在上方面板汇总")),
                 );
             }
         }
@@ -7619,7 +7621,7 @@ impl WirefinApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.fg)
-                                            .child("Expert Information · 专家信息汇总"),
+                                            .child(crate::i18n::tr("Expert Information · 专家信息汇总")),
                                     )
                                     .child(
                                         div()
@@ -7665,28 +7667,28 @@ impl WirefinApp {
                             .bg(pal.workspace)
                             .child(make_tab(
                                 "exp-tab-all",
-                                format!("全部 ({})", summary.total_count()),
+                                crate::tr_fmt!("全部 ({})", "All ({})", summary.total_count()),
                                 None,
                                 pal.primary,
                                 cx,
                             ))
                             .child(make_tab(
                                 "exp-tab-err",
-                                format!("错误 ({})", summary.error_count),
+                                crate::tr_fmt!("错误 ({})", "Errors ({})", summary.error_count),
                                 Some(ExpertSeverity::Error),
                                 pal.red,
                                 cx,
                             ))
                             .child(make_tab(
                                 "exp-tab-warn",
-                                format!("警告 ({})", summary.warn_count),
+                                crate::tr_fmt!("警告 ({})", "Warnings ({})", summary.warn_count),
                                 Some(ExpertSeverity::Warning),
                                 pal.amber,
                                 cx,
                             ))
                             .child(make_tab(
                                 "exp-tab-note",
-                                format!("提示 ({})", summary.note_count),
+                                crate::tr_fmt!("提示 ({})", "Notes ({})", summary.note_count),
                                 Some(ExpertSeverity::Note),
                                 pal.blue,
                                 cx,
@@ -7820,13 +7822,13 @@ impl WirefinApp {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.fg)
-                            .child("暂无统计数据"),
+                            .child(crate::i18n::tr("暂无统计数据")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(pal.muted)
-                            .child("请先打开 .pcapng 文件或开始实时抓包。"),
+                            .child(crate::i18n::tr("请先打开 .pcapng 文件或开始实时抓包。")),
                     ),
             );
         } else if !show_ep {
@@ -7838,17 +7840,17 @@ impl WirefinApp {
                     .gap_2()
                     .text_size(px(11.))
                     .text_color(pal.muted)
-                    .child(div().w(px(90.)).flex_shrink_0().child("协议"))
-                    .child(div().flex_1().min_w_0().child("字节占比"))
-                    .child(div().w(px(64.)).flex_shrink_0().text_right().child("会话"))
-                    .child(div().w(px(72.)).flex_shrink_0().text_right().child("报文"))
-                    .child(div().w(px(86.)).flex_shrink_0().text_right().child("字节"))
+                    .child(div().w(px(90.)).flex_shrink_0().child(crate::i18n::tr("协议")))
+                    .child(div().flex_1().min_w_0().child(crate::i18n::tr("字节占比")))
+                    .child(div().w(px(64.)).flex_shrink_0().text_right().child(crate::i18n::tr("会话")))
+                    .child(div().w(px(72.)).flex_shrink_0().text_right().child(crate::i18n::tr("报文")))
+                    .child(div().w(px(86.)).flex_shrink_0().text_right().child(crate::i18n::tr("字节")))
                     .child(
                         div()
                             .w(px(68.))
                             .flex_shrink_0()
                             .text_right()
-                            .child("异常率"),
+                            .child(crate::i18n::tr("异常率")),
                     ),
             );
             for (idx, proto) in stats.protocols.iter().enumerate() {
@@ -7970,12 +7972,12 @@ impl WirefinApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child("服务端端点（点击按 IP 过滤）"),
+                            .child(crate::i18n::tr("服务端端点（点击按 IP 过滤）")),
                     )
-                    .child(div().w(px(64.)).flex_shrink_0().text_right().child("会话"))
-                    .child(div().w(px(72.)).flex_shrink_0().text_right().child("报文"))
-                    .child(div().w(px(90.)).flex_shrink_0().text_right().child("字节"))
-                    .child(div().w(px(64.)).flex_shrink_0().text_right().child("异常")),
+                    .child(div().w(px(64.)).flex_shrink_0().text_right().child(crate::i18n::tr("会话")))
+                    .child(div().w(px(72.)).flex_shrink_0().text_right().child(crate::i18n::tr("报文")))
+                    .child(div().w(px(90.)).flex_shrink_0().text_right().child(crate::i18n::tr("字节")))
+                    .child(div().w(px(64.)).flex_shrink_0().text_right().child(crate::i18n::tr("异常"))),
             );
             for (idx, ep) in stats.top_endpoints.iter().enumerate() {
                 let ip_filter = format!("ip.addr == {}", ep.ip);
@@ -8111,7 +8113,7 @@ impl WirefinApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.fg)
-                                            .child("Endpoints / Protocol Hierarchy · 统计摘要"),
+                                            .child(crate::i18n::tr("Endpoints / Protocol Hierarchy · 统计摘要")),
                                     )
                                     .child(
                                         div()
@@ -8160,8 +8162,8 @@ impl WirefinApp {
                             .border_b_1()
                             .border_color(pal.border)
                             .bg(pal.workspace)
-                            .child(make_tab("stats-tab-proto", "协议层级 (Protocol Hierarchy)", false, cx))
-                            .child(make_tab("stats-tab-ep", "Top 通信端点 (Endpoints)", true, cx))
+                            .child(make_tab("stats-tab-proto", crate::i18n::tr("协议层级 (Protocol Hierarchy)"), false, cx))
+                            .child(make_tab("stats-tab-ep", crate::i18n::tr("Top 通信端点 (Endpoints)"), true, cx))
                             .child(div().flex_1())
                             .child(
                                 h_flex()
@@ -8267,10 +8269,10 @@ impl WirefinApp {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(kpi("总字节", format_bytes(trend.total_bytes), pal.fg))
+                        .child(kpi(crate::i18n::tr("总字节"), format_bytes(trend.total_bytes), pal.fg))
                         .child(kpi("总报文", format!("{}", trend.total_packets), pal.fg))
                         .child(kpi(
-                            "最大间隔 Δt",
+                            crate::i18n::tr("最大间隔 Δt"),
                             format!("{:.1} ms", trend.max_delta_ms),
                             if trend.max_delta_ms >= 100.0 {
                                 pal.red
@@ -8279,12 +8281,12 @@ impl WirefinApp {
                             },
                         ))
                         .child(kpi(
-                            "平均间隔",
+                            crate::i18n::tr("平均间隔"),
                             format!("{:.1} ms", trend.avg_delta_ms),
                             pal.muted,
                         ))
                         .child(kpi(
-                            "重传 / 异常",
+                            crate::i18n::tr("重传 / 异常"),
                             format!("{} / {}", trend.retrans_count, trend.error_count),
                             if trend.error_count > 0 {
                                 pal.red
@@ -8312,7 +8314,7 @@ impl WirefinApp {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.fg)
-                                        .child("抖动 / 包间隔趋势 (Δt)"),
+                                        .child(crate::i18n::tr("抖动 / 包间隔趋势 (Δt)")),
                                 )
                                 .child(
                                     div()
@@ -8374,7 +8376,7 @@ impl WirefinApp {
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.fg)
-                                        .child("吞吐分布趋势 (Bytes / 时间桶)"),
+                                        .child(crate::i18n::tr("吞吐分布趋势 (Bytes / 时间桶)")),
                                 )
                                 .child(
                                     div()
@@ -8422,12 +8424,12 @@ impl WirefinApp {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(div().text_sm().text_color(pal.fg).child("请先选择一条会话"))
+                .child(div().text_sm().text_color(pal.fg).child(crate::i18n::tr("请先选择一条会话")))
                 .child(
                     div()
                         .text_xs()
                         .text_color(pal.muted)
-                        .child("在左侧 FLOWS 列表点击任意会话后即可查看其延迟与吞吐趋势图。"),
+                        .child(crate::i18n::tr("在左侧 FLOWS 列表点击任意会话后即可查看其延迟与吞吐趋势图。")),
                 )
                 .into_any_element()
         };
@@ -8441,7 +8443,7 @@ impl WirefinApp {
                     f.key.server
                 )
             })
-            .unwrap_or_else(|| "未选中会话".to_string());
+            .unwrap_or_else(|| crate::i18n::tr("未选中会话").to_string());
 
         div()
             .id("tcp-trend-backdrop")
@@ -8491,7 +8493,7 @@ impl WirefinApp {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.fg)
-                                            .child("单流 TCP 趋势图 · 延迟抖动与吞吐"),
+                                            .child(crate::i18n::tr("单流 TCP 趋势图 · 延迟抖动与吞吐")),
                                     )
                                     .child(
                                         div()
@@ -8535,12 +8537,12 @@ impl WirefinApp {
         let target_flow = self.sslkeylog_target_flow;
         let (modal_title, modal_subtitle) = match target_flow {
             Some(fid) => (
-                format!("当前流 #{} 的 TLS 密钥（SSLKEYLOGFILE）", fid.0),
-                "仅覆盖当前会话密钥（支持 TLS 1.3 / 1.2 / RFC 8998 / TLCP SM3·SM4），清空后回退至默认密钥",
+                crate::tr_fmt!("当前流 #{} 的 TLS 密钥（SSLKEYLOGFILE）", "TLS Keys for Flow #{} (SSLKEYLOGFILE)", fid.0),
+                crate::i18n::tr("仅覆盖当前会话密钥（支持 TLS 1.3 / 1.2 / RFC 8998 / TLCP SM3·SM4），清空后回退至默认密钥"),
             ),
             None => (
-                "默认 TLS 密钥（全局回退）".to_string(),
-                "全局回退密钥（支持 TLS 1.3 / 1.2 AES-GCM·ChaCha20-Poly1305 及国密 SM3·SM4）",
+                crate::i18n::tr("默认 TLS 密钥（全局回退）").to_string(),
+                crate::i18n::tr("全局回退密钥（支持 TLS 1.3 / 1.2 AES-GCM·ChaCha20-Poly1305 及国密 SM3·SM4）"),
             ),
         };
         let active_log = match target_flow {
@@ -8561,7 +8563,7 @@ impl WirefinApp {
         } else if let (Some(_), Some(default_log)) = (target_flow, self.sslkeylog.as_ref()) {
             format!("当前流未单独覆盖，回退使用默认密钥：{}", default_log.path)
         } else {
-            "未加载密钥文件；支持标准 NSS SSLKEYLOGFILE 格式".to_string()
+            crate::i18n::tr("未加载密钥文件；支持标准 NSS SSLKEYLOGFILE 格式").to_string()
         };
         let match_hint = if let Some(fid) = target_flow {
             self.flows
@@ -8570,7 +8572,7 @@ impl WirefinApp {
                 .and_then(|flow| {
                     let cr = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
                     let (eff_log, is_override) = self.effective_sslkeylog(fid)?;
-                    let scope = if is_override { "当前流密钥" } else { "默认密钥" };
+                    let scope = if is_override { crate::i18n::tr("当前流密钥") } else { crate::i18n::tr("默认密钥") };
                     if let Some(entries) = eff_log.by_client_random.get(&cr) {
                         let labels = entries
                             .iter()
@@ -8715,7 +8717,7 @@ impl WirefinApp {
                                         Button::new("sslkeylog-browse")
                                             .ghost()
                                             .small()
-                                            .label("选择文件…")
+                                            .label(crate::i18n::tr("选择文件…"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 match pick_sslkeylog_file_native() {
                                                     Ok(Some(path)) => {
@@ -8759,7 +8761,7 @@ impl WirefinApp {
                                         Button::new("sslkeylog-clear")
                                             .ghost()
                                             .small()
-                                            .label("清空")
+                                            .label(crate::i18n::tr("清空"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 match this.sslkeylog_target_flow {
                                                     Some(fid) => {
@@ -8772,7 +8774,7 @@ impl WirefinApp {
                                                     None => {
                                                         this.sslkeylog = None;
                                                         this.sslkeylog_status =
-                                                            "已清空默认 TLS 密钥".to_string();
+                                                            crate::i18n::tr("已清空默认 TLS 密钥").to_string();
                                                     }
                                                 }
                                                 this.sslkeylog_input.update(cx, |inp, cx| {
@@ -8785,7 +8787,7 @@ impl WirefinApp {
                                         Button::new("sslkeylog-load")
                                             .primary()
                                             .small()
-                                            .label("加载密钥")
+                                            .label(crate::i18n::tr("加载密钥"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 let path = this
                                                     .sslkeylog_input
@@ -8874,7 +8876,7 @@ impl WirefinApp {
                             .font_family(mono.clone())
                             .text_xs()
                             .text_color(muted)
-                            .child(SharedString::from(if self.source_label == "就绪" {
+                            .child(SharedString::from(if self.source_label == crate::i18n::tr("就绪") {
                                 self.t("status.ready").to_string()
                             } else {
                                 self.source_label.clone()
@@ -8958,7 +8960,7 @@ impl WirefinApp {
                             .font_family(mono)
                             .text_xs()
                             .text_color(muted)
-                            .child(SharedString::from(if self.update_status == "已是最新 v0.1.0" {
+                            .child(SharedString::from(if self.update_status == crate::i18n::tr("已是最新 v0.1.0") {
                                 self.t("status.up_to_date").to_string()
                             } else {
                                 self.update_status.clone()
@@ -9190,7 +9192,7 @@ impl WirefinApp {
                                                     Ok(None) => {}
                                                     Err(err) => {
                                                         this.update_status =
-                                                            format!("打开文件对话框失败：{err}");
+                                                            crate::tr_fmt!("打开文件对话框失败：{err}", "File dialog failed: {err}");
                                                         cx.notify();
                                                     }
                                                 }
@@ -9469,7 +9471,7 @@ fn proto_badge_colors(proto: AppProto, dark: bool) -> (Hsla, Hsla, Hsla) {
 fn classify_packet_anomaly(pkt: &DecodedPacket) -> Option<(bool, String)> {
     match pkt.direction {
         Direction::Error => Some((true, pkt.summary.clone())),
-        Direction::Retransmission => Some((false, format!("TCP 重传 · {}", pkt.summary))),
+        Direction::Retransmission => Some((false, crate::tr_fmt!("TCP 重传 · {}", "TCP Retransmission · {}", pkt.summary))),
         _ => {
             let lower = pkt.summary.to_ascii_lowercase();
             if lower.contains("rst")
@@ -9504,42 +9506,42 @@ fn classify_field_anomaly(
     let layer_l = layer_title.to_ascii_lowercase();
 
     if name_l.contains("flag") && val_l.contains("rst") {
-        return Some((true, "RST 断开"));
+        return Some((true, crate::i18n::tr("RST 断开")));
     }
     if name_l.contains("status") {
         let code = field_value.trim();
         if code.starts_with('5') {
-            return Some((true, "5xx 错误"));
+            return Some((true, crate::i18n::tr("5xx 错误")));
         }
         if code.starts_with('4') {
-            return Some((true, "4xx 错误"));
+            return Some((true, crate::i18n::tr("4xx 错误")));
         }
     }
     if name_l.contains("alert") || (layer_l.contains("tls") && val_l.contains("alert")) {
-        return Some((true, "TLS 告警"));
+        return Some((true, crate::i18n::tr("TLS 告警")));
     }
     if (name_l.contains("rcode") || name_l.contains("response code"))
         && !val_l.contains("noerror")
         && val_l.trim() != "0"
     {
-        return Some((true, "DNS 错误"));
+        return Some((true, crate::i18n::tr("DNS 错误")));
     }
     if name_l.contains("checksum")
         && (val_l.contains("bad") || val_l.contains("invalid") || val_l.contains("incorrect"))
     {
-        return Some((true, "校验错误"));
+        return Some((true, crate::i18n::tr("校验错误")));
     }
     if name_l.contains("window") && val_l.trim() == "0" {
-        return Some((false, "零窗口"));
+        return Some((false, crate::i18n::tr("零窗口")));
     }
     if val_l.contains("retrans") {
-        return Some((false, "重传"));
+        return Some((false, crate::i18n::tr("重传")));
     }
     if val_l.contains("timeout") || val_l.contains("fatal") || val_l.contains("unreachable") {
-        return Some((true, "异常"));
+        return Some((true, crate::i18n::tr("异常")));
     }
     if direction == Direction::Error && name_l.contains("flag") && val_l.contains("fin") {
-        return Some((true, "异常关闭"));
+        return Some((true, crate::i18n::tr("异常关闭")));
     }
     None
 }
@@ -9572,7 +9574,7 @@ fn pick_capture_file_native() -> Result<Option<String>, String> {
     {
         use std::process::Command;
         let script = r#"try
-POSIX path of (choose file with prompt "选择 .pcap / .pcapng 抓包文件" of type {"pcap", "pcapng", "cap"})
+POSIX path of (choose file with prompt crate::i18n::tr("选择 .pcap / .pcapng 抓包文件") of type {"pcap", "pcapng", "cap"})
 on error number -128
 return ""
 end try"#;
@@ -9593,7 +9595,7 @@ end try"#;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Err("当前平台暂未实现原生文件对话框".to_string())
+        Err(crate::i18n::tr("当前平台暂未实现原生文件对话框").to_string())
     }
 }
 
@@ -9602,7 +9604,7 @@ fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
     {
         use std::process::Command;
         let script = r#"try
-POSIX path of (choose file with prompt "选择 TLS 密钥文件（SSLKEYLOGFILE）")
+POSIX path of (choose file with prompt crate::i18n::tr("选择 TLS 密钥文件（SSLKEYLOGFILE）"))
 on error number -128
 return ""
 end try"#;
@@ -9623,7 +9625,7 @@ end try"#;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Err("当前平台暂未实现原生文件对话框".to_string())
+        Err(crate::i18n::tr("当前平台暂未实现原生文件对话框").to_string())
     }
 }
 
@@ -9632,7 +9634,7 @@ fn pick_export_dir_native() -> Result<Option<String>, String> {
     {
         use std::process::Command;
         let script = r#"try
-POSIX path of (choose folder with prompt "选择默认导出目录")
+POSIX path of (choose folder with prompt crate::i18n::tr("选择默认导出目录"))
 on error number -128
 return ""
 end try"#;
@@ -9653,7 +9655,7 @@ end try"#;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Err("当前平台暂未实现原生目录选择对话框".to_string())
+        Err(crate::i18n::tr("当前平台暂未实现原生目录选择对话框").to_string())
     }
 }
 
@@ -9675,13 +9677,13 @@ fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         if status.success() {
             Ok(())
         } else {
-            Err("pbcopy 退出异常".to_string())
+            Err(crate::i18n::tr("pbcopy 退出异常").to_string())
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = text;
-        Err("当前平台暂未实现剪贴板写入".to_string())
+        Err(crate::i18n::tr("当前平台暂未实现剪贴板写入").to_string())
     }
 }
 

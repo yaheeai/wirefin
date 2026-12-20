@@ -199,14 +199,10 @@ impl FilterExpr {
                     .as_deref()
                     .map(|f| f.to_ascii_uppercase().contains("RST"))
                     .unwrap_or(false)
-                    || flow
-                        .stages
-                        .iter()
-                        .flat_map(|s| s.packets.iter())
-                        .any(|p| {
-                            p.direction == Direction::Error
-                                || p.summary.to_ascii_uppercase().contains("RST")
-                        });
+                    || flow.stages.iter().flat_map(|s| s.packets.iter()).any(|p| {
+                        p.direction == Direction::Error
+                            || p.summary.to_ascii_uppercase().contains("RST")
+                    });
                 has_rst == *want
             }
             Self::TcpSyn(want) => {
@@ -358,7 +354,7 @@ fn split_top_level<'a>(input: &'a str, sep_sym: &str, sep_word: &str) -> Vec<&'a
 fn parse_or(input: &str) -> Result<FilterExpr, String> {
     let parts = split_top_level(input, "||", "or");
     if parts.iter().any(|p| p.is_empty()) {
-        return Err("逻辑运算符 || 两侧不能为空".to_string());
+        return Err(crate::i18n::tr("逻辑运算符 || 两侧不能为空").to_string());
     }
     let mut iter = parts.into_iter();
     let mut expr = parse_and(iter.next().unwrap())?;
@@ -371,7 +367,7 @@ fn parse_or(input: &str) -> Result<FilterExpr, String> {
 fn parse_and(input: &str) -> Result<FilterExpr, String> {
     let parts = split_top_level(input, "&&", "and");
     if parts.iter().any(|p| p.is_empty()) {
-        return Err("逻辑运算符 && 两侧不能为空".to_string());
+        return Err(crate::i18n::tr("逻辑运算符 && 两侧不能为空").to_string());
     }
     let mut iter = parts.into_iter();
     let mut expr = parse_atom(iter.next().unwrap())?;
@@ -416,7 +412,7 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
             .trim_matches('"')
             .to_ascii_lowercase();
         if val.is_empty() {
-            return Err("contains 右侧不能为空".to_string());
+            return Err(crate::i18n::tr("contains 右侧不能为空").to_string());
         }
         return match field {
             "host" | "sni" | "service" | "dns.qry.name" => {
@@ -458,9 +454,7 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
                 CmpOp::Ne => EqOp::Ne,
                 _ => return Err(format!("{field} 仅支持 == / !=")),
             };
-            let ip: IpAddr = val
-                .parse()
-                .map_err(|_| format!("无效 IP 地址：{val}"))?;
+            let ip: IpAddr = val.parse().map_err(|_| format!("无效 IP 地址：{val}"))?;
             let ip_field = match field {
                 "ip.addr" => IpField::Addr,
                 "ip.src" => IpField::Src,
@@ -470,9 +464,7 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
         }
         "port" | "tcp.port" | "tcp.srcport" | "tcp.dstport" | "udp.port" | "udp.srcport"
         | "udp.dstport" => {
-            let port: u16 = val
-                .parse()
-                .map_err(|_| format!("无效端口号：{val}"))?;
+            let port: u16 = val.parse().map_err(|_| format!("无效端口号：{val}"))?;
             let pf = match field {
                 "port" => PortField::Any,
                 "tcp.port" => PortField::TcpAny,
@@ -485,9 +477,7 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
             Ok(FilterExpr::Port(pf, op, port))
         }
         "frame.len" => {
-            let len: u32 = val
-                .parse()
-                .map_err(|_| format!("无效帧长度：{val}"))?;
+            let len: u32 = val.parse().map_err(|_| format!("无效帧长度：{val}"))?;
             Ok(FilterExpr::FrameLen(op, len))
         }
         "http.status" | "http.response.code" => {
