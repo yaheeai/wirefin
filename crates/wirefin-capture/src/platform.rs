@@ -52,12 +52,40 @@ pub fn check_capture_permission() -> PermissionState {
     #[cfg(target_os = "macos")]
     {
         use std::fs::File;
-        match File::open("/dev/bpf0") {
-            Ok(_) => PermissionState::Ready,
-            Err(_) => PermissionState::NeedsBpfAccess {
-                device: "/dev/bpf0".to_string(),
-                install_hint: "需 /dev/bpf 权限，点击「● 抓包」可一键授权".to_string(),
-            },
+        use std::io::ErrorKind;
+        let mut saw_busy = false;
+        let mut saw_perm_denied = false;
+        for idx in 0..16 {
+            let path = format!("/dev/bpf{idx}");
+            match File::open(&path) {
+                Ok(_) => return PermissionState::Ready,
+                Err(err) if err.raw_os_error() == Some(16) => {
+                    // EBUSY means the device exists and permission passed, just in use.
+                    saw_busy = true;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                    saw_perm_denied = true;
+                }
+                Err(_) => {}
+            }
+        }
+        if saw_busy && !saw_perm_denied {
+            return PermissionState::Ready;
+        }
+        let daemon_installed =
+            std::path::Path::new("/Library/LaunchDaemons/com.wirefin.ChmodBPF.plist").exists()
+                || std::path::Path::new("/Library/LaunchDaemons/org.wireshark.ChmodBPF.plist")
+                    .exists();
+        let install_hint = if daemon_installed {
+            "ChmodBPF 已安装，但当前进程尚未获得 access_bpf 组；请重启应用/终端或重新登录后重试"
+                .to_string()
+        } else {
+            "需 /dev/bpf 权限，点击「授权 BPF」可一键授权".to_string()
+        };
+        PermissionState::NeedsBpfAccess {
+            device: "/dev/bpf0".to_string(),
+            install_hint,
         }
     }
     #[cfg(target_os = "windows")]

@@ -429,7 +429,7 @@ impl WirefinApp {
                         self.capture_perm = check_capture_permission();
                         if !self.capture_perm.is_ready() {
                             self.update_status =
-                                "已配置 ChmodBPF；若仍无权限请重新登录系统".to_string();
+                                "已配置 ChmodBPF；请完全退出并重启应用/终端（或注销重登）使新用户组生效".to_string();
                             cx.notify();
                             return;
                         }
@@ -1053,10 +1053,7 @@ impl WirefinApp {
             return div().id("follow-stream-empty");
         };
 
-        let title = format!(
-            "Follow Stream · {} ↔ {}",
-            flow.key.client, flow.key.server
-        );
+        let title = format!("Follow Stream · {} ↔ {}", flow.key.client, flow.key.server);
         let proto = flow.app_proto.label();
 
         const MAX_STREAM_CHUNKS: usize = 120;
@@ -1074,7 +1071,10 @@ impl WirefinApp {
                     }
                     let mut h = format_raw_hex(slice);
                     if pkt.raw_bytes.len() > 256 {
-                        h.push_str(&format!("\n… (截断显示前 256 / 共 {} B)", pkt.raw_bytes.len()));
+                        h.push_str(&format!(
+                            "\n… (截断显示前 256 / 共 {} B)",
+                            pkt.raw_bytes.len()
+                        ));
                     }
                     h
                 } else if let Some(ref preview) = pkt.payload_preview
@@ -1127,7 +1127,11 @@ impl WirefinApp {
             "{proto} · {} 个载荷片段 · 约 {} B{}",
             chunks.len(),
             total_bytes,
-            if truncated { "（已截取前 120 段）" } else { "" }
+            if truncated {
+                "（已截取前 120 段）"
+            } else {
+                ""
+            }
         );
 
         let mut body = v_flex()
@@ -1167,18 +1171,12 @@ impl WirefinApp {
                         hsla(205. / 360., 0.86, 0.55, 0.08),
                         hsla(205. / 360., 0.86, 0.55, 0.28),
                     ),
-                    Direction::Inbound => (
-                        "Server → Client",
-                        pal.green,
-                        pal.green_bg,
-                        pal.green_bd,
-                    ),
-                    Direction::Retransmission => (
-                        "Retransmission",
-                        pal.amber,
-                        pal.amber_bg,
-                        pal.border_strong,
-                    ),
+                    Direction::Inbound => {
+                        ("Server → Client", pal.green, pal.green_bg, pal.green_bd)
+                    }
+                    Direction::Retransmission => {
+                        ("Retransmission", pal.amber, pal.amber_bg, pal.border_strong)
+                    }
                     Direction::Error => ("Error / RST", pal.red, pal.red_bg, pal.red_bd),
                 };
                 body = body.child(
@@ -1296,7 +1294,11 @@ impl WirefinApp {
                                         Button::new("fs-toggle-mode")
                                             .outline()
                                             .small()
-                                            .label(if hex_mode { "切到文本" } else { "切到 Hex" })
+                                            .label(if hex_mode {
+                                                "切到文本"
+                                            } else {
+                                                "切到 Hex"
+                                            })
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.follow_stream_hex = !this.follow_stream_hex;
                                                 cx.notify();
@@ -1307,18 +1309,16 @@ impl WirefinApp {
                                             .outline()
                                             .small()
                                             .label("复制全部")
-                                            .on_click(cx.listener(
-                                                move |this, _, _window, cx| {
-                                                    this.update_status =
-                                                        match copy_text_to_clipboard(&copy_buf) {
-                                                            Ok(()) => {
-                                                                "已复制流内容到剪贴板".to_string()
-                                                            }
-                                                            Err(e) => format!("复制失败：{e}"),
-                                                        };
-                                                    cx.notify();
-                                                },
-                                            )),
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.update_status =
+                                                    match copy_text_to_clipboard(&copy_buf) {
+                                                        Ok(()) => {
+                                                            "已复制流内容到剪贴板".to_string()
+                                                        }
+                                                        Err(e) => format!("复制失败：{e}"),
+                                                    };
+                                                cx.notify();
+                                            })),
                                     )
                                     .child(
                                         Button::new("fs-close")
@@ -3304,27 +3304,27 @@ impl WirefinApp {
                                     .child("追踪流"),
                             )
                             .child(
-                            div()
-                                .id("time-mode")
-                                .h(px(24.))
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(border)
-                                .bg(pal.surface)
-                                .cursor_pointer()
-                                .font_family(mono.clone())
-                                .text_xs()
-                                .text_color(pal.fg)
-                                .hover(|s| s.bg(pal.surface_hover))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.time_mode = next_time_mode(this.time_mode);
-                                    cx.notify();
-                                }))
-                                .child(time_mode_label(self.time_mode)),
-                        ),
+                                div()
+                                    .id("time-mode")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.time_mode = next_time_mode(this.time_mode);
+                                        cx.notify();
+                                    }))
+                                    .child(time_mode_label(self.time_mode)),
+                            ),
                     ),
             )
             .child(
@@ -6252,9 +6252,17 @@ impl WirefinApp {
                                     ))
                                     .child(div().text_xs().text_color(muted).child(
                                         if self.capture_perm.is_ready() {
-                                            "抓包权限已就绪，点击下方网卡立即开始抓包"
+                                            "抓包权限已就绪，点击下方网卡立即开始抓包".to_string()
+                                        } else if self.update_status.contains("ChmodBPF")
+                                            || self.update_status.contains("授权")
+                                            || self.update_status.contains("BPF")
+                                        {
+                                            self.update_status.clone()
                                         } else {
-                                            "未检测到 BPF 抓包权限，请先授权后再抓包"
+                                            self.capture_perm
+                                                .hint()
+                                                .unwrap_or("未检测到 BPF 抓包权限，请先授权后再抓包")
+                                                .to_string()
                                         },
                                     )),
                             )
@@ -6276,7 +6284,7 @@ impl WirefinApp {
                                                                 this.update_status = if this.capture_perm.is_ready() {
                                                                     "BPF 抓包权限已就绪".to_string()
                                                                 } else {
-                                                                    "已安装 ChmodBPF；如仍无权限请重新登录系统".to_string()
+                                                                    "已安装 ChmodBPF；请重启应用/终端（或注销重登）使 access_bpf 组生效".to_string()
                                                                 };
                                                             }
                                                             Err(err) => {
