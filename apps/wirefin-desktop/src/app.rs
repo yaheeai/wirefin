@@ -738,6 +738,137 @@ impl WirefinApp {
         cx.notify();
     }
 
+    fn export_filtered_pcapng(&mut self, cx: &mut Context<Self>) {
+        let visible_flows: Vec<&FlowChain> = self.compute_visible_flows().0;
+        let flow_count = visible_flows.len();
+        if flow_count == 0 {
+            self.update_status = "当前筛选结果为空，无法导出".to_string();
+            cx.notify();
+            return;
+        }
+        let mut raw_packets = Vec::new();
+        for flow in visible_flows {
+            for stage in &flow.stages {
+                for pkt in &stage.packets {
+                    raw_packets.push(RawPacket {
+                        id: pkt.id,
+                        timestamp_ns: pkt.timestamp_ns,
+                        link_type: LinkType::Ethernet,
+                        wire_len: pkt.wire_len,
+                        data: Arc::clone(&pkt.raw_bytes),
+                        process: flow.process.clone(),
+                        iface: Some(self.selected_iface.clone()),
+                    });
+                }
+            }
+        }
+        if raw_packets.is_empty() {
+            self.update_status = "当前筛选结果没有可导出的报文".to_string();
+            cx.notify();
+            return;
+        }
+        raw_packets.sort_by_key(|pkt| pkt.timestamp_ns);
+        let dir = if self.export_dir.trim().is_empty() {
+            "pcapng".to_string()
+        } else {
+            self.export_dir.trim().to_string()
+        };
+        let file_name = format!("{dir}/filtered-{flow_count}flows-{}pkts.pcapng", raw_packets.len());
+        let bytes = write_pcapng(&raw_packets);
+        let res = fs::create_dir_all(&dir).and_then(|()| fs::write(&file_name, bytes));
+        self.update_status = match res {
+            Ok(()) => format!(
+                "已导出筛选结果 {file_name} ({flow_count} flows / {} pkts)",
+                raw_packets.len()
+            ),
+            Err(err) => format!("导出筛选结果失败：{err}"),
+        };
+        cx.notify();
+    }
+
+    fn copy_flow_payload_text(&mut self, flow_id: FlowId, cx: &mut Context<Self>) {
+        let Some(flow) = self.flows.iter().find(|f| f.id == flow_id) else {
+            return;
+        };
+        let mut out = String::new();
+        for stage in &flow.stages {
+            for pkt in &stage.packets {
+                if let Some(txt) = extract_full_l7_text(pkt, 16_384) {
+                    let dir = match pkt.direction {
+                        Direction::Outbound => "C→S",
+                        Direction::Inbound => "S→C",
+                        Direction::Retransmission => "RET",
+                        Direction::Error => "ERR",
+                    };
+                    out.push_str(&format!("[{dir} #{} +{}]
+{txt}
+
+", pkt.frame_no, format_duration_ns(pkt.rel_ns)));
+                    if out.len() >= 120_000 {
+                        break;
+                    }
+                }
+            }
+            if out.len() >= 120_000 {
+                break;
+            }
+        }
+        if out.is_empty() {
+            self.update_status = "当前会话没有可复制的文本载荷".to_string();
+        } else {
+            self.update_status = match copy_text_to_clipboard(&out) {
+                Ok(()) => format!("已复制载荷文本（{} 字符）", out.len()),
+                Err(e) => e,
+            };
+        }
+        cx.notify();
+    }
+
+    fn copy_flow_hex_stream(&mut self, flow_id: FlowId, cx: &mut Context<Self>) {
+        let Some(flow) = self.flows.iter().find(|f| f.id == flow_id) else {
+            return;
+        };
+        let mut out = String::new();
+        for stage in &flow.stages {
+            for pkt in &stage.packets {
+                if pkt.raw_bytes.is_empty() {
+                    continue;
+                }
+                let slice = &pkt.raw_bytes[..pkt.raw_bytes.len().min(512)];
+                let dir = match pkt.direction {
+                    Direction::Outbound => "C→S",
+                    Direction::Inbound => "S→C",
+                    Direction::Retransmission => "RET",
+                    Direction::Error => "ERR",
+                };
+                out.push_str(&format!(
+                    "[{dir} #{} {}B]
+{}
+
+",
+                    pkt.frame_no,
+                    pkt.wire_len,
+                    format_raw_hex(slice)
+                ));
+                if out.len() >= 120_000 {
+                    break;
+                }
+            }
+            if out.len() >= 120_000 {
+                break;
+            }
+        }
+        if out.is_empty() {
+            self.update_status = "当前会话没有可复制的 Hex 数据".to_string();
+        } else {
+            self.update_status = match copy_text_to_clipboard(&out) {
+                Ok(()) => format!("已复制 Hex 流（{} 字符）", out.len()),
+                Err(e) => e,
+            };
+        }
+        cx.notify();
+    }
+
     fn toggle_all_stages(&mut self, cx: &mut Context<Self>) {
         let Some(flow) = self.current_flow() else {
             return;
@@ -1592,6 +1723,29 @@ impl WirefinApp {
                     ))
                     .child(self.menu_sep(cx))
                     .child(self.menu_item(
+                        "fm-copy-payload",
+                        "复制载荷文本 (Copy Payload Text)",
+                        None,
+                        move |this, _, cx| {
+                            if let Some(fid) = cur_flow_id {
+                                this.copy_flow_payload_text(fid, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "fm-copy-hex",
+                        "复制 Hex 流 (Copy Hex Stream)",
+                        None,
+                        move |this, _, cx| {
+                            if let Some(fid) = cur_flow_id {
+                                this.copy_flow_hex_stream(fid, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(cx))
+                    .child(self.menu_item(
                         "fm-export",
                         "导出当前流 (.pcapng)",
                         None,
@@ -1599,6 +1753,15 @@ impl WirefinApp {
                             if let Some(fid) = cur_flow_id {
                                 this.export_flow_pcapng(fid, cx);
                             }
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "fm-export-filtered",
+                        "导出当前筛选结果 (.pcapng)",
+                        None,
+                        |this, _, cx| {
+                            this.export_filtered_pcapng(cx);
                         },
                         cx,
                     ))
