@@ -4,7 +4,9 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use wirefin_core::{FlowChain, FlowFilter, FlowId, SortOrder, TimeDisplayMode};
+use wirefin_core::{
+    AppProto, DecodedPacket, FlowChain, FlowFilter, FlowId, SortOrder, TimeDisplayMode,
+};
 
 /// Formats a packet timestamp according to the active display mode.
 pub fn format_timestamp(
@@ -154,6 +156,48 @@ pub fn ascii_glyph(byte: u8) -> char {
     }
 }
 
+/// Encodes raw packet bytes as a lowercase hex string suitable for clipboard copy.
+#[allow(dead_code)]
+pub fn format_raw_hex(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Builds a best-effort `curl` command when the packet summary represents an HTTP request.
+#[allow(dead_code)]
+pub fn build_curl_command(flow: &FlowChain, pkt: &DecodedPacket) -> Option<String> {
+    if let Some(ref curl) = pkt.curl {
+        return Some(curl.clone());
+    }
+    if !matches!(flow.app_proto, AppProto::Http1 | AppProto::Https) {
+        return None;
+    }
+    let mut parts = pkt.summary.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+    if !matches!(
+        method,
+        "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+    ) || !path.starts_with('/')
+    {
+        return None;
+    }
+    let scheme = if flow.app_proto == AppProto::Https {
+        "https"
+    } else {
+        "http"
+    };
+    let host = if flow.service_name.is_empty() {
+        flow.key.server.ip.to_string()
+    } else {
+        flow.service_name.clone()
+    };
+    Some(format!("curl -i -X {method} '{scheme}://{host}{path}'"))
+}
+
 #[allow(dead_code)]
 fn _cmp_flow_id(a: FlowId, b: FlowId) -> Ordering {
     a.0.cmp(&b.0)
@@ -162,6 +206,10 @@ fn _cmp_flow_id(a: FlowId, b: FlowId) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use wirefin_core::{
+        Direction, Endpoint, FlowKey, PacketId, Severity, TransportProto,
+    };
 
     #[test]
     fn gantt_log_scale_keeps_fast_packets_visible() {
@@ -205,5 +253,52 @@ mod tests {
             TimeDisplayMode::AbsoluteWallClock,
         );
         assert_eq!(wall, "01:02:03.045");
+    }
+
+    #[test]
+    fn formats_raw_hex_and_http_curl() {
+        assert_eq!(format_raw_hex(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
+        let flow = FlowChain {
+            id: FlowId(1),
+            key: FlowKey {
+                proto: TransportProto::Tcp,
+                client: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 12)),
+                    port: 54001,
+                },
+                server: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                    port: 80,
+                },
+            },
+            app_proto: AppProto::Http1,
+            service_name: "api.example.com".to_string(),
+            title: "GET /v1/health".to_string(),
+            process: None,
+            severity: Severity::Ok,
+            flag_text: None,
+            start_ns: 0,
+            end_ns: 1_000_000,
+            stages: Vec::new(),
+            ai_summary: String::new(),
+        };
+        let pkt = DecodedPacket {
+            id: PacketId(1),
+            frame_no: 6,
+            timestamp_ns: 0,
+            rel_ns: 0,
+            delta_prev_ns: 0,
+            direction: Direction::Outbound,
+            summary: "GET /v1/health".to_string(),
+            pair_id: None,
+            wire_len: 64,
+            raw_bytes: vec![0x47, 0x45, 0x54].into(),
+            layers: Vec::new(),
+            payload_preview: None,
+            curl: None,
+        };
+        let cmd = build_curl_command(&flow, &pkt).expect("expected curl command");
+        assert!(cmd.starts_with("curl -i -X GET '"));
+        assert!(cmd.ends_with("api.example.com/v1/health'"));
     }
 }
