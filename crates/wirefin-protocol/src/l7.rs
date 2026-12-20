@@ -301,18 +301,21 @@ impl ProtocolDissector for TlsDissector {
         if !matches!(content_type, 0x15 | 0x16 | 0x17) {
             return None;
         }
-        if p[1] != 0x03 || p[2] > 0x04 {
+        let is_tlcp = (p[1], p[2]) == (0x01, 0x01);
+        if !is_tlcp && (p[1] != 0x03 || p[2] > 0x04) {
             return None;
         }
         let base = ctx.payload_range.start;
         let rec_len = u16::from_be_bytes([p[3], p[4]]) as usize;
         let version = match (p[1], p[2]) {
+            (1, 1) => "TLCP 1.1",
             (3, 1) => "TLS 1.0",
             (3, 2) => "TLS 1.1",
             (3, 3) => "TLS 1.2",
             (3, 4) => "TLS 1.3",
             _ => "TLS",
         };
+        let proto_label = if is_tlcp { "TLCP" } else { "TLS" };
 
         let mut fields = vec![
             FieldSpan {
@@ -369,10 +372,10 @@ impl ProtocolDissector for TlsDissector {
                     }
                     (
                         format!("{version} Alert ({level_name})"),
-                        format!("TLS Alert ({level_name}): {desc} {desc_name}"),
+                        format!("{proto_label} Alert ({level_name}): {desc} {desc_name}"),
                     )
                 } else {
-                    (format!("{version} Alert"), "TLS Alert".to_string())
+                    (format!("{version} Alert"), format!("{proto_label} Alert"))
                 }
             }
             0x16 => {
@@ -382,8 +385,8 @@ impl ProtocolDissector for TlsDissector {
                     Some(1) => {
                         let (sni, alpn) = parse_client_hello(hs, base + 5, &mut fields);
                         let summary = match &sni {
-                            Some(host) => format!("TLS ClientHello (SNI={host})"),
-                            None => "TLS ClientHello".to_string(),
+                            Some(host) => format!("{proto_label} ClientHello (SNI={host})"),
+                            None => format!("{proto_label} ClientHello"),
                         };
                         meta.tls_sni = sni;
                         meta.tls_alpn = alpn;
@@ -394,19 +397,19 @@ impl ProtocolDissector for TlsDissector {
                         (
                             format!("{version} ServerHello"),
                             cipher_summary
-                                .map(|c| format!("TLS ServerHello ({c})"))
-                                .unwrap_or_else(|| "TLS ServerHello".to_string()),
+                                .map(|c| format!("{proto_label} ServerHello ({c})"))
+                                .unwrap_or_else(|| format!("{proto_label} ServerHello")),
                         )
                     }
                     _ => (
                         format!("{version} Handshake"),
-                        "TLS Handshake Message".to_string(),
+                        format!("{proto_label} Handshake Message"),
                     ),
                 }
             }
             0x17 => (
                 format!("{version} Application Data"),
-                format!("TLS Application Data ({rec_len}B)"),
+                format!("{proto_label} Application Data ({rec_len}B)"),
             ),
             _ => unreachable!(),
         };

@@ -764,13 +764,26 @@ impl WirefinApp {
     }
 
     fn capture_status_text(&self) -> String {
+        let prefix = self.t("status.capture_prefix");
         if self.capture_running {
             let count = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
-            format!("抓包: {} 采集中 ({count} pkts)", self.selected_iface)
+            format!(
+                "{prefix}{} {} ({count} pkts)",
+                self.selected_iface,
+                self.t("status.capture_running")
+            )
         } else if self.capture_perm.is_ready() {
-            format!("抓包: {} 就绪", self.selected_iface)
+            format!(
+                "{prefix}{} {}",
+                self.selected_iface,
+                self.t("status.capture_ready")
+            )
         } else {
-            format!("抓包: {} 需权限", self.selected_iface)
+            format!(
+                "{prefix}{} {}",
+                self.selected_iface,
+                self.t("status.capture_perm")
+            )
         }
     }
 
@@ -1103,6 +1116,14 @@ impl WirefinApp {
 
     fn lang(&self) -> UiLang {
         self.app_settings.language.resolve()
+    }
+
+    fn flow_is_tlcp(flow: &FlowChain) -> bool {
+        flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
+            pkt.layers
+                .iter()
+                .any(|l| l.level == LayerLevel::L7 && l.title.starts_with("TLCP"))
+        })
     }
 
     fn t(&self, key: &'static str) -> &'static str {
@@ -1815,7 +1836,7 @@ impl WirefinApp {
                 .shadow_md()
                 .child(self.menu_item(
                     "file-open",
-                    "打开…",
+                    self.t("menu.file.open_pcap"),
                     Some("⌘O"),
                     |this, _, cx| match pick_capture_file_native() {
                         Ok(Some(path)) => this.load_capture_path(&path, cx),
@@ -1829,7 +1850,7 @@ impl WirefinApp {
                 ))
                 .child(self.menu_item(
                     "file-close",
-                    "关闭",
+                    self.t("menu.file.close"),
                     None,
                     |this, _, cx| this.close_capture(cx),
                     cx,
@@ -1838,9 +1859,9 @@ impl WirefinApp {
                 .child(self.menu_item(
                     "file-capture-toggle",
                     if self.capture_running {
-                        "停止抓包"
+                        self.t("menu.file.stop_capture")
                     } else {
-                        "开始抓包"
+                        self.t("menu.file.start_capture")
                     },
                     None,
                     |this, _, cx| this.trigger_live_capture_button(cx),
@@ -1848,7 +1869,7 @@ impl WirefinApp {
                 ))
                 .child(self.menu_item(
                     "file-capture-ifaces",
-                    "选择网卡与权限…",
+                    self.t("menu.file.interfaces"),
                     None,
                     |this, _, cx| {
                         this.capture_perm = check_capture_permission();
@@ -1861,7 +1882,7 @@ impl WirefinApp {
                 .child(self.menu_sep(cx))
                 .child(self.menu_item(
                     "file-export-flow",
-                    "导出当前流 (.pcapng)",
+                    self.t("menu.file.export_flow"),
                     None,
                     move |this, _, cx| {
                         if let Some(fid) = cur_flow_id {
@@ -1872,7 +1893,7 @@ impl WirefinApp {
                 ))
                 .child(self.menu_item(
                     "file-export-dir",
-                    "导出路径设置…",
+                    self.t("menu.file.export_dir"),
                     None,
                     |this, window, cx| {
                         this.settings_tab = "export";
@@ -1938,7 +1959,7 @@ impl WirefinApp {
                 .child(self.menu_sep(cx))
                 .child(self.menu_item(
                     "help-about",
-                    "关于 Wirefin v0.1.0",
+                    self.t("menu.help.about"),
                     None,
                     |this, window, cx| {
                         this.settings_tab = "update";
@@ -1968,7 +1989,7 @@ impl WirefinApp {
                     .shadow_md()
                     .child(self.menu_item(
                         "fm-follow-stream",
-                        "追踪流 (Follow Stream)",
+                        self.t("flow_menu.follow_stream"),
                         None,
                         |this, _, _| {
                             this.follow_stream_open = true;
@@ -1977,12 +1998,16 @@ impl WirefinApp {
                     ))
                     .child(self.menu_item(
                         "fm-flow-sslkeylog",
-                        if cur_flow_id
-                            .is_some_and(|fid| self.flow_sslkeylogs.contains_key(&fid))
                         {
-                            "TLS密钥 ✓"
-                        } else {
-                            "TLS密钥"
+                            let is_tlcp = self.current_flow().is_some_and(Self::flow_is_tlcp);
+                            let loaded = cur_flow_id
+                                .is_some_and(|fid| self.flow_sslkeylogs.contains_key(&fid));
+                            match (is_tlcp, loaded) {
+                                (true, true) => self.t("menu.tools.tlcp_key_loaded"),
+                                (true, false) => self.t("menu.tools.tlcp_key"),
+                                (false, true) => self.t("menu.tools.tls_key_loaded"),
+                                (false, false) => self.t("menu.tools.tls_key"),
+                            }
                         },
                         None,
                         move |this, window, cx| {
@@ -1995,7 +2020,7 @@ impl WirefinApp {
                     .child(self.menu_sep(cx))
                     .child(self.menu_item(
                         "fm-only-host",
-                        "仅看此 Host",
+                        self.t("flow_menu.only_host"),
                         None,
                         move |this, _, _| {
                             if let Some(ref h) = host_only {
@@ -2007,7 +2032,7 @@ impl WirefinApp {
                     ))
                     .child(self.menu_item(
                         "fm-hide-host",
-                        "隐藏此 Host",
+                        self.t("flow_menu.hide_host"),
                         None,
                         move |this, _, _| {
                             if let Some(ref h) = host_hide {
@@ -2020,7 +2045,7 @@ impl WirefinApp {
                     .child(self.menu_sep(cx))
                     .child(self.menu_item(
                         "fm-copy-payload",
-                        "复制载荷文本 (Copy Payload Text)",
+                        self.t("flow_menu.copy_payload"),
                         None,
                         move |this, _, cx| {
                             if let Some(fid) = cur_flow_id {
@@ -2031,7 +2056,7 @@ impl WirefinApp {
                     ))
                     .child(self.menu_item(
                         "fm-copy-hex",
-                        "复制 Hex 流 (Copy Hex Stream)",
+                        self.t("flow_menu.copy_hex"),
                         None,
                         move |this, _, cx| {
                             if let Some(fid) = cur_flow_id {
@@ -2043,7 +2068,7 @@ impl WirefinApp {
                     .child(self.menu_sep(cx))
                     .child(self.menu_item(
                         "fm-export",
-                        "导出当前流 (.pcapng)",
+                        self.t("flow_menu.export_flow"),
                         None,
                         move |this, _, cx| {
                             if let Some(fid) = cur_flow_id {
@@ -2054,7 +2079,7 @@ impl WirefinApp {
                     ))
                     .child(self.menu_item(
                         "fm-export-filtered",
-                        "导出当前筛选结果 (.pcapng)",
+                        self.t("flow_menu.export_filtered"),
                         None,
                         |this, _, cx| {
                             this.export_filtered_pcapng(cx);
@@ -3181,7 +3206,7 @@ impl WirefinApp {
                             .gap_1()
                             .child(self.filter_pill(
                                 "f-all",
-                                "全部",
+                                self.t("filter.all"),
                                 !self.filter.only_errors && self.filter.proto_filter.is_none(),
                                 |f| {
                                     f.only_errors = false;
@@ -3191,7 +3216,7 @@ impl WirefinApp {
                             ))
                             .child(self.filter_pill(
                                 "f-err",
-                                "异常",
+                                self.t("filter.errors"),
                                 self.filter.only_errors,
                                 |f| {
                                     f.only_errors = !f.only_errors;
@@ -4012,7 +4037,7 @@ impl WirefinApp {
                                         this.follow_stream_open = true;
                                         cx.notify();
                                     }))
-                                    .child("追踪流"),
+                                    .child(self.t("detail.follow_stream")),
                             )
                             .child(
                                 div()
@@ -4033,7 +4058,7 @@ impl WirefinApp {
                                         this.tcp_trend_open = true;
                                         cx.notify();
                                     }))
-                                    .child("趋势"),
+                                    .child(self.t("detail.trend")),
                             )
                             .child(
                                 div()
@@ -4072,15 +4097,15 @@ impl WirefinApp {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(div().w(px(48.)).flex_shrink_0().truncate().child("序号"))
-                    .child(div().w(px(68.)).flex_shrink_0().truncate().child("时间"))
+                    .child(div().w(px(48.)).flex_shrink_0().truncate().child(self.t("detail.col_seq")))
+                    .child(div().w(px(68.)).flex_shrink_0().truncate().child(self.t("detail.col_time")))
                     .child(
                         div()
                             .w(px(24.))
                             .flex_shrink_0()
                             .flex()
                             .justify_center()
-                            .child("方向"),
+                            .child(self.t("detail.col_dir")),
                     )
                     .child(
                         div()
@@ -4088,16 +4113,16 @@ impl WirefinApp {
                             .flex_shrink_0()
                             .truncate()
                             .text_right()
-                            .child("长度"),
+                            .child(self.t("detail.col_len")),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child("报文摘要"))
+                    .child(div().flex_1().min_w_0().truncate().child(self.t("detail.col_summary")))
                     .child(
                         div()
                             .w(px(122.))
                             .flex_shrink_0()
                             .truncate()
                             .text_right()
-                            .child("间隔 Δt"),
+                            .child(self.t("detail.col_delta")),
                     ),
             )
             .child({
@@ -8808,7 +8833,7 @@ impl WirefinApp {
                                     .font_family(mono.clone())
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("MCP: stdio 就绪"),
+                                    .child(self.t("status.mcp_ready")),
                             ),
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
@@ -8849,7 +8874,11 @@ impl WirefinApp {
                             .font_family(mono.clone())
                             .text_xs()
                             .text_color(muted)
-                            .child(SharedString::from(self.source_label.clone())),
+                            .child(SharedString::from(if self.source_label == "就绪" {
+                                self.t("status.ready").to_string()
+                            } else {
+                                self.source_label.clone()
+                            })),
                     ),
             )
             .child(
@@ -8876,9 +8905,9 @@ impl WirefinApp {
                             pal.green
                         };
                         let label = if exp.total_count() > 0 {
-                            format!("专家 {}", exp.total_count())
+                            format!("{}{}", self.t("status.expert_prefix"), exp.total_count())
                         } else {
-                            "专家 0".to_string()
+                            format!("{}0", self.t("status.expert_prefix"))
                         };
                         h_flex()
                             .id("status-expert-info")
@@ -8920,7 +8949,7 @@ impl WirefinApp {
                                     .font_family(mono.clone())
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("统计"),
+                                    .child(self.t("status.stats")),
                             ),
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
@@ -8929,7 +8958,11 @@ impl WirefinApp {
                             .font_family(mono)
                             .text_xs()
                             .text_color(muted)
-                            .child(SharedString::from(self.update_status.clone())),
+                            .child(SharedString::from(if self.update_status == "已是最新 v0.1.0" {
+                                self.t("status.up_to_date").to_string()
+                            } else {
+                                self.update_status.clone()
+                            })),
                     ),
             )
     }
@@ -9048,9 +9081,9 @@ impl WirefinApp {
                             .text_xs()
                             .text_color(if is_active { pal.green } else { pal.muted })
                             .child(if is_active {
-                                "点击抓包 →"
+                                self.t("welcome.click_capture")
                             } else {
-                                "选择 →"
+                                self.t("welcome.select_iface")
                             }),
                     ),
             );
@@ -9106,13 +9139,13 @@ impl WirefinApp {
                                     .text_base()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
-                                    .child("拖入抓包文件，或开始实时抓包"),
+                                    .child(self.t("welcome.title")),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(pal.muted)
-                                    .child("支持将 .pcap / .pcapng / .cap 文件直接拖入窗口"),
+                                    .child(self.t("welcome.subtitle")),
                             )
                             .child(
                                 h_flex()
@@ -9139,7 +9172,8 @@ impl WirefinApp {
                                                 this.trigger_live_capture_button(cx);
                                             }))
                                             .child(SharedString::from(format!(
-                                                "● 开始抓包 ({})",
+                                                "{}{})",
+                                                self.t("welcome.start_capture_prefix"),
                                                 self.selected_iface
                                             ))),
                                     )
@@ -9147,7 +9181,7 @@ impl WirefinApp {
                                         Button::new("empty-open-file")
                                             .outline()
                                             .small()
-                                            .label("打开抓包文件…")
+                                            .label(self.t("welcome.open_file"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 match pick_capture_file_native() {
                                                     Ok(Some(path)) => {
@@ -9176,7 +9210,7 @@ impl WirefinApp {
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.muted)
-                                            .child("快速选择网卡"),
+                                            .child(self.t("welcome.quick_ifaces")),
                                     )
                                     .child(
                                         div()
@@ -9190,7 +9224,7 @@ impl WirefinApp {
                                                 this.iface_picker_open = true;
                                                 cx.notify();
                                             }))
-                                            .child("全部网卡与权限…"),
+                                            .child(self.t("welcome.all_ifaces")),
                                     ),
                             )
                             .child(iface_list),
