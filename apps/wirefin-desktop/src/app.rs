@@ -131,6 +131,8 @@ pub(crate) struct WirefinApp {
     timeflow_scroll: ScrollHandle,
     hovered_flow_dot: Option<usize>,
     hovered_tf_dot: Option<usize>,
+    follow_stream_open: bool,
+    follow_stream_hex: bool,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -206,6 +208,8 @@ impl WirefinApp {
             timeflow_scroll: ScrollHandle::new(),
             hovered_flow_dot: None,
             hovered_tf_dot: None,
+            follow_stream_open: false,
+            follow_stream_hex: false,
             flow_ctx_pos: None,
         }
     }
@@ -1039,6 +1043,299 @@ impl WirefinApp {
         div().h(px(1.)).my(px(4.)).mx(px(2.)).bg(cx.theme().border)
     }
 
+    fn render_follow_stream_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let hex_mode = self.follow_stream_hex;
+
+        let Some(flow) = self.current_flow() else {
+            return div().id("follow-stream-empty");
+        };
+
+        let title = format!(
+            "Follow Stream · {} ↔ {}",
+            flow.key.client, flow.key.server
+        );
+        let proto = flow.app_proto.label();
+
+        const MAX_STREAM_CHUNKS: usize = 120;
+        let mut chunks: Vec<(u64, u64, Direction, usize, String)> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut copy_buf = String::new();
+        let mut truncated = false;
+
+        'outer: for st in &flow.stages {
+            for pkt in &st.packets {
+                let text = if hex_mode {
+                    let slice = &pkt.raw_bytes[..pkt.raw_bytes.len().min(256)];
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    let mut h = format_raw_hex(slice);
+                    if pkt.raw_bytes.len() > 256 {
+                        h.push_str(&format!("\n… (截断显示前 256 / 共 {} B)", pkt.raw_bytes.len()));
+                    }
+                    h
+                } else if let Some(ref preview) = pkt.payload_preview
+                    && !preview.trim().is_empty()
+                {
+                    let mut end = preview.len().min(1200);
+                    while !preview.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    if preview.len() > end {
+                        format!("{}…", &preview[..end])
+                    } else {
+                        preview.clone()
+                    }
+                } else {
+                    continue;
+                };
+
+                total_bytes += pkt.wire_len as usize;
+                let dir_tag = match pkt.direction {
+                    Direction::Outbound => "C→S",
+                    Direction::Inbound => "S→C",
+                    Direction::Retransmission => "RET",
+                    Direction::Error => "ERR",
+                };
+                if copy_buf.len() < 120_000 {
+                    copy_buf.push_str(&format!(
+                        "[{dir_tag} #{} +{} {}B]\n{}\n\n",
+                        pkt.frame_no,
+                        format_duration_ns(pkt.rel_ns),
+                        pkt.wire_len,
+                        text
+                    ));
+                }
+                chunks.push((
+                    pkt.frame_no,
+                    pkt.rel_ns,
+                    pkt.direction,
+                    pkt.wire_len as usize,
+                    text,
+                ));
+                if chunks.len() >= MAX_STREAM_CHUNKS {
+                    truncated = true;
+                    break 'outer;
+                }
+            }
+        }
+
+        let meta_text = format!(
+            "{proto} · {} 个载荷片段 · 约 {} B{}",
+            chunks.len(),
+            total_bytes,
+            if truncated { "（已截取前 120 段）" } else { "" }
+        );
+
+        let mut body = v_flex()
+            .id("follow-stream-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2();
+
+        if chunks.is_empty() {
+            body = body.child(
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.fg)
+                            .child("当前会话没有可展示的应用层文本载荷"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("可点击右上角「Hex」切换为原始十六进制报文流查看。"),
+                    ),
+            );
+        } else {
+            for (frame_no, rel_ns, dir, wire_len, content) in chunks {
+                let (tag, fg_c, bg_c, bd_c) = match dir {
+                    Direction::Outbound => (
+                        "Client → Server",
+                        pal.blue,
+                        hsla(205. / 360., 0.86, 0.55, 0.08),
+                        hsla(205. / 360., 0.86, 0.55, 0.28),
+                    ),
+                    Direction::Inbound => (
+                        "Server → Client",
+                        pal.green,
+                        pal.green_bg,
+                        pal.green_bd,
+                    ),
+                    Direction::Retransmission => (
+                        "Retransmission",
+                        pal.amber,
+                        pal.amber_bg,
+                        pal.border_strong,
+                    ),
+                    Direction::Error => ("Error / RST", pal.red, pal.red_bg, pal.red_bd),
+                };
+                body = body.child(
+                    v_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(bd_c)
+                        .bg(bg_c)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg_c)
+                                        .child(tag),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(format!(
+                                            "#{frame_no} · +{} · {wire_len}B",
+                                            format_duration_ns(rel_ns)
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(pal.fg)
+                                .child(SharedString::from(content)),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("follow-stream-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(hsla(0., 0., 0., 0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.follow_stream_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("follow-stream-card")
+                    .occlude()
+                    .w(px(860.))
+                    .h(px(600.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.workspace)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _window, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        h_flex()
+                            .h(px(44.))
+                            .px_4()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .bg(pal.shell)
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(title)),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(SharedString::from(meta_text)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        Button::new("fs-toggle-mode")
+                                            .outline()
+                                            .small()
+                                            .label(if hex_mode { "切到文本" } else { "切到 Hex" })
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.follow_stream_hex = !this.follow_stream_hex;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("fs-copy-all")
+                                            .outline()
+                                            .small()
+                                            .label("复制全部")
+                                            .on_click(cx.listener(
+                                                move |this, _, _window, cx| {
+                                                    this.update_status =
+                                                        match copy_text_to_clipboard(&copy_buf) {
+                                                            Ok(()) => {
+                                                                "已复制流内容到剪贴板".to_string()
+                                                            }
+                                                            Err(e) => format!("复制失败：{e}"),
+                                                        };
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("fs-close")
+                                            .ghost()
+                                            .small()
+                                            .label("✕")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.follow_stream_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(body),
+            )
+    }
+
     fn render_menu_overlay(
         &self,
         menu_id: &'static str,
@@ -1188,6 +1485,16 @@ impl WirefinApp {
                     .border_color(pal.border_strong)
                     .bg(pal.surface)
                     .shadow_md()
+                    .child(self.menu_item(
+                        "fm-follow-stream",
+                        "追踪流 (Follow Stream)",
+                        None,
+                        |this, _, _| {
+                            this.follow_stream_open = true;
+                        },
+                        cx,
+                    ))
+                    .child(self.menu_sep(cx))
                     .child(self.menu_item(
                         "fm-only-host",
                         "仅看此 Host",
@@ -2971,7 +3278,32 @@ impl WirefinApp {
                             ),
                     )
                     .child(
-                        h_flex().flex_shrink_0().gap(px(4.)).items_center().child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .id("btn-follow-stream")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.follow_stream_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child("追踪流"),
+                            )
+                            .child(
                             div()
                                 .id("time-mode")
                                 .h(px(24.))
@@ -6432,6 +6764,9 @@ impl Render for WirefinApp {
             })
             .when(self.settings_open, |this| {
                 this.child(self.render_settings(cx))
+            })
+            .when(self.follow_stream_open, |this| {
+                this.child(self.render_follow_stream_modal(cx))
             })
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_toggle_ai))
