@@ -6,6 +6,17 @@ pub struct InterfaceInfo {
     pub name: String,
     pub label: String,
     pub is_loopback: bool,
+    pub is_up: bool,
+    pub is_running: bool,
+    pub has_address: bool,
+}
+
+impl InterfaceInfo {
+    /// Returns `true` for non-loopback interfaces that are UP, RUNNING, and have an address
+    /// (matching Wireshark's active-interface detection heuristic).
+    pub fn is_active(&self) -> bool {
+        !self.is_loopback && self.is_up && self.is_running && self.has_address
+    }
 }
 
 /// Result of checking whether live capture can start without elevating the GUI process.
@@ -70,11 +81,17 @@ pub fn default_interfaces() -> Vec<InterfaceInfo> {
                 name: "en0".to_string(),
                 label: "en0 (Wi-Fi)".to_string(),
                 is_loopback: false,
+                is_up: true,
+                is_running: true,
+                has_address: true,
             },
             InterfaceInfo {
                 name: "lo0".to_string(),
                 label: "lo0 (Loopback)".to_string(),
                 is_loopback: true,
+                is_up: true,
+                is_running: true,
+                has_address: true,
             },
         ]
     }
@@ -84,6 +101,9 @@ pub fn default_interfaces() -> Vec<InterfaceInfo> {
             name: "\\Device\\NPF_Loopback".to_string(),
             label: "Loopback (Npcap)".to_string(),
             is_loopback: true,
+            is_up: true,
+            is_running: true,
+            has_address: true,
         }]
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -92,6 +112,9 @@ pub fn default_interfaces() -> Vec<InterfaceInfo> {
             name: "any".to_string(),
             label: "any".to_string(),
             is_loopback: false,
+            is_up: true,
+            is_running: true,
+            has_address: true,
         }]
     }
 }

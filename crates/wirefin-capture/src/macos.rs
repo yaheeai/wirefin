@@ -12,6 +12,8 @@ use crate::source::{CaptureConfig, CaptureStatus, PacketSource};
 
 const PCAP_ERRBUF_SIZE: usize = 256;
 const PCAP_IF_LOOPBACK: c_uint = 0x0000_0001;
+const PCAP_IF_UP: c_uint = 0x0000_0002;
+const PCAP_IF_RUNNING: c_uint = 0x0000_0004;
 const PCAP_NETMASK_UNKNOWN: c_uint = 0xffff_ffff;
 const READ_TIMEOUT_MS: c_int = 50;
 
@@ -106,6 +108,9 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
             if !dev.name.is_null() {
                 let name = CStr::from_ptr(dev.name).to_string_lossy().into_owned();
                 let is_loopback = (dev.flags & PCAP_IF_LOOPBACK) != 0;
+                let is_up = (dev.flags & PCAP_IF_UP) != 0;
+                let is_running = (dev.flags & PCAP_IF_RUNNING) != 0;
+                let has_address = !dev.addresses.is_null();
                 let desc = if !dev.description.is_null() {
                     CStr::from_ptr(dev.description)
                         .to_string_lossy()
@@ -124,12 +129,27 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                     name,
                     label,
                     is_loopback,
+                    is_up,
+                    is_running,
+                    has_address,
                 });
             }
             cur = dev.next;
         }
         pcap_freealldevs(alldevs);
     }
+    // Sort active non-loopback interfaces first (Wireshark-style ordering).
+    out.sort_by_key(|i| {
+        if i.is_active() {
+            (0u8, if i.name == "en0" { 0u8 } else { 1u8 })
+        } else if i.is_loopback {
+            (2u8, 0u8)
+        } else if i.is_up && i.is_running {
+            (1u8, 0u8)
+        } else {
+            (3u8, 0u8)
+        }
+    });
     Ok(out)
 }
 

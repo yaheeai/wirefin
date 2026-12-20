@@ -102,6 +102,7 @@ pub(crate) struct WirefinApp {
     capture_thread: Option<std::thread::JoinHandle<()>>,
     last_capture_flush: Instant,
     last_captured_len: usize,
+    iface_picker_open: bool,
     settings_open: bool,
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
@@ -162,6 +163,7 @@ impl WirefinApp {
             capture_thread: None,
             last_capture_flush: Instant::now(),
             last_captured_len: 0,
+            iface_picker_open: false,
             settings_open: false,
             settings_tab: "providers",
             open_menu: None,
@@ -321,6 +323,26 @@ impl WirefinApp {
             self.selected_iface = first.name.clone();
         }
         cx.notify();
+    }
+
+    fn trigger_live_capture_button(&mut self, cx: &mut Context<Self>) {
+        if self.capture_running {
+            self.stop_live_capture(cx);
+            return;
+        }
+        self.capture_ifaces = load_capture_interfaces();
+        let active_count = self.capture_ifaces.iter().filter(|i| i.is_active()).count();
+        if active_count == 1 {
+            if let Some(only) = self.capture_ifaces.iter().find(|i| i.is_active()) {
+                self.selected_iface = only.name.clone();
+            }
+            self.start_live_capture(cx);
+        } else if active_count > 1 {
+            self.iface_picker_open = true;
+            cx.notify();
+        } else {
+            self.start_live_capture(cx);
+        }
     }
 
     fn start_live_capture(&mut self, cx: &mut Context<Self>) {
@@ -710,6 +732,9 @@ impl WirefinApp {
         // Esc 关闭优先级：顶部下拉菜单 > 模态弹窗 > 锁定 Hex 焦点 > 单包抽屉
         if self.open_menu.take().is_some() {
             cx.notify();
+        } else if self.iface_picker_open {
+            self.iface_picker_open = false;
+            cx.notify();
         } else if self.settings_open {
             self.settings_open = false;
             cx.notify();
@@ -1075,6 +1100,17 @@ impl WirefinApp {
                             .child(SharedString::from(format!("{} 条会话", self.flows.len()))),
                     )
                     .child(
+                        Button::new("iface-picker-btn")
+                            .ghost()
+                            .small()
+                            .label(SharedString::from(format!("{} ▾", self.selected_iface)))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.capture_ifaces = load_capture_interfaces();
+                                this.iface_picker_open = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("live-capture-toggle")
                             .small()
                             .when(self.capture_running, |b| b.outline())
@@ -1085,11 +1121,7 @@ impl WirefinApp {
                                 "● 抓包"
                             })
                             .on_click(cx.listener(|this, _, _window, cx| {
-                                if this.capture_running {
-                                    this.stop_live_capture(cx);
-                                } else {
-                                    this.start_live_capture(cx);
-                                }
+                                this.trigger_live_capture_button(cx);
                             })),
                     )
                     .when(self.capture_running, |el| {
@@ -3393,6 +3425,157 @@ impl WirefinApp {
             )
     }
 
+    fn render_iface_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let popover = cx.theme().popover;
+        let card_bg = cx.theme().background;
+        let active_bg = cx.theme().accent;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let ok = hsla(142. / 360., 0.55, 0.45, 1.0);
+        let dark = cx.theme().mode.is_dark();
+        let backdrop = if dark {
+            hsla(0., 0., 0., 0.55)
+        } else {
+            hsla(0., 0., 0., 0.25)
+        };
+        let active_count = self.capture_ifaces.iter().filter(|i| i.is_active()).count();
+
+        let mut list = v_flex()
+            .id("iface-picker-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_1();
+
+        for (idx, iface) in self.capture_ifaces.iter().enumerate() {
+            let name = iface.name.clone();
+            let label = iface.label.clone();
+            let is_active = iface.is_active();
+            let is_sel = self.selected_iface == iface.name;
+            let badge = if is_active {
+                "激活"
+            } else if iface.is_loopback {
+                "回环"
+            } else if iface.is_up && iface.is_running {
+                "无 IP"
+            } else {
+                "未激活"
+            };
+
+            list = list.child(
+                h_flex()
+                    .id(("iface-row", idx))
+                    .px_3()
+                    .py_2()
+                    .justify_between()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if is_sel {
+                        hsla(210. / 360., 0.85, 0.58, 0.85)
+                    } else {
+                        border
+                    })
+                    .bg(if is_sel { active_bg } else { card_bg })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.selected_iface = name.clone();
+                        this.iface_picker_open = false;
+                        this.start_live_capture(cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(7.)).rounded_full().bg(if is_active {
+                                ok
+                            } else {
+                                muted
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(SharedString::from(label)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .text_color(if is_active { ok } else { muted })
+                            .child(badge),
+                    ),
+            );
+        }
+
+        div()
+            .id("iface-picker-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(backdrop)
+            .child(
+                v_flex()
+                    .w(px(460.))
+                    .h(px(420.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(popover)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .h(px(42.))
+                            .px_4()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("选择抓包网卡"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(SharedString::from(format!(
+                                                "{active_count} 个激活"
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                Button::new("iface-picker-close")
+                                    .ghost()
+                                    .small()
+                                    .label("关闭")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.iface_picker_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(list),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let bg = cx.theme().sidebar;
@@ -3598,6 +3781,9 @@ impl Render for WirefinApp {
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, cx))
+            })
+            .when(self.iface_picker_open, |this| {
+                this.child(self.render_iface_picker(cx))
             })
             .when(self.settings_open, |this| {
                 this.child(self.render_settings(cx))
