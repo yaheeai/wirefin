@@ -7,6 +7,7 @@ mod sslkeylog;
 mod stats;
 mod tcp_trend;
 mod tls_decrypt;
+mod ui_tokens;
 mod view_model;
 
 use app::WirefinApp;

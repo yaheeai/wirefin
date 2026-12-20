@@ -39,6 +39,7 @@ use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog};
 use crate::tls_decrypt::{decrypt_flow_tls13, format_decrypted_text};
 use crate::stats::{compute_capture_stats, format_bytes};
 use crate::tcp_trend::compute_tcp_trend;
+use crate::ui_tokens::{modal_backdrop, tokens};
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
     format_timestamp, next_sort_order, next_time_mode, sort_order_label, time_mode_label,
@@ -1705,7 +1706,7 @@ impl WirefinApp {
             .occlude()
             .absolute()
             .inset_0()
-            .bg(hsla(0., 0., 0., 0.45))
+            .bg(modal_backdrop(cx.theme().mode.is_dark()))
             .flex()
             .items_center()
             .justify_center()
@@ -1722,9 +1723,9 @@ impl WirefinApp {
                 v_flex()
                     .id("follow-stream-card")
                     .occlude()
-                    .w(px(860.))
-                    .h(px(600.))
-                    .rounded(px(12.))
+                    .w(tokens::MODAL_WIDE_W)
+                    .h(tokens::MODAL_WIDE_H)
+                    .rounded(tokens::RADIUS_MODAL)
                     .border_1()
                     .border_color(pal.border_strong)
                     .bg(pal.workspace)
@@ -1738,7 +1739,7 @@ impl WirefinApp {
                     )
                     .child(
                         h_flex()
-                            .h(px(44.))
+                            .h(tokens::MODAL_HEADER_H)
                             .px_4()
                             .justify_between()
                             .items_center()
@@ -2128,12 +2129,7 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .child(self.t("view.theme.heading")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(self.t("view.theme.desc")),
-                    ),
+
             )
             .child(
                 v_flex()
@@ -2576,9 +2572,7 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .child(crate::i18n::tr("MCP 服务（Headless stdio）")),
                     )
-                    .child(div().text_xs().text_color(pal.muted).child(
-                        crate::i18n::tr("供 Claude Code / Cursor / Codex 等外部 Agent 直接调用 Wirefin 分析抓包。"),
-                    )),
+
             )
             .child(
                 h_flex()
@@ -2659,12 +2653,7 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .child(crate::i18n::tr("键盘快捷键")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child(crate::i18n::tr("在输入框聚焦时，单键快捷键会自动暂停以避免误触。")),
-                    ),
+
             )
             .child(
                 v_flex()
@@ -5893,17 +5882,11 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let border = pal.border;
-        let popover = pal.workspace;
         let sidebar = pal.shell;
         let card_bg = pal.surface;
         let active_bg = pal.surface_selected;
         let muted = pal.muted;
         let mono = cx.theme().mono_font_family.clone();
-        let backdrop = if dark {
-            hsla(0., 0., 0., 0.55)
-        } else {
-            hsla(0., 0., 0., 0.25)
-        };
 
         let nav_item =
             |id: &'static str, label: &'static str, active: bool, cx: &mut Context<Self>| {
@@ -5956,9 +5939,7 @@ impl WirefinApp {
                                             .text_color(pal.fg)
                                             .child(crate::i18n::tr("AI 模型配置")),
                                     )
-                                    .child(div().text_xs().text_color(muted).child(
-                                        crate::i18n::tr("管理直连 HTTP 大模型 Provider 与本地外部 Agent CLI"),
-                                    )),
+
                             )
                             .child(
                                 h_flex()
@@ -6570,12 +6551,7 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .child(self.t("lang.title")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(self.t("lang.desc")),
-                    )
+
                     .child(
                         v_flex()
                             .gap_2()
@@ -6734,12 +6710,7 @@ impl WirefinApp {
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(self.t("lang.open_source_note")),
-                    );
+;
                 if let Some(ref status) = self.settings_status {
                     content = content.child(
                         div()
@@ -6758,12 +6729,7 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .child(crate::i18n::tr("导出路径")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(crate::i18n::tr("设置导出 .pcapng 会话流时的默认保存目录（留空或相对路径将基于当前工作目录）。")),
-                    )
+
                     .child(
                         v_flex()
                             .p_4()
@@ -6975,47 +6941,74 @@ impl WirefinApp {
         div()
             .id("settings-overlay")
             .absolute()
-            .top_0()
-            .left_0()
-            .w_full()
-            .h_full()
+            .inset_0()
             .occlude()
             .flex()
             .items_center()
             .justify_center()
-            .bg(backdrop)
+            .p_6()
+            .bg(modal_backdrop(dark))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.settings_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child(
                 v_flex()
-                    .w(px(760.))
-                    .h(px(520.))
-                    .rounded_lg()
+                    .id("settings-card")
+                    .occlude()
+                    .w(tokens::MODAL_STANDARD_W)
+                    .h(tokens::MODAL_STANDARD_H)
+                    .rounded(tokens::RADIUS_MODAL)
                     .border_1()
-                    .border_color(border)
-                    .bg(popover)
+                    .border_color(pal.border_strong)
+                    .bg(pal.workspace)
+                    .shadow_lg()
                     .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         h_flex()
-                            .h(px(44.))
+                            .h(tokens::MODAL_HEADER_H)
                             .px_4()
                             .justify_between()
+                            .items_center()
                             .border_b_1()
-                            .border_color(border)
+                            .border_color(pal.border)
+                            .bg(pal.shell)
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_size(tokens::TEXT_TITLE)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
                                     .child(self.t("settings.title")),
                             )
                             .child(
-                                Button::new("settings-close")
-                                    .ghost()
-                                    .small()
-                                    .label(self.t("common.close"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.settings_open = false;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .id("settings-close")
+                                    .w(tokens::CLOSE_BTN_SIZE)
+                                    .h(tokens::CLOSE_BTN_SIZE)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(tokens::RADIUS_CONTROL)
+                                    .cursor_pointer()
+                                    .text_size(tokens::TEXT_TITLE)
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.settings_open = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
                             ),
                     )
                     .child(
@@ -7024,13 +7017,13 @@ impl WirefinApp {
                             .min_h_0()
                             .child(
                                 v_flex()
-                                    .w(px(152.))
+                                    .w(tokens::SETTINGS_SIDEBAR_W)
                                     .h_full()
                                     .p_2()
                                     .gap_1()
                                     .border_r_1()
-                                    .border_color(border)
-                                    .bg(sidebar)
+                                    .border_color(pal.border)
+                                    .bg(pal.shell)
                                     .child(nav_item(
                                         "ai",
                                         self.t("settings.tab.ai"),
@@ -7089,11 +7082,6 @@ impl WirefinApp {
         let ok = hsla(142. / 360., 0.55, 0.45, 1.0);
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
-        let backdrop = if dark {
-            hsla(0., 0., 0., 0.55)
-        } else {
-            hsla(0., 0., 0., 0.25)
-        };
         let active_count = self.capture_ifaces.iter().filter(|i| i.is_active()).count();
 
         let mut list = v_flex()
@@ -7173,53 +7161,82 @@ impl WirefinApp {
         div()
             .id("iface-picker-overlay")
             .absolute()
-            .top_0()
-            .left_0()
-            .w_full()
-            .h_full()
+            .inset_0()
             .occlude()
             .flex()
             .items_center()
             .justify_center()
-            .bg(backdrop)
+            .p_6()
+            .bg(modal_backdrop(cx.theme().mode.is_dark()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.iface_picker_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child(
                 v_flex()
-                    .w(px(460.))
-                    .h(px(420.))
-                    .rounded_lg()
+                    .id("iface-picker-card")
+                    .occlude()
+                    .w(tokens::MODAL_COMPACT_W)
+                    .h(tokens::MODAL_COMPACT_H)
+                    .rounded(tokens::RADIUS_MODAL)
                     .border_1()
-                    .border_color(border)
-                    .bg(popover)
+                    .border_color(pal.border_strong)
+                    .bg(pal.workspace)
+                    .shadow_lg()
                     .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         h_flex()
-                            .h(px(42.))
+                            .h(tokens::MODAL_HEADER_H)
                             .px_4()
                             .justify_between()
+                            .items_center()
                             .border_b_1()
-                            .border_color(border)
+                            .border_color(pal.border)
+                            .bg(pal.shell)
                             .child(
                                 h_flex()
                                     .gap_2()
+                                    .items_center()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_size(tokens::TEXT_TITLE)
                                             .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
                                             .child(crate::i18n::tr("网卡与抓包权限")),
                                     )
-                                    .child(div().text_xs().text_color(muted).child(
+                                    .child(div().text_size(tokens::TEXT_CAPTION).text_color(pal.muted).child(
                                         SharedString::from(crate::tr_fmt!("{active_count} 个激活", "{active_count} active")),
                                     )),
                             )
                             .child(
-                                Button::new("iface-picker-close")
-                                    .ghost()
-                                    .small()
-                                    .label(crate::i18n::tr("关闭"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.iface_picker_open = false;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .id("iface-picker-close")
+                                    .w(tokens::CLOSE_BTN_SIZE)
+                                    .h(tokens::CLOSE_BTN_SIZE)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(tokens::RADIUS_CONTROL)
+                                    .cursor_pointer()
+                                    .text_size(tokens::TEXT_TITLE)
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.iface_picker_open = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
                             ),
                     )
                     .child(
@@ -7582,7 +7599,7 @@ impl WirefinApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla(0., 0., 0., 0.55))
+            .bg(modal_backdrop(cx.theme().mode.is_dark()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -7595,24 +7612,26 @@ impl WirefinApp {
                 v_flex()
                     .id("expert-info-card")
                     .occlude()
-                    .w(px(780.))
-                    .h(px(540.))
-                    .rounded(px(10.))
+                    .w(tokens::MODAL_STANDARD_W)
+                    .h(tokens::MODAL_STANDARD_H)
+                    .rounded(tokens::RADIUS_MODAL)
                     .border_1()
                     .border_color(pal.border_strong)
-                    .bg(pal.shell)
+                    .bg(pal.workspace)
+                    .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
                         h_flex()
+                            .h(tokens::MODAL_HEADER_H)
                             .px_4()
-                            .py_3()
                             .justify_between()
                             .items_center()
                             .border_b_1()
                             .border_color(pal.border)
+                            .bg(pal.shell)
                             .child(
                                 v_flex()
                                     .gap(px(2.))
@@ -8074,7 +8093,7 @@ impl WirefinApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(hsla(0., 0., 0., 0.55))
+            .bg(modal_backdrop(cx.theme().mode.is_dark()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -8087,24 +8106,26 @@ impl WirefinApp {
                 v_flex()
                     .id("stats-card")
                     .occlude()
-                    .w(px(780.))
-                    .h(px(540.))
-                    .rounded(px(10.))
+                    .w(tokens::MODAL_STANDARD_W)
+                    .h(tokens::MODAL_STANDARD_H)
+                    .rounded(tokens::RADIUS_MODAL)
                     .border_1()
                     .border_color(pal.border_strong)
-                    .bg(pal.shell)
+                    .bg(pal.workspace)
+                    .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
                         h_flex()
+                            .h(tokens::MODAL_HEADER_H)
                             .px_4()
-                            .py_3()
                             .justify_between()
                             .items_center()
                             .border_b_1()
                             .border_color(pal.border)
+                            .bg(pal.shell)
                             .child(
                                 v_flex()
                                     .gap(px(2.))
@@ -8454,7 +8475,7 @@ impl WirefinApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(hsla(0., 0., 0., 0.55))
+            .bg(modal_backdrop(cx.theme().mode.is_dark()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -8467,24 +8488,26 @@ impl WirefinApp {
                 v_flex()
                     .id("tcp-trend-card")
                     .occlude()
-                    .w(px(780.))
-                    .h(px(470.))
-                    .rounded(px(10.))
+                    .w(tokens::MODAL_STANDARD_W)
+                    .h(tokens::MODAL_STANDARD_H)
+                    .rounded(tokens::RADIUS_MODAL)
                     .border_1()
                     .border_color(pal.border_strong)
-                    .bg(pal.shell)
+                    .bg(pal.workspace)
+                    .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
                         h_flex()
+                            .h(tokens::MODAL_HEADER_H)
                             .px_4()
-                            .py_3()
                             .justify_between()
                             .items_center()
                             .border_b_1()
                             .border_color(pal.border)
+                            .bg(pal.shell)
                             .child(
                                 v_flex()
                                     .gap(px(2.))
@@ -8535,15 +8558,16 @@ impl WirefinApp {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let mono = cx.theme().mono_font_family.clone();
         let target_flow = self.sslkeylog_target_flow;
-        let (modal_title, modal_subtitle) = match target_flow {
-            Some(fid) => (
-                crate::tr_fmt!("当前流 #{} 的 TLS 密钥（SSLKEYLOGFILE）", "TLS Keys for Flow #{} (SSLKEYLOGFILE)", fid.0),
-                crate::i18n::tr("仅覆盖当前会话密钥（支持 TLS 1.3 / 1.2 / RFC 8998 / TLCP SM3·SM4），清空后回退至默认密钥"),
-            ),
-            None => (
-                crate::i18n::tr("默认 TLS 密钥（全局回退）").to_string(),
-                crate::i18n::tr("全局回退密钥（支持 TLS 1.3 / 1.2 AES-GCM·ChaCha20-Poly1305 及国密 SM3·SM4）"),
-            ),
+        let is_tlcp = target_flow.is_some_and(|fid| {
+            self.flows
+                .iter()
+                .find(|f| f.id == fid)
+                .is_some_and(Self::flow_is_tlcp)
+        });
+        let modal_title = match (target_flow, is_tlcp) {
+            (Some(fid), true) => crate::tr_fmt!("TLCP 密钥 · 流 #{}", "TLCP Keys · Flow #{}", fid.0),
+            (Some(fid), false) => crate::tr_fmt!("TLS 密钥 · 流 #{}", "TLS Keys · Flow #{}", fid.0),
+            (None, _) => self.t("menu.tools.tls_key").to_string(),
         };
         let active_log = match target_flow {
             Some(fid) => self.flow_sslkeylogs.get(&fid),
@@ -8628,7 +8652,7 @@ impl WirefinApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(hsla(0., 0., 0., 0.55))
+            .bg(modal_backdrop(cx.theme().mode.is_dark()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -8641,51 +8665,43 @@ impl WirefinApp {
                 v_flex()
                     .id("sslkeylog-card")
                     .occlude()
-                    .w(px(580.))
-                    .rounded(px(10.))
+                    .w(tokens::MODAL_COMPACT_W)
+                    .rounded(tokens::RADIUS_MODAL)
                     .border_1()
                     .border_color(pal.border_strong)
-                    .bg(pal.shell)
+                    .bg(pal.workspace)
+                    .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
                         h_flex()
+                            .h(tokens::MODAL_HEADER_H)
                             .px_4()
-                            .py_3()
                             .justify_between()
                             .items_center()
                             .border_b_1()
                             .border_color(pal.border)
+                            .bg(pal.shell)
                             .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.fg)
-                                            .child(SharedString::from(modal_title)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(pal.muted)
-                                            .child(modal_subtitle),
-                                    ),
+                                div()
+                                    .text_size(tokens::TEXT_TITLE)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(modal_title)),
                             )
                             .child(
                                 div()
                                     .id("sslkeylog-close")
-                                    .w(px(26.))
-                                    .h(px(26.))
+                                    .w(tokens::CLOSE_BTN_SIZE)
+                                    .h(tokens::CLOSE_BTN_SIZE)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(5.))
+                                    .rounded(tokens::RADIUS_CONTROL)
                                     .cursor_pointer()
-                                    .text_sm()
+                                    .text_size(tokens::TEXT_TITLE)
                                     .text_color(pal.muted)
                                     .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                                     .on_mouse_down(
