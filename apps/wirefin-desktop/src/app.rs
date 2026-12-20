@@ -33,8 +33,8 @@ use wirefin_core::{
 
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{ExpertSeverity, collect_expert_info};
-use crate::stats::{compute_capture_stats, format_bytes};
 use crate::sslkeylog::{SslKeyLog, load_sslkeylog};
+use crate::stats::{compute_capture_stats, format_bytes};
 use crate::tcp_trend::compute_tcp_trend;
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
@@ -573,8 +573,8 @@ impl WirefinApp {
             let packets = Arc::clone(&self.capture_packets);
             let err_slot = Arc::clone(&self.capture_error);
             let iface = self.selected_iface.clone();
-        let bpf_filter_val = self.bpf_filter_input.read(cx).value().to_string();
-        self.bpf_filter = bpf_filter_val.clone();
+            let bpf_filter_val = self.bpf_filter_input.read(cx).value().to_string();
+            self.bpf_filter = bpf_filter_val.clone();
             let handle = std::thread::spawn(move || {
                 let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
                     iface,
@@ -6607,6 +6607,7 @@ impl WirefinApp {
         let mono = cx.theme().mono_font_family.clone();
         let ok = hsla(142. / 360., 0.55, 0.45, 1.0);
         let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
         let backdrop = if dark {
             hsla(0., 0., 0., 0.55)
         } else {
