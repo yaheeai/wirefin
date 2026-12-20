@@ -136,8 +136,8 @@ pub fn request_bpf_permission_persistent() -> Result<(), String> {
     let shell_cmd = format!(
         "dseditgroup -o read access_bpf >/dev/null 2>&1 || dseditgroup -o create access_bpf;          dseditgroup -o edit -a {user} -t user access_bpf;          mv {tmp_plist} {plist_path};          chown root:wheel {plist_path};          chmod 644 {plist_path};          chgrp access_bpf /dev/bpf* && chmod 640 /dev/bpf*;          launchctl bootstrap system {plist_path} >/dev/null 2>&1 || true"
     );
-    let escaped = shell_cmd.replace('\', "\\").replace('"', "\"");
-    let script = format!("do shell script "{escaped}" with administrator privileges");
+    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("do shell script \"{escaped}\" with administrator privileges");
     let output = Command::new("osascript")
         .args(["-e", &script])
         .output()
