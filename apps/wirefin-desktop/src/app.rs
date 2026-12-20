@@ -773,7 +773,10 @@ impl WirefinApp {
         } else {
             self.export_dir.trim().to_string()
         };
-        let file_name = format!("{dir}/filtered-{flow_count}flows-{}pkts.pcapng", raw_packets.len());
+        let file_name = format!(
+            "{dir}/filtered-{flow_count}flows-{}pkts.pcapng",
+            raw_packets.len()
+        );
         let bytes = write_pcapng(&raw_packets);
         let res = fs::create_dir_all(&dir).and_then(|()| fs::write(&file_name, bytes));
         self.update_status = match res {
@@ -800,10 +803,14 @@ impl WirefinApp {
                         Direction::Retransmission => "RET",
                         Direction::Error => "ERR",
                     };
-                    out.push_str(&format!("[{dir} #{} +{}]
+                    out.push_str(&format!(
+                        "[{dir} #{} +{}]
 {txt}
 
-", pkt.frame_no, format_duration_ns(pkt.rel_ns)));
+",
+                        pkt.frame_no,
+                        format_duration_ns(pkt.rel_ns)
+                    ));
                     if out.len() >= 120_000 {
                         break;
                     }
@@ -2284,22 +2291,20 @@ impl WirefinApp {
             .min_h_0()
             .track_scroll(&self.flows_scroll)
             .overflow_y_scroll()
-            .on_scroll(
-                cx.listener(move |this, _ev, _window, cx| {
-                    if total_flows_for_scroll > this.flows_render_limit.max(60) {
-                        let max_y = this.flows_scroll.max_offset().y;
-                        let cur_y = -this.flows_scroll.offset().y;
-                        if max_y <= px(0.) || cur_y + px(220.) >= max_y {
-                            this.flows_render_limit = this
-                                .flows_render_limit
-                                .max(60)
-                                .saturating_add(120)
-                                .min(total_flows_for_scroll);
-                            cx.notify();
-                        }
+            .on_scroll(cx.listener(move |this, _ev, _window, cx| {
+                if total_flows_for_scroll > this.flows_render_limit.max(60) {
+                    let max_y = this.flows_scroll.max_offset().y;
+                    let cur_y = -this.flows_scroll.offset().y;
+                    if max_y <= px(0.) || cur_y + px(220.) >= max_y {
+                        this.flows_render_limit = this
+                            .flows_render_limit
+                            .max(60)
+                            .saturating_add(120)
+                            .min(total_flows_for_scroll);
+                        cx.notify();
                     }
-                }),
-            );
+                }
+            }));
         if flows.is_empty() {
             list =
                 list.child(
@@ -3010,22 +3015,20 @@ impl WirefinApp {
             .min_h_0()
             .track_scroll(&self.timeflow_scroll)
             .overflow_y_scroll()
-            .on_scroll(
-                cx.listener(move |this, _ev, _window, cx| {
-                    if max_stage_pkts > this.timeflow_pkt_limit.max(50) {
-                        let max_y = this.timeflow_scroll.max_offset().y;
-                        let cur_y = -this.timeflow_scroll.offset().y;
-                        if max_y <= px(0.) || cur_y + px(220.) >= max_y {
-                            this.timeflow_pkt_limit = this
-                                .timeflow_pkt_limit
-                                .max(50)
-                                .saturating_add(200)
-                                .min(max_stage_pkts);
-                            cx.notify();
-                        }
+            .on_scroll(cx.listener(move |this, _ev, _window, cx| {
+                if max_stage_pkts > this.timeflow_pkt_limit.max(50) {
+                    let max_y = this.timeflow_scroll.max_offset().y;
+                    let cur_y = -this.timeflow_scroll.offset().y;
+                    if max_y <= px(0.) || cur_y + px(220.) >= max_y {
+                        this.timeflow_pkt_limit = this
+                            .timeflow_pkt_limit
+                            .max(50)
+                            .saturating_add(200)
+                            .min(max_stage_pkts);
+                        cx.notify();
                     }
-                }),
-            );
+                }
+            }));
 
         for stage in &flow.stages {
             let sid = stage.id;
