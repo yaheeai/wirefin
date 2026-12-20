@@ -33,7 +33,7 @@ use wirefin_core::{
 
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
-    format_timestamp, gantt_ratio, next_sort_order, next_time_mode, sort_order_label,
+    format_timestamp, next_sort_order, next_time_mode, sort_order_label,
     time_mode_label, visible_flows,
 };
 
@@ -2237,7 +2237,14 @@ impl WirefinApp {
                     Direction::Error => err_color,
                     Direction::Retransmission => warn_color,
                 };
-                let bar_px = (gantt_ratio(pkt.rel_ns, total_ns) * 80.0).max(6.0);
+                let wf_track_w: f32 = 124.0;
+                let wf_start_ns = pkt.rel_ns.saturating_sub(pkt.delta_prev_ns);
+                let wf_start_r = (wf_start_ns as f32 / total_ns as f32).clamp(0.0, 1.0);
+                let wf_end_r = (pkt.rel_ns as f32 / total_ns as f32).clamp(wf_start_r, 1.0);
+                let wf_seg_w = ((wf_end_r - wf_start_r) * wf_track_w).max(5.0);
+                let wf_left_px = (wf_start_r * wf_track_w)
+                    .min(wf_track_w - wf_seg_w)
+                    .max(0.0);
                 let pair_btn = pkt.pair_id.and_then(|pair_id| {
                     peer_map
                         .get(&pair_id)
@@ -2334,19 +2341,27 @@ impl WirefinApp {
                         })
                         .child(
                             div()
-                                .w(px(80.))
+                                .relative()
+                                .w(px(wf_track_w))
                                 .h(px(6.))
                                 .flex_shrink_0()
                                 .rounded(px(3.))
                                 .bg(bar_track_bg)
-                                .child(div().w(px(bar_px)).h(px(6.)).rounded(px(3.)).bg(
-                                    match pkt.direction {
-                                        Direction::Error => err_color,
-                                        Direction::Retransmission => warn_color,
-                                        Direction::Inbound => in_color,
-                                        Direction::Outbound => out_color,
-                                    },
-                                )),
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(wf_left_px))
+                                        .w(px(wf_seg_w))
+                                        .h(px(6.))
+                                        .rounded(px(3.))
+                                        .bg(match pkt.direction {
+                                            Direction::Error => err_color,
+                                            Direction::Retransmission => warn_color,
+                                            Direction::Inbound => in_color,
+                                            Direction::Outbound => out_color,
+                                        }),
+                                ),
                         ),
                 );
             }
@@ -2527,33 +2542,28 @@ impl WirefinApp {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap(px(4.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("time-mode")
-                                    .h(px(24.))
-                                    .px(px(8.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(pal.surface)
-                                    .cursor_pointer()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(pal.fg)
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.time_mode = next_time_mode(this.time_mode);
-                                        cx.notify();
-                                    }))
-                                    .child(time_mode_label(self.time_mode)),
-                            )
-
+                        h_flex().flex_shrink_0().gap(px(4.)).items_center().child(
+                            div()
+                                .id("time-mode")
+                                .h(px(24.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(border)
+                                .bg(pal.surface)
+                                .cursor_pointer()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(pal.fg)
+                                .hover(|s| s.bg(pal.surface_hover))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.time_mode = next_time_mode(this.time_mode);
+                                    cx.notify();
+                                }))
+                                .child(time_mode_label(self.time_mode)),
+                        ),
                     ),
             )
             .child(
@@ -2574,11 +2584,13 @@ impl WirefinApp {
                     .child(div().w(px(48.)).text_right().child("长度"))
                     .child(div().flex_1().min_w_0().child("报文摘要"))
                     .child(
-                        div()
-                            .w(px(80.))
+                        h_flex()
+                            .w(px(124.))
                             .flex_shrink_0()
-                            .text_right()
-                            .child("时间轴"),
+                            .justify_between()
+                            .font_family(mono.clone())
+                            .child("0")
+                            .child(SharedString::from(format_duration_ns(flow.duration_ns()))),
                     ),
             )
             .child(timeline)
