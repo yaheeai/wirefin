@@ -214,12 +214,7 @@ impl WirefinApp {
         }
     }
 
-    fn send_ai_question(
-        &mut self,
-        question: String,
-        digest_text: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn send_ai_question(&mut self, question: String, digest_text: String, cx: &mut Context<Self>) {
         if self.ai_in_flight {
             return;
         }
@@ -249,7 +244,12 @@ impl WirefinApp {
         let slot = Arc::clone(&self.ai_pending);
 
         if self.ai_use_cli {
-            let Some(agent) = self.ai_settings.cli_agents.iter().find(|a| a.enabled).cloned()
+            let Some(agent) = self
+                .ai_settings
+                .cli_agents
+                .iter()
+                .find(|a| a.enabled)
+                .cloned()
             else {
                 self.ai_messages.push(AiChatMessage {
                     role: AiChatRole::Error,
@@ -784,175 +784,214 @@ impl WirefinApp {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let brand = hsla(198. / 360., 0.88, 0.58, 1.0);
-        let green = hsla(152. / 360., 0.72, 0.48, 1.0);
-        let green_bg = hsla(152. / 360., 0.72, 0.45, 0.14);
-        let green_bd = hsla(152. / 360., 0.72, 0.48, 0.42);
-        let red = hsla(0., 0.82, 0.62, 1.0);
-        let red_bg = hsla(0., 0.82, 0.55, 0.16);
-        let red_bd = hsla(0., 0.82, 0.60, 0.50);
-        let violet = hsla(262. / 360., 0.85, 0.68, 1.0);
-        let violet_bg = hsla(262. / 360., 0.82, 0.60, 0.18);
-        let violet_bd = hsla(262. / 360., 0.82, 0.64, 0.48);
-        let amber = hsla(38. / 360., 0.88, 0.56, 1.0);
-        let menu_open = self.open_menu.is_some();
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let menu_open = self.open_menu == Some("main");
 
-        TitleBar::new()
-            .child(
-                h_flex()
-                    .flex_1()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .gap(px(5.))
-                            .items_center()
-                            .child(div().text_sm().text_color(brand).child("◈"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Wirefin"),
-                            ),
-                    )
-                    .child(div().w(px(1.)).h(px(14.)).mx_1().bg(border))
-                    .child(
-                        div()
-                            .id("tb-open-file")
-                            .h(px(24.))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(muted)
-                            .hover(|s| s.bg(cx.theme().accent).text_color(fg))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                match pick_capture_file_native() {
-                                    Ok(Some(path)) => this.load_capture_path(&path, cx),
-                                    Ok(None) => {}
-                                    Err(err) => {
-                                        this.update_status = format!("打开文件对话框失败：{err}");
-                                        cx.notify();
+        div().bg(pal.shell).child(
+            TitleBar::new()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap(px(7.))
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(20.))
+                                        .h(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.))
+                                        .bg(pal.brand)
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(pal.primary_fg)
+                                        .child("W"),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child("Wirefin"),
+                                ),
+                        )
+                        .child(div().w(px(1.)).h(px(14.)).mx_1().bg(pal.border))
+                        .child(
+                            div()
+                                .id("iface-picker-btn")
+                                .h(px(26.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(pal.border)
+                                .bg(pal.surface)
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.fg)
+                                .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.capture_ifaces = load_capture_interfaces();
+                                    this.iface_picker_open = true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(if self.capture_running {
+                                            pal.red
+                                        } else if self.capture_perm.is_ready() {
+                                            pal.green
+                                        } else {
+                                            pal.amber
+                                        }),
+                                )
+                                .child(SharedString::from(format!("{} ▾", self.selected_iface))),
+                        )
+                        .child(
+                            div()
+                                .id("live-capture-toggle")
+                                .h(px(26.))
+                                .px(px(12.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if self.capture_running {
+                                    pal.red_bd
+                                } else {
+                                    pal.green_bd
+                                })
+                                .bg(if self.capture_running {
+                                    pal.red_bg
+                                } else {
+                                    pal.green_bg
+                                })
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if self.capture_running {
+                                    pal.red
+                                } else {
+                                    pal.green
+                                })
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.trigger_live_capture_button(cx);
+                                }))
+                                .child(if self.capture_running {
+                                    "■ 停止抓包"
+                                } else {
+                                    "● 开始抓包"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("tb-open-file")
+                                .h(px(26.))
+                                .px(px(9.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    match pick_capture_file_native() {
+                                        Ok(Some(path)) => this.load_capture_path(&path, cx),
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            this.update_status =
+                                                format!("打开文件对话框失败：{err}");
+                                            cx.notify();
+                                        }
                                     }
-                                }
-                            }))
-                            .child("打开"),
-                    )
-                    .child(
-                        div()
-                            .id("iface-picker-btn")
-                            .h(px(24.))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(border)
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(fg)
-                            .hover(|s| s.bg(cx.theme().accent))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.capture_ifaces = load_capture_interfaces();
-                                this.iface_picker_open = true;
-                                cx.notify();
-                            }))
-                            .child(div().size(px(6.)).rounded_full().bg(if self.capture_running {
-                                red
-                            } else if self.capture_perm.is_ready() {
-                                green
-                            } else {
-                                amber
-                            }))
-                            .child(SharedString::from(format!("{} ▾", self.selected_iface))),
-                    )
-                    .child(
-                        div()
-                            .id("live-capture-toggle")
-                            .h(px(24.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(if self.capture_running { red_bd } else { green_bd })
-                            .bg(if self.capture_running { red_bg } else { green_bg })
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if self.capture_running { red } else { green })
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.trigger_live_capture_button(cx);
-                            }))
-                            .child(if self.capture_running {
-                                "■ 停止抓包"
-                            } else {
-                                "● 开始抓包"
-                            }),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .child(
-                        div()
-                            .id("ai-toggle")
-                            .h(px(24.))
-                            .px(px(10.))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(if self.ai_open { violet_bd } else { border })
-                            .bg(if self.ai_open { violet_bg } else { cx.theme().sidebar })
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(violet)
-                            .hover(|s| s.bg(violet_bg).border_color(violet_bd))
-                            .on_click(cx.listener(|this, _, _window, cx| this.toggle_ai(cx)))
-                            .child("✦ AI"),
-                    )
-                    .child(
-                        Button::new("restart-update")
-                            .ghost()
-                            .small()
-                            .label("↻")
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.update_status = "检查更新：当前已是 v0.1.0".to_string();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("unified-menu-btn")
-                            .h(px(24.))
-                            .w(px(26.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(if menu_open { fg } else { muted })
-                            .when(menu_open, |el| el.bg(cx.theme().accent))
-                            .hover(|s| s.bg(cx.theme().accent).text_color(fg))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.toggle_menu("main", cx);
-                            }))
-                            .child("⚙"),
-                    ),
-            )
+                                }))
+                                .child("打开文件"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .child(
+                            div()
+                                .id("ai-toggle")
+                                .h(px(28.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if self.ai_open {
+                                    pal.violet_bd
+                                } else {
+                                    pal.border
+                                })
+                                .bg(if self.ai_open {
+                                    pal.violet_bg
+                                } else {
+                                    pal.surface
+                                })
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.violet)
+                                .hover(|s| s.bg(pal.violet_bg).border_color(pal.violet_bd))
+                                .on_click(cx.listener(|this, _, _window, cx| this.toggle_ai(cx)))
+                                .child("✦ AI"),
+                        )
+                        .child(
+                            div()
+                                .id("tb-theme-toggle")
+                                .w(px(30.))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_base()
+                                .text_color(pal.muted)
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_theme(window, cx);
+                                }))
+                                .child(if dark { "☀" } else { "☾" }),
+                        )
+                        .child(
+                            div()
+                                .id("unified-menu-btn")
+                                .w(px(32.))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_lg()
+                                .text_color(if menu_open { pal.fg } else { pal.muted })
+                                .when(menu_open, |el| el.bg(pal.surface_hover))
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.toggle_menu("main", cx);
+                                }))
+                                .child("⚙"),
+                        ),
+                ),
+        )
     }
 
     fn menu_item(
@@ -1108,14 +1147,16 @@ impl WirefinApp {
     }
 
     fn render_flows(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().sidebar;
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let active_bg = cx.theme().accent;
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let bg = pal.shell;
+        let border = pal.border;
+        let muted = pal.muted;
+        let active_bg = pal.surface_selected;
         let mono = cx.theme().mono_font_family.clone();
-        let err_color = hsla(0., 0.72, 0.58, 1.0);
-        let warn_color = hsla(38. / 360., 0.85, 0.55, 1.0);
-        let ok_color = hsla(142. / 360., 0.55, 0.48, 1.0);
+        let err_color = pal.red;
+        let warn_color = pal.amber;
+        let ok_color = pal.green;
 
         let flows = visible_flows(
             &self.flows,
@@ -1173,23 +1214,41 @@ impl WirefinApp {
                 let dur = format_duration_ns(flow.duration_ns());
                 let title = flow.title.clone();
                 let proto = flow.app_proto.label();
-                let (proto_fg, proto_bg, proto_bd) = proto_badge_colors(flow.app_proto);
+                let (proto_fg, proto_bg, proto_bd) = proto_badge_colors(flow.app_proto, dark);
 
+                let row_tint = if selected {
+                    active_bg
+                } else {
+                    match flow.severity {
+                        Severity::Error => pal.red_bg,
+                        Severity::Warn => pal.amber_bg,
+                        Severity::Ok => bg,
+                    }
+                };
                 list = list.child(
                     h_flex()
                         .id(("flow-row", fid.0))
-                        .pl_2()
-                        .pr_1()
-                        .py_2()
-                        .gap_1()
-                        .border_b_1()
-                        .border_l_2()
+                        .mx(px(6.))
+                        .my(px(2.))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .py(px(7.))
+                        .gap(px(6.))
+                        .rounded(px(7.))
+                        .border_1()
                         .border_color(if selected {
-                            hsla(210. / 360., 0.85, 0.58, 1.0)
+                            pal.primary
                         } else {
-                            border
+                            hsla(0., 0., 0., 0.)
                         })
-                        .bg(if selected { active_bg } else { bg })
+                        .bg(row_tint)
+                        .hover(|s| {
+                            if selected {
+                                s.bg(active_bg)
+                            } else {
+                                s.bg(pal.surface_hover)
+                            }
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.select_flow(fid, cx);
@@ -1832,11 +1891,13 @@ impl WirefinApp {
     }
 
     fn render_packet(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let bg = pal.workspace;
+        let border = pal.border;
+        let muted = pal.muted;
         let mono = cx.theme().mono_font_family.clone();
-        let active_bg = cx.theme().accent;
+        let active_bg = pal.surface_selected;
 
         let Some(pkt) = self.current_packet() else {
             return v_flex().size_full().bg(bg);
@@ -1877,7 +1938,7 @@ impl WirefinApp {
             let l_range = layer.byte_range;
             let l_label = format!("{} · {}", level.label(), layer.title);
             let is_layer_focused = focus_range == Some(l_range);
-            let (layer_fg, layer_bg, layer_bd) = layer_badge_colors(level);
+            let (layer_fg, layer_bg, layer_bd) = layer_badge_colors(level, dark);
 
             let mut card = v_flex()
                 .rounded(px(4.))
@@ -1983,9 +2044,7 @@ impl WirefinApp {
             tree = tree.child(
                 div()
                     .pl(px(indent))
-                    .when(idx > 0, |el| {
-                        el.border_l_2().border_color(layer_bd)
-                    })
+                    .when(idx > 0, |el| el.border_l_2().border_color(layer_bd))
                     .child(card),
             );
         }
@@ -2324,10 +2383,26 @@ impl WirefinApp {
         };
 
         let quick_prompts: [(&'static str, &'static str, &'static str); 4] = [
-            ("qp-root", "诊断根因", "分析当前会话是否存在异常或中断，给出最可能的根因和验证步骤。"),
-            ("qp-lat", "分析耗时", "拆解当前会话各阶段耗时，找出延迟瓶颈并给出优化建议。"),
-            ("qp-sec", "安全检查", "检查当前会话的协议、加密状态与异常行为，指出潜在安全或配置风险。"),
-            ("qp-sum", "交互总结", "用 3-5 条要点简明总结这次网络交互的完整过程和结果。"),
+            (
+                "qp-root",
+                "诊断根因",
+                "分析当前会话是否存在异常或中断，给出最可能的根因和验证步骤。",
+            ),
+            (
+                "qp-lat",
+                "分析耗时",
+                "拆解当前会话各阶段耗时，找出延迟瓶颈并给出优化建议。",
+            ),
+            (
+                "qp-sec",
+                "安全检查",
+                "检查当前会话的协议、加密状态与异常行为，指出潜在安全或配置风险。",
+            ),
+            (
+                "qp-sum",
+                "交互总结",
+                "用 3-5 条要点简明总结这次网络交互的完整过程和结果。",
+            ),
         ];
 
         let mut quick_row = h_flex().flex_wrap().gap(px(5.));
@@ -2362,7 +2437,11 @@ impl WirefinApp {
             .gap_2();
 
         // Collapsible context digest card
-        let chevron = if self.ai_digest_expanded { "▾" } else { "▸" };
+        let chevron = if self.ai_digest_expanded {
+            "▾"
+        } else {
+            "▸"
+        };
         let redact_tag = if self.ai_settings.redaction_enabled {
             "已脱敏"
         } else {
@@ -2461,12 +2540,9 @@ impl WirefinApp {
                             .text_color(violet)
                             .child("✦ 点击上方快捷诊断，或在下方直接提问"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("问题会自动携带已脱敏的会话链时序与异常断口，不包含敏感凭证与原始 Hex。"),
-                    ),
+                    .child(div().text_xs().text_color(muted).child(
+                        "问题会自动携带已脱敏的会话链时序与异常断口，不包含敏感凭证与原始 Hex。",
+                    )),
             );
         } else {
             for (mi, msg) in self.ai_messages.iter().enumerate() {
@@ -2516,7 +2592,10 @@ impl WirefinApp {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(violet)
-                                                .child(SharedString::from(format!("✦ {}", msg.meta))),
+                                                .child(SharedString::from(format!(
+                                                    "✦ {}",
+                                                    msg.meta
+                                                ))),
                                         )
                                         .child(
                                             div()
@@ -2533,7 +2612,9 @@ impl WirefinApp {
                                                         this.update_status =
                                                             match copy_text_to_clipboard(&copy_body)
                                                             {
-                                                                Ok(()) => "已复制 AI 回复".to_string(),
+                                                                Ok(()) => {
+                                                                    "已复制 AI 回复".to_string()
+                                                                }
                                                                 Err(e) => format!("复制失败：{e}"),
                                                             };
                                                         cx.notify();
@@ -2775,7 +2856,11 @@ impl WirefinApp {
                                         let q = this.ai_prompt_input.read(cx).value().to_string();
                                         this.send_ai_question(q, digest_for_send.clone(), cx);
                                     }))
-                                    .child(if self.ai_in_flight { "分析中…" } else { "发送 ↵" }),
+                                    .child(if self.ai_in_flight {
+                                        "分析中…"
+                                    } else {
+                                        "发送 ↵"
+                                    }),
                             ),
                     ),
             )
@@ -3782,11 +3867,12 @@ impl WirefinApp {
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().sidebar;
-        let muted = cx.theme().muted_foreground;
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let border = pal.border;
+        let bg = pal.shell;
+        let muted = pal.muted;
         let mono = cx.theme().mono_font_family.clone();
-        let ok = hsla(142. / 360., 0.55, 0.45, 1.0);
+        let ok = pal.green;
         let flow_count = self.flows.len();
         let pkt_count: usize = self.flows.iter().map(|f| f.packet_count()).sum();
 
@@ -3821,13 +3907,18 @@ impl WirefinApp {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(div().size(px(6.)).rounded_full().bg(if self.capture_running {
-                                hsla(0., 0.82, 0.60, 1.0)
-                            } else if self.capture_perm.is_ready() {
-                                ok
-                            } else {
-                                hsla(38. / 360., 0.88, 0.56, 1.0)
-                            }))
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if self.capture_running {
+                                        hsla(0., 0.82, 0.60, 1.0)
+                                    } else if self.capture_perm.is_ready() {
+                                        ok
+                                    } else {
+                                        hsla(38. / 360., 0.88, 0.56, 1.0)
+                                    }),
+                            )
                             .child(
                                 div()
                                     .font_family(mono.clone())
@@ -3948,8 +4039,9 @@ impl Render for WirefinApp {
         }
         self.reconcile_selection();
 
-        let background = cx.theme().background;
-        let foreground = cx.theme().foreground;
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let background = pal.workspace;
+        let foreground = pal.fg;
         let packet_open = self.current_packet().is_some();
 
         let mut panels = h_resizable("wirefin-panels")
@@ -4011,36 +4103,141 @@ impl Render for WirefinApp {
     }
 }
 
-fn proto_badge_colors(proto: AppProto) -> (Hsla, Hsla, Hsla) {
+#[derive(Debug, Clone, Copy)]
+struct UiPalette {
+    shell: Hsla,
+    workspace: Hsla,
+    surface: Hsla,
+    surface_hover: Hsla,
+    surface_selected: Hsla,
+    border: Hsla,
+    border_strong: Hsla,
+    fg: Hsla,
+    muted: Hsla,
+    faint: Hsla,
+    brand: Hsla,
+    primary: Hsla,
+    primary_fg: Hsla,
+    violet: Hsla,
+    violet_bg: Hsla,
+    violet_bd: Hsla,
+    green: Hsla,
+    green_bg: Hsla,
+    green_bd: Hsla,
+    red: Hsla,
+    red_bg: Hsla,
+    red_bd: Hsla,
+    amber: Hsla,
+    amber_bg: Hsla,
+    blue: Hsla,
+}
+
+fn ui_palette(dark: bool) -> UiPalette {
+    if dark {
+        UiPalette {
+            shell: hsla(224. / 360., 0.16, 0.105, 1.0),
+            workspace: hsla(224. / 360., 0.18, 0.075, 1.0),
+            surface: hsla(223. / 360., 0.15, 0.140, 1.0),
+            surface_hover: hsla(223. / 360., 0.16, 0.180, 1.0),
+            surface_selected: hsla(216. / 360., 0.36, 0.195, 1.0),
+            border: hsla(223. / 360., 0.14, 0.205, 1.0),
+            border_strong: hsla(223. / 360., 0.16, 0.285, 1.0),
+            fg: hsla(220. / 360., 0.22, 0.93, 1.0),
+            muted: hsla(220. / 360., 0.12, 0.62, 1.0),
+            faint: hsla(220. / 360., 0.10, 0.45, 1.0),
+            brand: hsla(160. / 360., 0.76, 0.44, 1.0),
+            primary: hsla(215. / 360., 0.90, 0.58, 1.0),
+            primary_fg: hsla(0., 0., 1.0, 1.0),
+            violet: hsla(262. / 360., 0.88, 0.72, 1.0),
+            violet_bg: hsla(262. / 360., 0.80, 0.58, 0.16),
+            violet_bd: hsla(262. / 360., 0.80, 0.64, 0.44),
+            green: hsla(152. / 360., 0.72, 0.50, 1.0),
+            green_bg: hsla(152. / 360., 0.72, 0.44, 0.16),
+            green_bd: hsla(152. / 360., 0.72, 0.48, 0.44),
+            red: hsla(0., 0.84, 0.64, 1.0),
+            red_bg: hsla(0., 0.78, 0.52, 0.14),
+            red_bd: hsla(0., 0.78, 0.58, 0.44),
+            amber: hsla(38. / 360., 0.92, 0.58, 1.0),
+            amber_bg: hsla(38. / 360., 0.88, 0.50, 0.13),
+            blue: hsla(206. / 360., 0.88, 0.64, 1.0),
+        }
+    } else {
+        UiPalette {
+            shell: hsla(240. / 360., 0.10, 0.925, 1.0),
+            workspace: hsla(0., 0., 0.985, 1.0),
+            surface: hsla(0., 0., 1.0, 1.0),
+            surface_hover: hsla(220. / 360., 0.14, 0.935, 1.0),
+            surface_selected: hsla(214. / 360., 0.75, 0.93, 1.0),
+            border: hsla(220. / 360., 0.12, 0.855, 1.0),
+            border_strong: hsla(220. / 360., 0.14, 0.76, 1.0),
+            fg: hsla(224. / 360., 0.24, 0.14, 1.0),
+            muted: hsla(220. / 360., 0.10, 0.42, 1.0),
+            faint: hsla(220. / 360., 0.08, 0.56, 1.0),
+            brand: hsla(160. / 360., 0.78, 0.36, 1.0),
+            primary: hsla(216. / 360., 0.88, 0.50, 1.0),
+            primary_fg: hsla(0., 0., 1.0, 1.0),
+            violet: hsla(262. / 360., 0.76, 0.50, 1.0),
+            violet_bg: hsla(262. / 360., 0.75, 0.55, 0.11),
+            violet_bd: hsla(262. / 360., 0.75, 0.52, 0.34),
+            green: hsla(152. / 360., 0.76, 0.34, 1.0),
+            green_bg: hsla(152. / 360., 0.72, 0.42, 0.12),
+            green_bd: hsla(152. / 360., 0.72, 0.38, 0.38),
+            red: hsla(0., 0.76, 0.48, 1.0),
+            red_bg: hsla(0., 0.76, 0.52, 0.10),
+            red_bd: hsla(0., 0.76, 0.50, 0.36),
+            amber: hsla(34. / 360., 0.90, 0.42, 1.0),
+            amber_bg: hsla(38. / 360., 0.90, 0.50, 0.12),
+            blue: hsla(208. / 360., 0.86, 0.46, 1.0),
+        }
+    }
+}
+
+fn proto_badge_colors(proto: AppProto, dark: bool) -> (Hsla, Hsla, Hsla) {
     let hue = match proto {
         AppProto::Https | AppProto::Tls => 262. / 360.,
         AppProto::Http1 => 205. / 360.,
-        AppProto::Dns => 38. / 360.,
+        AppProto::Dns => 36. / 360.,
         AppProto::WebSocket => 312. / 360.,
         AppProto::Tcp => 156. / 360.,
         AppProto::Udp => 188. / 360.,
         AppProto::Unknown => 220. / 360.,
     };
-    (
-        hsla(hue, 0.84, 0.68, 1.0),
-        hsla(hue, 0.78, 0.52, 0.14),
-        hsla(hue, 0.78, 0.56, 0.42),
-    )
+    if dark {
+        (
+            hsla(hue, 0.84, 0.70, 1.0),
+            hsla(hue, 0.78, 0.52, 0.15),
+            hsla(hue, 0.78, 0.56, 0.40),
+        )
+    } else {
+        (
+            hsla(hue, 0.78, 0.38, 1.0),
+            hsla(hue, 0.75, 0.52, 0.12),
+            hsla(hue, 0.72, 0.46, 0.34),
+        )
+    }
 }
 
-fn layer_badge_colors(level: LayerLevel) -> (Hsla, Hsla, Hsla) {
+fn layer_badge_colors(level: LayerLevel, dark: bool) -> (Hsla, Hsla, Hsla) {
     let hue = match level {
         LayerLevel::L7 => 262. / 360.,
         LayerLevel::L4 => 205. / 360.,
         LayerLevel::L3 => 156. / 360.,
-        LayerLevel::L2 => 38. / 360.,
+        LayerLevel::L2 => 36. / 360.,
         LayerLevel::L1 => 215. / 360.,
     };
-    (
-        hsla(hue, 0.82, 0.68, 1.0),
-        hsla(hue, 0.75, 0.52, 0.14),
-        hsla(hue, 0.75, 0.56, 0.40),
-    )
+    if dark {
+        (
+            hsla(hue, 0.82, 0.70, 1.0),
+            hsla(hue, 0.75, 0.52, 0.15),
+            hsla(hue, 0.75, 0.56, 0.38),
+        )
+    } else {
+        (
+            hsla(hue, 0.76, 0.38, 1.0),
+            hsla(hue, 0.72, 0.52, 0.12),
+            hsla(hue, 0.70, 0.46, 0.34),
+        )
+    }
 }
 
 fn pick_capture_file_native() -> Result<Option<String>, String> {
