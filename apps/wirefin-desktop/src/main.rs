@@ -2,6 +2,7 @@ mod app;
 mod display_filter;
 mod expert_info;
 mod stats;
+mod tcp_trend;
 mod view_model;
 
 use app::WirefinApp;

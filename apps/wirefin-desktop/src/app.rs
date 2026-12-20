@@ -34,6 +34,7 @@ use wirefin_core::{
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{ExpertSeverity, collect_expert_info};
 use crate::stats::{compute_capture_stats, format_bytes};
+use crate::tcp_trend::compute_tcp_trend;
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
     format_timestamp, next_sort_order, next_time_mode, sort_order_label, time_mode_label,
@@ -159,6 +160,7 @@ pub(crate) struct WirefinApp {
     stats_show_endpoints: bool,
     expert_info_scope: AnalysisScope,
     stats_scope: AnalysisScope,
+    tcp_trend_open: bool,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -244,6 +246,7 @@ impl WirefinApp {
             stats_show_endpoints: false,
             expert_info_scope: AnalysisScope::All,
             stats_scope: AnalysisScope::All,
+            tcp_trend_open: false,
             flow_ctx_pos: None,
         }
     }
@@ -3659,6 +3662,27 @@ impl WirefinApp {
                                         cx.notify();
                                     }))
                                     .child("追踪流"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-tcp-trend")
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(pal.surface)
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .hover(|s| s.bg(pal.surface_hover))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.tcp_trend_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child("趋势"),
                             )
                             .child(
                                 div()
@@ -7629,6 +7653,308 @@ impl WirefinApp {
             )
     }
 
+    fn render_tcp_trend_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let flow = self.current_flow();
+
+        let body: AnyElement = if let Some(flow) = flow {
+            let trend = compute_tcp_trend(flow);
+            let max_delta = trend.max_delta_ms.max(1.0);
+            let max_tp = trend.peak_bucket_bytes.max(1) as f64;
+            let kpi = |label: &'static str, value: String, color: Hsla| {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .gap(px(2.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(div().text_size(px(11.)).text_color(pal.muted).child(label))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color)
+                            .truncate()
+                            .child(SharedString::from(value)),
+                    )
+            };
+
+            let delta_chart_h = 110.0_f32;
+            let tp_chart_h = 96.0_f32;
+
+            v_flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(kpi("总字节", format_bytes(trend.total_bytes), pal.fg))
+                        .child(kpi("总报文", format!("{}", trend.total_packets), pal.fg))
+                        .child(kpi(
+                            "最大间隔 Δt",
+                            format!("{:.1} ms", trend.max_delta_ms),
+                            if trend.max_delta_ms >= 100.0 {
+                                pal.red
+                            } else {
+                                pal.fg
+                            },
+                        ))
+                        .child(kpi(
+                            "平均间隔",
+                            format!("{:.1} ms", trend.avg_delta_ms),
+                            pal.muted,
+                        ))
+                        .child(kpi(
+                            "重传 / 异常",
+                            format!("{} / {}", trend.retrans_count, trend.error_count),
+                            if trend.error_count > 0 {
+                                pal.red
+                            } else if trend.retrans_count > 0 {
+                                pal.amber
+                            } else {
+                                pal.green
+                            },
+                        )),
+                )
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child("抖动 / 包间隔趋势 (Δt)"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.))
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(format!(
+                                            "峰值 {:.1} ms · {} 个采样段（红=错误 琥珀=重传）",
+                                            trend.max_delta_ms,
+                                            trend.delta_bars.len()
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .h(px(delta_chart_h + 8.))
+                                .pt_1()
+                                .px_1()
+                                .gap(px(2.))
+                                .items_end()
+                                .rounded(px(4.))
+                                .bg(pal.workspace)
+                                .children(trend.delta_bars.into_iter().map(|bar| {
+                                    let ratio = (bar.max_delta_ms / max_delta).clamp(0.03, 1.0) as f32;
+                                    let h = (ratio * delta_chart_h).max(3.0);
+                                    let col = if bar.has_error {
+                                        pal.red
+                                    } else if bar.has_retrans {
+                                        pal.amber
+                                    } else if bar.max_delta_ms >= 100.0 {
+                                        pal.amber
+                                    } else {
+                                        pal.blue
+                                    };
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(2.))
+                                        .h(px(h))
+                                        .rounded(px(2.))
+                                        .bg(col)
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .p_3()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child("吞吐分布趋势 (Bytes / 时间桶)"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.))
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(format!(
+                                            "单桶峰值 {} · 总时长 {:.1} ms",
+                                            format_bytes(trend.peak_bucket_bytes),
+                                            trend.duration_ms
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .h(px(tp_chart_h + 8.))
+                                .pt_1()
+                                .px_1()
+                                .gap(px(3.))
+                                .items_end()
+                                .rounded(px(4.))
+                                .bg(pal.workspace)
+                                .children(trend.throughput_buckets.into_iter().map(|b| {
+                                    let h = if b.bytes == 0 {
+                                        2.0
+                                    } else {
+                                        ((b.bytes as f64 / max_tp).clamp(0.05, 1.0) as f32
+                                            * tp_chart_h)
+                                            .max(4.0)
+                                    };
+                                    let col = if b.bytes == 0 {
+                                        pal.border
+                                    } else {
+                                        pal.green
+                                    };
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(3.))
+                                        .h(px(h))
+                                        .rounded(px(2.))
+                                        .bg(col)
+                                })),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(div().text_sm().text_color(pal.fg).child("请先选择一条会话"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child("在左侧 FLOWS 列表点击任意会话后即可查看其延迟与吞吐趋势图。"),
+                )
+                .into_any_element()
+        };
+
+        let subtitle = flow
+            .map(|f| format!("{} · {} ↔ {}", f.app_proto.label(), f.key.client, f.key.server))
+            .unwrap_or_else(|| "未选中会话".to_string());
+
+        div()
+            .id("tcp-trend-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(hsla(0., 0., 0., 0.55))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.tcp_trend_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("tcp-trend-card")
+                    .occlude()
+                    .w(px(780.))
+                    .h(px(470.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.shell)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child("单流 TCP 趋势图 · 延迟抖动与吞吐"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(SharedString::from(subtitle)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("tcp-trend-close")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.tcp_trend_open = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(body),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let border = pal.border;
@@ -8155,6 +8481,9 @@ impl Render for WirefinApp {
             })
             .when(self.stats_open, |this| {
                 this.child(self.render_stats_modal(cx))
+            })
+            .when(self.tcp_trend_open, |this| {
+                this.child(self.render_tcp_trend_modal(cx))
             })
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_toggle_ai))
