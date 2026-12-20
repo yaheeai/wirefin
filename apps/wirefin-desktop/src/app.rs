@@ -1222,11 +1222,27 @@ impl WirefinApp {
                         .bg(bg_c)
                         .cursor_pointer()
                         .hover(|s| s.border_color(fg_c))
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.select_packet(pid, cx);
-                            this.follow_stream_open = false;
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.select_packet(pid, cx);
+                                if let Some(flow) = this.current_flow() {
+                                    for st in &flow.stages {
+                                        if let Some(pos) =
+                                            st.packets.iter().position(|p| p.id == pid)
+                                        {
+                                            if pos >= this.timeflow_pkt_limit {
+                                                this.timeflow_pkt_limit = pos + 50;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                this.follow_stream_open = false;
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             h_flex()
                                 .justify_between()
@@ -6599,14 +6615,45 @@ impl WirefinApp {
                         .bg(pal.surface)
                         .cursor_pointer()
                         .hover(|s| s.bg(pal.surface_hover))
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.select_flow(fid, cx);
-                            if let Some(packet_id) = pid {
-                                this.select_packet(packet_id, cx);
-                            }
-                            this.expert_info_open = false;
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                // Clear flow filter if the target flow would otherwise be hidden
+                                let target_visible = this
+                                    .compute_visible_flows()
+                                    .0
+                                    .iter()
+                                    .any(|f| f.id == fid);
+                                if !target_visible {
+                                    this.filter.clear_all();
+                                    this.search_input.update(cx, |input, cx| {
+                                        input.set_value("", _window, cx);
+                                    });
+                                }
+                                this.select_flow(fid, cx);
+                                if let Some(packet_id) = pid {
+                                    this.select_packet(packet_id, cx);
+                                    // Ensure stage packet limit covers the jumped packet
+                                    if let Some(flow) = this.current_flow() {
+                                        for st in &flow.stages {
+                                            if let Some(pos) = st
+                                                .packets
+                                                .iter()
+                                                .position(|p| p.id == packet_id)
+                                            {
+                                                if pos >= this.timeflow_pkt_limit {
+                                                    this.timeflow_pkt_limit = pos + 50;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                this.expert_info_open = false;
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -6686,10 +6733,14 @@ impl WirefinApp {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.55))
-            .on_click(cx.listener(|this, _, _window, cx| {
-                this.expert_info_open = false;
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.expert_info_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child(
                 v_flex()
                     .id("expert-info-card")
