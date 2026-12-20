@@ -1894,22 +1894,55 @@ impl WirefinApp {
                             div()
                                 .id(("pin-flow", fid.0))
                                 .w(px(22.))
+                                .h(px(22.))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(4.))
                                 .cursor_pointer()
-                                .text_xs()
-                                .text_color(if pinned {
-                                    hsla(42. / 360., 0.90, 0.55, 1.0)
-                                } else {
-                                    muted
-                                })
+                                .hover(|s| s.bg(pal.surface_hover))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     this.toggle_pin(fid, cx);
                                 }))
-                                .child(if pinned { "★" } else { "☆" }),
+                                .child({
+                                    let pin_color = if pinned { pal.brand } else { muted };
+                                    v_flex()
+                                        .w(px(12.))
+                                        .h(px(14.))
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .w(px(8.))
+                                                .h(px(2.))
+                                                .rounded(px(1.))
+                                                .bg(pin_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(5.))
+                                                .h(px(4.))
+                                                .when(pinned, |d| d.bg(pin_color))
+                                                .when(!pinned, |d| {
+                                                    d.border_1().border_color(pin_color)
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(10.))
+                                                .h(px(2.))
+                                                .rounded(px(1.))
+                                                .bg(pin_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(1.5))
+                                                .h(px(4.))
+                                                .rounded(px(0.75))
+                                                .bg(pin_color),
+                                        )
+                                }),
                         ),
                 );
             }
