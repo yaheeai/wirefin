@@ -13,8 +13,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Window, actions, div, hsla,
-    px,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Window,
+    actions, div, hsla, point, px,
 };
 use wirefin_ai::{
     AiContextScope, AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
@@ -127,6 +127,10 @@ pub(crate) struct WirefinApp {
     open_menu: Option<&'static str>,
     timeflow_pkt_limit: usize,
     flows_render_limit: usize,
+    flows_scroll: ScrollHandle,
+    timeflow_scroll: ScrollHandle,
+    hovered_flow_dot: Option<usize>,
+    hovered_tf_dot: Option<usize>,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -198,6 +202,10 @@ impl WirefinApp {
             open_menu: None,
             timeflow_pkt_limit: 200,
             flows_render_limit: 120,
+            flows_scroll: ScrollHandle::new(),
+            timeflow_scroll: ScrollHandle::new(),
+            hovered_flow_dot: None,
+            hovered_tf_dot: None,
             flow_ctx_pos: None,
         }
     }
@@ -1734,7 +1742,10 @@ impl WirefinApp {
         let mut list = v_flex()
             .id("flows-scroll")
             .flex_1()
+            .h_full()
+            .min_w_0()
             .min_h_0()
+            .track_scroll(&self.flows_scroll)
             .overflow_y_scroll();
         if flows.is_empty() {
             list =
@@ -2001,7 +2012,9 @@ impl WirefinApp {
             let dot_count = n.min(MAX_FLOW_DOTS);
             let mut rail = v_flex()
                 .id("flows-dot-rail")
+                .relative()
                 .w(px(14.))
+                .h_full()
                 .flex_shrink_0()
                 .my_2()
                 .mr_1()
@@ -2017,63 +2030,105 @@ impl WirefinApp {
                 let end = ((di + 1) * n / dot_count).max(start + 1).min(n);
                 let bucket = &flows[start..end];
                 let mut is_sel = false;
-                let mut worst = Severity::Ok;
-                let mut target_id = bucket[0].id;
+                let mut err_cnt = 0usize;
+                let mut warn_cnt = 0usize;
+                let mut target_flow = bucket[0];
                 for f in bucket {
                     if self.selection.selected_flow == Some(f.id) {
                         is_sel = true;
-                        target_id = f.id;
+                        target_flow = f;
                     }
                     match f.severity {
                         Severity::Error => {
-                            if worst != Severity::Error {
-                                target_id = f.id;
+                            if !is_sel && err_cnt == 0 {
+                                target_flow = f;
                             }
-                            worst = Severity::Error;
+                            err_cnt += 1;
                         }
-                        Severity::Warn if worst == Severity::Ok => {
-                            worst = Severity::Warn;
-                            target_id = f.id;
+                        Severity::Warn => {
+                            if !is_sel && err_cnt == 0 && warn_cnt == 0 {
+                                target_flow = f;
+                            }
+                            warn_cnt += 1;
                         }
                         _ => {}
                     }
                 }
-                let dot_sz = if is_sel { px(7.) } else { px(4.) };
+                let target_id = target_flow.id;
+                let tip_label = format!(
+                    "{} · {}",
+                    target_flow.title,
+                    format_duration_ns(target_flow.duration_ns())
+                );
+                let is_hovered = self.hovered_flow_dot == Some(di);
+                let ratio = if dot_count <= 1 {
+                    0.0_f32
+                } else {
+                    di as f32 / (dot_count - 1) as f32
+                };
+                let dot_sz = if is_sel || is_hovered { px(7.) } else { px(4.) };
                 let dot_bg = if is_sel {
                     pal.fg
+                } else if is_hovered {
+                    pal.brand
+                } else if err_cnt * 4 >= bucket.len() {
+                    err_color
+                } else if (err_cnt + warn_cnt) * 4 >= bucket.len() {
+                    warn_color
                 } else {
-                    match worst {
-                        Severity::Error => err_color,
-                        Severity::Warn => warn_color,
-                        Severity::Ok => pal.faint,
-                    }
+                    pal.faint
                 };
                 rail = rail.child(
                     div()
                         .id(("flow-dot", di))
-                        .w(px(10.))
+                        .relative()
+                        .w(px(12.))
                         .h(px(10.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            if *hovered {
+                                this.hovered_flow_dot = Some(di);
+                                let max_y = this.flows_scroll.max_offset().height;
+                                this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
+                            } else if this.hovered_flow_dot == Some(di) {
+                                this.hovered_flow_dot = None;
+                            }
+                            cx.notify();
+                        }))
                         .on_click(cx.listener(move |this, _, _window, cx| {
+                            let max_y = this.flows_scroll.max_offset().height;
+                            this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
                             this.select_flow(target_id, cx);
                         }))
-                        .child(
-                            div()
-                                .w(dot_sz)
-                                .h(dot_sz)
-                                .rounded(px(4.))
-                                .bg(dot_bg),
-                        ),
+                        .child(div().w(dot_sz).h(dot_sz).rounded(px(4.)).bg(dot_bg))
+                        .when(is_hovered, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(18.))
+                                    .max_w(px(220.))
+                                    .px_2()
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(pal.border_strong)
+                                    .bg(pal.surface)
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .truncate()
+                                    .child(SharedString::from(tip_label)),
+                            )
+                        }),
                 );
             }
             Some(rail)
         };
-
         v_flex()
             .size_full()
+            .overflow_hidden()
             .bg(bg)
             .child(
                 h_flex()
@@ -2236,6 +2291,8 @@ impl WirefinApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
+                    .items_stretch()
                     .child(list)
                     .when_some(flow_rail, |el, rail| el.child(rail)),
             )
@@ -2348,7 +2405,10 @@ impl WirefinApp {
         let mut timeline = v_flex()
             .id("timeflow-scroll")
             .flex_1()
+            .h_full()
+            .min_w_0()
             .min_h_0()
+            .track_scroll(&self.timeflow_scroll)
             .overflow_y_scroll();
 
         for stage in &flow.stages {
@@ -2754,6 +2814,7 @@ impl WirefinApp {
 
         v_flex()
             .size_full()
+            .overflow_hidden()
             .bg(bg)
             .child(
                 h_flex()
@@ -2868,11 +2929,10 @@ impl WirefinApp {
             )
             .child({
                 const MAX_TF_DOTS: usize = 28;
-                // 汇总会话内所有包（或空时退回空轨）用于右侧圆点定位导航条
-                let mut tf_items: Vec<(PacketId, Direction, bool)> = Vec::new();
+                let mut tf_items: Vec<&DecodedPacket> = Vec::new();
                 for st in &flow.stages {
                     for p in &st.packets {
-                        tf_items.push((p.id, p.direction, selected_pkt_id == Some(p.id)));
+                        tf_items.push(p);
                     }
                 }
                 let tf_rail = if tf_items.is_empty() {
@@ -2882,7 +2942,9 @@ impl WirefinApp {
                     let dot_count = n.min(MAX_TF_DOTS);
                     let mut rail = v_flex()
                         .id("timeflow-dot-rail")
+                        .relative()
                         .w(px(14.))
+                        .h_full()
                         .flex_shrink_0()
                         .my_2()
                         .mr_1()
@@ -2898,36 +2960,51 @@ impl WirefinApp {
                         let end = ((di + 1) * n / dot_count).max(start + 1).min(n);
                         let bucket = &tf_items[start..end];
                         let mut is_sel = false;
-                        let mut has_err = false;
-                        let mut has_retrans = false;
-                        let mut target_pid = bucket[0].0;
-                        for &(pid, dir, sel) in bucket {
-                            if sel {
+                        let mut err_cnt = 0usize;
+                        let mut retrans_cnt = 0usize;
+                        let mut target_pkt = bucket[0];
+                        for &p in bucket {
+                            if selected_pkt_id == Some(p.id) {
                                 is_sel = true;
-                                target_pid = pid;
+                                target_pkt = p;
                             }
-                            match dir {
+                            match p.direction {
                                 Direction::Error => {
-                                    if !has_err && !is_sel {
-                                        target_pid = pid;
+                                    if !is_sel && err_cnt == 0 {
+                                        target_pkt = p;
                                     }
-                                    has_err = true;
+                                    err_cnt += 1;
                                 }
                                 Direction::Retransmission => {
-                                    if !has_err && !has_retrans && !is_sel {
-                                        target_pid = pid;
+                                    if !is_sel && err_cnt == 0 && retrans_cnt == 0 {
+                                        target_pkt = p;
                                     }
-                                    has_retrans = true;
+                                    retrans_cnt += 1;
                                 }
                                 _ => {}
                             }
                         }
-                        let dot_sz = if is_sel { px(7.) } else { px(4.) };
+                        let target_pid = target_pkt.id;
+                        let tip_label = format!(
+                            "#{} · +{} · {}",
+                            target_pkt.frame_no,
+                            format_duration_ns(target_pkt.rel_ns),
+                            target_pkt.summary
+                        );
+                        let is_hovered = self.hovered_tf_dot == Some(di);
+                        let ratio = if dot_count <= 1 {
+                            0.0_f32
+                        } else {
+                            di as f32 / (dot_count - 1) as f32
+                        };
+                        let dot_sz = if is_sel || is_hovered { px(7.) } else { px(4.) };
                         let dot_bg = if is_sel {
                             pal.fg
-                        } else if has_err {
+                        } else if is_hovered {
+                            pal.brand
+                        } else if err_cnt > 0 {
                             err_color
-                        } else if has_retrans {
+                        } else if retrans_cnt > 0 {
                             warn_color
                         } else {
                             pal.faint
@@ -2935,22 +3012,49 @@ impl WirefinApp {
                         rail = rail.child(
                             div()
                                 .id(("tf-dot", di))
-                                .w(px(10.))
+                                .relative()
+                                .w(px(12.))
                                 .h(px(10.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
+                                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                                    if *hovered {
+                                        this.hovered_tf_dot = Some(di);
+                                        let max_y = this.timeflow_scroll.max_offset().height;
+                                        this.timeflow_scroll
+                                            .set_offset(point(px(0.), -(max_y * ratio)));
+                                    } else if this.hovered_tf_dot == Some(di) {
+                                        this.hovered_tf_dot = None;
+                                    }
+                                    cx.notify();
+                                }))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
+                                    let max_y = this.timeflow_scroll.max_offset().height;
+                                    this.timeflow_scroll
+                                        .set_offset(point(px(0.), -(max_y * ratio)));
                                     this.select_packet(target_pid, cx);
                                 }))
-                                .child(
-                                    div()
-                                        .w(dot_sz)
-                                        .h(dot_sz)
-                                        .rounded(px(4.))
-                                        .bg(dot_bg),
-                                ),
+                                .child(div().w(dot_sz).h(dot_sz).rounded(px(4.)).bg(dot_bg))
+                                .when(is_hovered, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .right(px(18.))
+                                            .max_w(px(260.))
+                                            .px_2()
+                                            .py(px(3.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(pal.border_strong)
+                                            .bg(pal.surface)
+                                            .text_xs()
+                                            .text_color(pal.fg)
+                                            .truncate()
+                                            .child(SharedString::from(tip_label)),
+                                    )
+                                }),
                         );
                     }
                     Some(rail)
@@ -2959,6 +3063,8 @@ impl WirefinApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
+                    .items_stretch()
                     .child(timeline)
                     .when_some(tf_rail, |el, rail| el.child(rail))
             })
@@ -5990,7 +6096,7 @@ impl Render for WirefinApp {
             .child(if is_empty_start {
                 self.render_empty_workspace(cx).into_any_element()
             } else {
-                div().flex_1().min_h_0().child(panels).into_any_element()
+                div().flex_1().min_h_0().overflow_hidden().child(panels).into_any_element()
             })
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
