@@ -1038,103 +1038,164 @@ impl WirefinApp {
 
     fn render_menu_overlay(
         &self,
-        _menu_id: &'static str,
+        menu_id: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().popover;
+        let pal = ui_palette(cx.theme().mode.is_dark());
 
-        let panel = v_flex()
-            .absolute()
-            .top(px(34.))
-            .right(px(10.))
-            .min_w(px(236.))
-            .p(px(4.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .shadow_md()
-            .child(self.menu_item(
-                "m-open-file-dialog",
-                "打开抓包文件...",
-                None,
-                |this, _, cx| match pick_capture_file_native() {
-                    Ok(Some(path)) => this.load_capture_path(&path, cx),
-                    Ok(None) => {}
-                    Err(err) => {
-                        this.update_status = format!("打开文件对话框失败：{err}");
-                    }
-                },
-                cx,
-            ))
-            .child(self.menu_item(
-                "m-open-demo",
-                "加载演示样本 (demo.pcapng)",
-                None,
-                |this, _, cx| this.load_demo(cx),
-                cx,
-            ))
-            .child(self.menu_sep(cx))
-            .child(self.menu_item(
-                "m-time-mode",
-                "切换时间格式 (+ms / Δms / 时钟)",
-                None,
-                |this, _, _| {
-                    this.time_mode = next_time_mode(this.time_mode);
-                },
-                cx,
-            ))
-            .child(self.menu_item(
-                "m-toggle-stages",
-                "展开 / 折叠所有阶段",
-                None,
-                |this, _, cx| this.toggle_all_stages(cx),
-                cx,
-            ))
-            .child(self.menu_item(
-                "m-clear-filters",
-                "清除全部筛选",
-                None,
-                |this, _, _| {
-                    this.filter.clear_all();
-                    this.reconcile_selection();
-                },
-                cx,
-            ))
-            .child(self.menu_sep(cx))
-            .child(self.menu_item(
-                "m-pick-iface",
-                "选择抓包网卡...",
-                None,
-                |this, _, _| {
-                    this.capture_ifaces = load_capture_interfaces();
-                    this.iface_picker_open = true;
-                },
-                cx,
-            ))
-            .child(self.menu_item(
-                "m-refresh-perm",
-                "重新检测抓包权限",
-                None,
-                |this, _, cx| this.refresh_capture_probe(cx),
-                cx,
-            ))
-            .child(self.menu_item(
-                "m-toggle-theme",
-                "切换深色 / 浅色主题",
-                Some("T"),
-                |this, window, cx| this.toggle_theme(window, cx),
-                cx,
-            ))
-            .child(self.menu_sep(cx))
-            .child(self.menu_item(
-                "m-settings",
-                "偏好设置、AI 与关于...",
-                Some("⌘,"),
-                |this, window, cx| this.open_settings(window, cx),
-                cx,
-            ));
+        let panel = if menu_id == "flow_more" {
+            let cur_flow_id = self.current_flow().map(|f| f.id);
+            let cur_host = self.current_flow().map(|f| f.service_name.clone());
+            let host_only = cur_host.clone();
+            let host_hide = cur_host;
+
+            v_flex()
+                .absolute()
+                .top(px(74.))
+                .right(if self.ai_open { px(340.) } else { px(24.) })
+                .min_w(px(210.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pal.border_strong)
+                .bg(pal.surface)
+                .shadow_md()
+                .child(self.menu_item(
+                    "fm-only-host",
+                    "仅看此 Host",
+                    None,
+                    move |this, _, _| {
+                        if let Some(ref h) = host_only {
+                            this.filter.only_hosts.insert(h.clone());
+                            this.reconcile_selection();
+                        }
+                    },
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "fm-hide-host",
+                    "隐藏此 Host",
+                    None,
+                    move |this, _, _| {
+                        if let Some(ref h) = host_hide {
+                            this.filter.excluded_hosts.insert(h.clone());
+                            this.reconcile_selection();
+                        }
+                    },
+                    cx,
+                ))
+                .child(self.menu_sep(cx))
+                .child(self.menu_item(
+                    "fm-export",
+                    "导出当前流 (.pcapng)",
+                    None,
+                    move |this, _, cx| {
+                        if let Some(fid) = cur_flow_id {
+                            this.export_flow_pcapng(fid, cx);
+                        }
+                    },
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "fm-toggle-stages",
+                    "折叠 / 展开全部阶段",
+                    None,
+                    |this, _, cx| this.toggle_all_stages(cx),
+                    cx,
+                ))
+        } else {
+            v_flex()
+                .absolute()
+                .top(px(38.))
+                .right(px(10.))
+                .min_w(px(240.))
+                .p(px(5.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pal.border_strong)
+                .bg(pal.surface)
+                .shadow_md()
+                .child(self.menu_item(
+                    "m-open-file-dialog",
+                    "打开抓包文件...",
+                    None,
+                    |this, _, cx| match pick_capture_file_native() {
+                        Ok(Some(path)) => this.load_capture_path(&path, cx),
+                        Ok(None) => {}
+                        Err(err) => {
+                            this.update_status = format!("打开文件对话框失败：{err}");
+                        }
+                    },
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "m-open-demo",
+                    "加载演示样本 (demo.pcapng)",
+                    None,
+                    |this, _, cx| this.load_demo(cx),
+                    cx,
+                ))
+                .child(self.menu_sep(cx))
+                .child(self.menu_item(
+                    "m-time-mode",
+                    "切换时间格式 (+ms / Δms / 时钟)",
+                    None,
+                    |this, _, _| {
+                        this.time_mode = next_time_mode(this.time_mode);
+                    },
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "m-toggle-stages",
+                    "展开 / 折叠所有阶段",
+                    None,
+                    |this, _, cx| this.toggle_all_stages(cx),
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "m-clear-filters",
+                    "清除全部筛选",
+                    None,
+                    |this, _, _| {
+                        this.filter.clear_all();
+                        this.reconcile_selection();
+                    },
+                    cx,
+                ))
+                .child(self.menu_sep(cx))
+                .child(self.menu_item(
+                    "m-pick-iface",
+                    "选择抓包网卡...",
+                    None,
+                    |this, _, _| {
+                        this.capture_ifaces = load_capture_interfaces();
+                        this.iface_picker_open = true;
+                    },
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "m-refresh-perm",
+                    "重新检测抓包权限",
+                    None,
+                    |this, _, cx| this.refresh_capture_probe(cx),
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "m-toggle-theme",
+                    "切换深色 / 浅色主题",
+                    Some("T"),
+                    |this, window, cx| this.toggle_theme(window, cx),
+                    cx,
+                ))
+                .child(self.menu_sep(cx))
+                .child(self.menu_item(
+                    "m-settings",
+                    "偏好设置、外观与 AI...",
+                    Some("⌘,"),
+                    |this, window, cx| this.open_settings(window, cx),
+                    cx,
+                ))
+        };
 
         div()
             .id("menu-backdrop")
@@ -1528,13 +1589,15 @@ impl WirefinApp {
     }
 
     fn render_timeflow(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let bg = pal.workspace;
+        let border = pal.border;
+        let muted = pal.muted;
         let mono = cx.theme().mono_font_family.clone();
-        let err_color = hsla(0., 0.72, 0.58, 1.0);
-        let warn_color = hsla(38. / 360., 0.85, 0.55, 1.0);
-        let active_bg = cx.theme().accent;
+        let err_color = pal.red;
+        let warn_color = pal.amber;
+        let active_bg = pal.surface_selected;
 
         let Some(flow) = self.current_flow() else {
             return v_flex()
@@ -1563,7 +1626,6 @@ impl WirefinApp {
                 );
         };
 
-        let flow_id = flow.id;
         let total_ns = flow.duration_ns().max(1);
         let service_name = flow.service_name.clone();
         let endpoints = format!("{} ↔ {}", flow.key.client, flow.key.server);
@@ -1601,7 +1663,8 @@ impl WirefinApp {
                     .justify_between()
                     .border_b_1()
                     .border_color(border)
-                    .bg(cx.theme().sidebar)
+                    .bg(pal.shell)
+                    .hover(|s| s.bg(pal.surface_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.toggle_stage(sid, cx);
@@ -1668,6 +1731,13 @@ impl WirefinApp {
                         .border_b_1()
                         .border_color(border)
                         .bg(row_bg)
+                        .hover(|s| {
+                            if is_selected {
+                                s.bg(active_bg)
+                            } else {
+                                s.bg(pal.surface_hover)
+                            }
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.select_packet(pid, cx);
@@ -1820,62 +1890,54 @@ impl WirefinApp {
                             .child(
                                 h_flex()
                                     .flex_shrink_0()
-                                    .gap_1()
+                                    .gap(px(4.))
+                                    .items_center()
                                     .child(
-                                        Button::new("filter-only-host")
-                                            .ghost()
-                                            .small()
-                                            .label("仅看 Host")
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                this.filter.only_hosts.insert(service_name.clone());
-                                                this.reconcile_selection();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("hide-host")
-                                            .ghost()
-                                            .small()
-                                            .label("隐藏 Host")
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                if let Some(f) =
-                                                    this.flows.iter().find(|x| x.id == flow_id)
-                                                {
-                                                    this.filter
-                                                        .excluded_hosts
-                                                        .insert(f.service_name.clone());
-                                                }
-                                                this.reconcile_selection();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("time-mode")
-                                            .ghost()
-                                            .small()
-                                            .label(time_mode_label(self.time_mode))
+                                        div()
+                                            .id("time-mode")
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(pal.surface)
+                                            .cursor_pointer()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(pal.fg)
+                                            .hover(|s| s.bg(pal.surface_hover))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.time_mode = next_time_mode(this.time_mode);
                                                 cx.notify();
-                                            })),
+                                            }))
+                                            .child(time_mode_label(self.time_mode)),
                                     )
                                     .child(
-                                        Button::new("export-flow-pcapng")
-                                            .ghost()
-                                            .small()
-                                            .label("导出流")
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                this.export_flow_pcapng(flow_id, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("toggle-stages")
-                                            .ghost()
-                                            .small()
-                                            .label("折叠/展开")
+                                        div()
+                                            .id("flow-more-btn")
+                                            .w(px(28.))
+                                            .h(px(24.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(if self.open_menu == Some("flow_more") {
+                                                pal.surface_hover
+                                            } else {
+                                                pal.surface
+                                            })
+                                            .cursor_pointer()
+                                            .text_sm()
+                                            .text_color(pal.fg)
+                                            .hover(|s| s.bg(pal.surface_hover))
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.toggle_all_stages(cx);
-                                            })),
+                                                this.toggle_menu("flow_more", cx);
+                                            }))
+                                            .child("⋯"),
                                     ),
                             ),
                     )
@@ -2981,14 +3043,15 @@ impl WirefinApp {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let popover = cx.theme().popover;
-        let sidebar = cx.theme().sidebar;
-        let card_bg = cx.theme().background;
-        let active_bg = cx.theme().accent;
-        let muted = cx.theme().muted_foreground;
-        let mono = cx.theme().mono_font_family.clone();
         let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let border = pal.border;
+        let popover = pal.workspace;
+        let sidebar = pal.shell;
+        let card_bg = pal.surface;
+        let active_bg = pal.surface_selected;
+        let muted = pal.muted;
+        let mono = cx.theme().mono_font_family.clone();
         let backdrop = if dark {
             hsla(0., 0., 0., 0.55)
         } else {
@@ -3029,6 +3092,164 @@ impl WirefinApp {
             .gap_3();
 
         match self.settings_tab {
+            "appearance" => {
+                let dark_pal = ui_palette(true);
+                let light_pal = ui_palette(false);
+                content = content
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child("外观与主题"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("参考三层材质层次（壳层 / 主画布 / 抬升卡片），点击下方示意图切换主题。"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                v_flex()
+                                    .id("theme-card-dark")
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(10.))
+                                    .border_2()
+                                    .border_color(if dark { pal.primary } else { border })
+                                    .bg(card_bg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_theme(ThemeMode::Dark, window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .h(px(74.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(dark_pal.border)
+                                            .overflow_hidden()
+                                            .child(
+                                                v_flex()
+                                                    .w(px(42.))
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(4.))
+                                                    .bg(dark_pal.shell)
+                                                    .border_r_1()
+                                                    .border_color(dark_pal.border)
+                                                    .child(div().h(px(6.)).w(px(22.)).rounded(px(2.)).bg(dark_pal.brand))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface_selected))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface)),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(5.))
+                                                    .bg(dark_pal.workspace)
+                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(dark_pal.surface))
+                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(dark_pal.surface))
+                                                    .child(div().h(px(6.)).w(px(90.)).rounded(px(2.)).bg(dark_pal.violet_bg)),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child("深色炭灰（Dark）"),
+                                            )
+                                            .when(dark, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(pal.primary)
+                                                        .child("✓ 当前"),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .id("theme-card-light")
+                                    .flex_1()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(px(10.))
+                                    .border_2()
+                                    .border_color(if !dark { pal.primary } else { border })
+                                    .bg(card_bg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_theme(ThemeMode::Light, window, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .h(px(74.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(light_pal.border)
+                                            .overflow_hidden()
+                                            .child(
+                                                v_flex()
+                                                    .w(px(42.))
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(4.))
+                                                    .bg(light_pal.shell)
+                                                    .border_r_1()
+                                                    .border_color(light_pal.border)
+                                                    .child(div().h(px(6.)).w(px(22.)).rounded(px(2.)).bg(light_pal.brand))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface_selected))
+                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface)),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .h_full()
+                                                    .p(px(6.))
+                                                    .gap(px(5.))
+                                                    .bg(light_pal.workspace)
+                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(light_pal.border))
+                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(light_pal.shell))
+                                                    .child(div().h(px(6.)).w(px(90.)).rounded(px(2.)).bg(light_pal.violet_bg)),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child("浅色亮白（Light）"),
+                                            )
+                                            .when(!dark, |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(pal.primary)
+                                                        .child("✓ 当前"),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    );
+            }
             "providers" => {
                 let resolved_id = self
                     .ai_settings
@@ -3798,6 +4019,12 @@ impl WirefinApp {
                                     .border_r_1()
                                     .border_color(border)
                                     .bg(sidebar)
+                                    .child(nav_item(
+                                        "appearance",
+                                        "外观与主题",
+                                        self.settings_tab == "appearance",
+                                        cx,
+                                    ))
                                     .child(nav_item(
                                         "providers",
                                         "AI 模型",
