@@ -13,7 +13,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding,
-    Render, SharedString, Window, actions, div, hsla, px,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Window, actions, div, hsla,
+    px,
 };
 use wirefin_ai::{
     AiContextScope, AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
@@ -125,6 +126,7 @@ pub(crate) struct WirefinApp {
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
     timeflow_pkt_limit: usize,
+    flow_ctx_pos: Option<Point<Pixels>>,
 }
 
 impl WirefinApp {
@@ -194,6 +196,7 @@ impl WirefinApp {
             settings_tab: "ai",
             open_menu: None,
             timeflow_pkt_limit: 200,
+            flow_ctx_pos: None,
         }
     }
 
@@ -565,7 +568,9 @@ impl WirefinApp {
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
-        if self.open_menu.take().is_some() {
+        let had = self.open_menu.take().is_some();
+        self.flow_ctx_pos = None;
+        if had {
             cx.notify();
         }
     }
@@ -1152,12 +1157,16 @@ impl WirefinApp {
                 let cur_host = self.current_flow().map(|f| f.service_name.clone());
                 let host_only = cur_host.clone();
                 let host_hide = cur_host;
+                let (pos_x, pos_y) = self
+                    .flow_ctx_pos
+                    .map(|p| (p.x, p.y))
+                    .unwrap_or((px(180.), px(120.)));
 
                 v_flex()
                     .absolute()
-                    .top(px(74.))
-                    .right(if self.ai_open { px(340.) } else { px(24.) })
-                    .min_w(px(210.))
+                    .left(pos_x)
+                    .top(pos_y)
+                    .min_w(px(200.))
                     .p(px(5.))
                     .rounded(px(10.))
                     .border_1()
@@ -1794,6 +1803,15 @@ impl WirefinApp {
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.select_flow(fid, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                                this.select_flow(fid, cx);
+                                this.flow_ctx_pos = Some(ev.position);
+                                this.open_menu = Some("flow_ctx");
+                                cx.notify();
+                            }),
+                        )
                         .child(div().size(px(7.)).rounded_full().bg(dot_color))
                         .child(
                             v_flex()
@@ -2535,31 +2553,7 @@ impl WirefinApp {
                                     }))
                                     .child(time_mode_label(self.time_mode)),
                             )
-                            .child(
-                                div()
-                                    .id("flow-more-btn")
-                                    .w(px(28.))
-                                    .h(px(24.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(if self.open_menu == Some("flow_more") {
-                                        pal.surface_hover
-                                    } else {
-                                        pal.surface
-                                    })
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(pal.fg)
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.toggle_menu("flow_more", cx);
-                                    }))
-                                    .child("⋯"),
-                            ),
+
                     ),
             )
             .child(
