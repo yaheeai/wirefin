@@ -2004,23 +2004,19 @@ impl WirefinApp {
             }
         }
 
-        const MAX_FLOW_DOTS: usize = 64;
+        const MAX_FLOW_DOTS: usize = 36;
         let flow_rail = if flows.is_empty() {
             None
         } else {
             let n = flows.len();
             let dot_count = n.min(MAX_FLOW_DOTS);
-            let mut rail = v_flex()
+            let mut pill = v_flex()
                 .id("flows-dot-rail")
                 .relative()
                 .w(px(14.))
-                .h_full()
-                .flex_shrink_0()
-                .my_1()
-                .mr_1()
-                .py(px(4.))
+                .py(px(5.))
                 .items_center()
-                .justify_between()
+                .justify_center()
                 .rounded(px(7.))
                 .border_1()
                 .border_color(border)
@@ -2045,7 +2041,7 @@ impl WirefinApp {
                 } else {
                     di as f32 / (dot_count - 1) as f32
                 };
-                let dot_sz = if is_sel || is_hovered { px(7.) } else { px(4.) };
+                let dot_sz = if is_sel || is_hovered { px(6.) } else { px(3.5) };
                 let dot_bg = if is_sel {
                     pal.fg
                 } else if is_hovered {
@@ -2057,13 +2053,12 @@ impl WirefinApp {
                         Severity::Ok => ok_color,
                     }
                 };
-                rail = rail.child(
+                pill = pill.child(
                     div()
                         .id(("flow-dot", di))
                         .relative()
                         .w(px(12.))
-                        .flex_1()
-                        .min_h(px(6.))
+                        .h(px(6.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2071,8 +2066,6 @@ impl WirefinApp {
                         .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                             if *hovered {
                                 this.hovered_flow_dot = Some(di);
-                                let max_y = this.flows_scroll.max_offset().y;
-                                this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
                             } else if this.hovered_flow_dot == Some(di) {
                                 this.hovered_flow_dot = None;
                             }
@@ -2083,7 +2076,7 @@ impl WirefinApp {
                             this.flows_scroll.set_offset(point(px(0.), -(max_y * ratio)));
                             this.select_flow(target_id, cx);
                         }))
-                        .child(div().w(dot_sz).h(dot_sz).rounded(px(4.)).bg(dot_bg))
+                        .child(div().w(dot_sz).h(dot_sz).rounded(px(3.)).bg(dot_bg))
                         .when(is_hovered, |el| {
                             el.child(
                                 div()
@@ -2104,7 +2097,14 @@ impl WirefinApp {
                         }),
                 );
             }
-            Some(rail)
+            Some(
+                v_flex()
+                    .h_full()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .pr_1()
+                    .child(pill),
+            )
         };
         v_flex()
             .size_full()
@@ -2908,7 +2908,7 @@ impl WirefinApp {
                     ),
             )
             .child({
-                const MAX_TF_DOTS: usize = 64;
+                const MAX_TF_DOTS: usize = 36;
                 let mut tf_items: Vec<&DecodedPacket> = Vec::new();
                 for st in &flow.stages {
                     for p in &st.packets {
@@ -2920,17 +2920,13 @@ impl WirefinApp {
                 } else {
                     let n = tf_items.len();
                     let dot_count = n.min(MAX_TF_DOTS);
-                    let mut rail = v_flex()
+                    let mut pill = v_flex()
                         .id("timeflow-dot-rail")
                         .relative()
                         .w(px(14.))
-                        .h_full()
-                        .flex_shrink_0()
-                        .my_1()
-                        .mr_1()
-                        .py(px(4.))
+                        .py(px(5.))
                         .items_center()
-                        .justify_between()
+                        .justify_center()
                         .rounded(px(7.))
                         .border_1()
                         .border_color(border)
@@ -2956,7 +2952,7 @@ impl WirefinApp {
                         } else {
                             di as f32 / (dot_count - 1) as f32
                         };
-                        let dot_sz = if is_sel || is_hovered { px(7.) } else { px(4.) };
+                        let dot_sz = if is_sel || is_hovered { px(6.) } else { px(3.5) };
                         let dot_bg = if is_sel {
                             pal.fg
                         } else if is_hovered {
@@ -2969,13 +2965,12 @@ impl WirefinApp {
                                 Direction::Inbound => in_color,
                             }
                         };
-                        rail = rail.child(
+                        pill = pill.child(
                             div()
                                 .id(("tf-dot", di))
                                 .relative()
                                 .w(px(12.))
-                                .flex_1()
-                                .min_h(px(6.))
+                                .h(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2983,9 +2978,6 @@ impl WirefinApp {
                                 .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                                     if *hovered {
                                         this.hovered_tf_dot = Some(di);
-                                        let max_y = this.timeflow_scroll.max_offset().y;
-                                        this.timeflow_scroll
-                                            .set_offset(point(px(0.), -(max_y * ratio)));
                                     } else if this.hovered_tf_dot == Some(di) {
                                         this.hovered_tf_dot = None;
                                     }
@@ -2997,7 +2989,7 @@ impl WirefinApp {
                                         .set_offset(point(px(0.), -(max_y * ratio)));
                                     this.select_packet(target_pid, cx);
                                 }))
-                                .child(div().w(dot_sz).h(dot_sz).rounded(px(4.)).bg(dot_bg))
+                                .child(div().w(dot_sz).h(dot_sz).rounded(px(3.)).bg(dot_bg))
                                 .when(is_hovered, |el| {
                                     el.child(
                                         div()
@@ -3018,7 +3010,14 @@ impl WirefinApp {
                                 }),
                         );
                     }
-                    Some(rail)
+                    Some(
+                        v_flex()
+                            .h_full()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .pr_1()
+                            .child(pill),
+                    )
                 };
                 h_flex()
                     .flex_1()
