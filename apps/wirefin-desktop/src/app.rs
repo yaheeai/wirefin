@@ -34,6 +34,7 @@ use wirefin_core::{
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{ExpertSeverity, collect_expert_info};
 use crate::stats::{compute_capture_stats, format_bytes};
+use crate::sslkeylog::{SslKeyLog, load_sslkeylog};
 use crate::tcp_trend::compute_tcp_trend;
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
@@ -161,6 +162,12 @@ pub(crate) struct WirefinApp {
     expert_info_scope: AnalysisScope,
     stats_scope: AnalysisScope,
     tcp_trend_open: bool,
+    bpf_filter_input: Entity<InputState>,
+    bpf_filter: String,
+    sslkeylog_open: bool,
+    sslkeylog_input: Entity<InputState>,
+    sslkeylog: Option<SslKeyLog>,
+    sslkeylog_status: String,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -180,6 +187,21 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
         let export_dir_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如 ~/Downloads/wirefin"));
+        let bpf_filter_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("例如: not port 5353 / tcp port 443 / host 1.2.3.4");
+            s.set_value("not port 5353", window, cx);
+            s
+        });
+        let default_keylog = std::env::var("SSLKEYLOGFILE").unwrap_or_default();
+        let sslkeylog_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("输入 SSLKEYLOGFILE 路径，例如 ~/sslkeys.log");
+            if !default_keylog.is_empty() {
+                s.set_value(default_keylog, window, cx);
+            }
+            s
+        });
         let flows: Vec<FlowChain> = Vec::new();
         let source_label = "就绪".to_string();
         let capture_perm = check_capture_permission();
@@ -247,6 +269,12 @@ impl WirefinApp {
             expert_info_scope: AnalysisScope::All,
             stats_scope: AnalysisScope::All,
             tcp_trend_open: false,
+            bpf_filter_input,
+            bpf_filter: "not port 5353".to_string(),
+            sslkeylog_open: false,
+            sslkeylog_input,
+            sslkeylog: None,
+            sslkeylog_status: String::new(),
             flow_ctx_pos: None,
         }
     }
@@ -545,9 +573,12 @@ impl WirefinApp {
             let packets = Arc::clone(&self.capture_packets);
             let err_slot = Arc::clone(&self.capture_error);
             let iface = self.selected_iface.clone();
+        let bpf_filter_val = self.bpf_filter_input.read(cx).value().to_string();
+        self.bpf_filter = bpf_filter_val.clone();
             let handle = std::thread::spawn(move || {
                 let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
                     iface,
+                    bpf_filter: bpf_filter_val,
                     ..Default::default()
                 });
                 if let Err(err) = src.start() {
@@ -6788,6 +6819,68 @@ impl WirefinApp {
                                     ),
                             ),
                     )
+                    .child(
+                        v_flex()
+                            .px_4()
+                            .py_2()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(popover)
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(muted)
+                                            .child("BPF 捕获过滤器（libpcap 语法，开始抓包时生效）"),
+                                    ),
+                            )
+                            .child(Input::new(&self.bpf_filter_input).small())
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(
+                                        [
+                                            ("默认", "not port 5353"),
+                                            ("HTTP/S", "tcp port 80 or tcp port 443"),
+                                            ("仅 TCP", "tcp"),
+                                            ("仅 DNS", "port 53"),
+                                            ("清空", ""),
+                                        ]
+                                        .into_iter()
+                                        .map(|(lbl, expr)| {
+                                            div()
+                                                .id(SharedString::from(format!("bpf-preset-{lbl}")))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(border)
+                                                .text_size(px(10.))
+                                                .text_color(muted)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.bpf_filter = expr.to_string();
+                                                        this.bpf_filter_input.update(cx, |inp, cx| {
+                                                            inp.set_value(expr, window, cx);
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(lbl)
+                                        }),
+                                    ),
+                            ),
+                    )
                     .child(list),
             )
     }
@@ -7956,6 +8049,179 @@ impl WirefinApp {
             )
     }
 
+    fn render_sslkeylog_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let status_line = if let Some(ref log) = self.sslkeylog {
+            format!(
+                "已加载 {} 条密钥（{} 个会话：TLS1.2 {} / TLS1.3 {}）· {}",
+                log.entry_count,
+                log.unique_sessions(),
+                log.tls12_count,
+                log.tls13_count,
+                log.path
+            )
+        } else if !self.sslkeylog_status.is_empty() {
+            self.sslkeylog_status.clone()
+        } else {
+            "未加载密钥文件；支持标准 NSS SSLKEYLOGFILE 格式".to_string()
+        };
+        let status_color = if self.sslkeylog.is_some() {
+            pal.green
+        } else if self.sslkeylog_status.contains("失败")
+            || self.sslkeylog_status.contains("不存在")
+            || self.sslkeylog_status.contains("未")
+        {
+            pal.red
+        } else {
+            pal.muted
+        };
+
+        div()
+            .id("sslkeylog-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(hsla(0., 0., 0., 0.55))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.sslkeylog_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("sslkeylog-card")
+                    .occlude()
+                    .w(px(580.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.shell)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child("TLS 密钥导入（SSLKEYLOGFILE）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child("解析并索引 TLS 1.2 / 1.3 会话密钥（AEAD 明文解密待接入加密后端）"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sslkeylog-close")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.sslkeylog_open = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .gap_3()
+                            .child(Input::new(&self.sslkeylog_input).small())
+                            .child(
+                                div()
+                                    .font_family(mono)
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .child(SharedString::from(status_line)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .justify_end()
+                                    .child(
+                                        Button::new("sslkeylog-clear")
+                                            .ghost()
+                                            .small()
+                                            .label("清空")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.sslkeylog = None;
+                                                this.sslkeylog_status = "已清空 TLS 密钥".to_string();
+                                                this.sslkeylog_input.update(cx, |inp, cx| {
+                                                    inp.set_value("", window, cx);
+                                                });
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sslkeylog-load")
+                                            .primary()
+                                            .small()
+                                            .label("加载密钥")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                let path = this
+                                                    .sslkeylog_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                match load_sslkeylog(&path) {
+                                                    Ok(log) => {
+                                                        this.sslkeylog_status = format!(
+                                                            "已加载 {} 条密钥（{} 会话）",
+                                                            log.entry_count,
+                                                            log.unique_sessions()
+                                                        );
+                                                        this.update_status =
+                                                            this.sslkeylog_status.clone();
+                                                        this.sslkeylog = Some(log);
+                                                    }
+                                                    Err(err) => {
+                                                        this.sslkeylog = None;
+                                                        this.sslkeylog_status = err;
+                                                    }
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let border = pal.border;
@@ -8102,6 +8368,36 @@ impl WirefinApp {
                                     .text_xs()
                                     .text_color(muted)
                                     .child("统计"),
+                            ),
+                    )
+                    .child(div().w(px(1.)).h(px(12.)).bg(border))
+                    .child(
+                        h_flex()
+                            .id("status-sslkeylog-btn")
+                            .gap_1()
+                            .items_center()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.surface_hover))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.sslkeylog_open = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(if self.sslkeylog.is_some() {
+                                        pal.green
+                                    } else {
+                                        muted
+                                    })
+                                    .child(if self.sslkeylog.is_some() {
+                                        "TLS 密钥✓"
+                                    } else {
+                                        "TLS 密钥"
+                                    }),
                             ),
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
@@ -8485,6 +8781,9 @@ impl Render for WirefinApp {
             })
             .when(self.tcp_trend_open, |this| {
                 this.child(self.render_tcp_trend_modal(cx))
+            })
+            .when(self.sslkeylog_open, |this| {
+                this.child(self.render_sslkeylog_modal(cx))
             })
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_toggle_ai))

@@ -313,8 +313,8 @@ pub struct FieldSpan {
 - [x] **单流 TCP 趋势图（RTT / Window / 吞吐）**：基于 `rel_ns`、`delta_prev_ns`、`wire_len` 与 TCP 字段绘制轻量抖动/阻塞曲线。
 
 ### 第三档：高成本、按需启动
-- [ ] **TLS 解密（导入 `SSLKEYLOGFILE`）**
-- [ ] **捕获过滤器（BPF 表达式）**
+- [ ] **TLS 解密（导入 `SSLKEYLOGFILE`）**（已完成 `SSLKEYLOGFILE` 解析索引与 UI 导入；AEAD 密文解密待引入加密库）
+- [x] **捕获过滤器（BPF 表达式）**
 
 ### 明确不复刻
 - 数千种冷门协议解剖器（只深耕 `Ethernet / IPv4 / IPv6 / TCP / UDP / DNS / HTTP / TLS / QUIC`）。

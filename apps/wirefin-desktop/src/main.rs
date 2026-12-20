@@ -1,6 +1,7 @@
 mod app;
 mod display_filter;
 mod expert_info;
+mod sslkeylog;
 mod stats;
 mod tcp_trend;
 mod view_model;
