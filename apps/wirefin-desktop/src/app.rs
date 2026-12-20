@@ -33,8 +33,8 @@ use wirefin_core::{
 
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
-    format_timestamp, next_sort_order, next_time_mode, sort_order_label,
-    time_mode_label, visible_flows,
+    format_timestamp, next_sort_order, next_time_mode, sort_order_label, time_mode_label,
+    visible_flows,
 };
 
 actions!(
@@ -476,6 +476,7 @@ impl WirefinApp {
             self.pinned_flows.clear();
             self.collapsed_stages.clear();
             self.toggled_layers.clear();
+            self.filter.clear_all();
             self.selection = SelectionState::new();
             self.source_label = format!("实时抓包 · {} (等待报文…)", self.selected_iface);
             self.capture_thread = Some(handle);
@@ -1714,7 +1715,11 @@ impl WirefinApp {
             &self.pinned_flows,
             self.sort_order,
         );
-        let count_text = format!("{}", flows.len());
+        let count_text = if flows.len() != self.flows.len() {
+            format!("{} / {}", flows.len(), self.flows.len())
+        } else {
+            format!("{}", flows.len())
+        };
         let excluded_hosts: Vec<String> = self.filter.excluded_hosts.iter().cloned().collect();
         let only_hosts: Vec<String> = self.filter.only_hosts.iter().cloned().collect();
 
@@ -1742,7 +1747,7 @@ impl WirefinApp {
                             .text_xs()
                             .text_color(muted)
                             .text_center()
-                            .child("可清除筛选条件或点击顶部「加载示例」。"),
+                            .child("当前筛选条件下无匹配会话，请点击「清除筛选」或切回「全部」。"),
                     ),
             );
         } else {
