@@ -2161,6 +2161,15 @@ impl WirefinApp {
         let in_color = hsla(152. / 360., 0.70, 0.50, 1.0);
         let pair_bg = hsla(210. / 360., 0.7, 0.5, 0.12);
         let bar_track_bg = hsla(0., 0., 0.5, 0.18);
+        let wf_col_w: f32 = 148.0;
+        let max_delta_ns = flow
+            .stages
+            .iter()
+            .flat_map(|s| s.packets.iter())
+            .map(|p| p.delta_prev_ns)
+            .max()
+            .unwrap_or(0);
+        let max_delta_ms = (max_delta_ns as f64 / 1_000_000.0).max(10.0);
 
         let mut timeline = v_flex()
             .id("timeflow-scroll")
@@ -2178,13 +2187,29 @@ impl WirefinApp {
                 format_duration_ns(stage.duration_ns()),
                 stage.packets.len()
             );
+            let st_start_ns = stage.packets.first().map(|p| p.rel_ns).unwrap_or(0);
+            let st_end_ns = stage
+                .packets
+                .last()
+                .map(|p| p.rel_ns)
+                .unwrap_or(st_start_ns);
+            let st_start_r = (st_start_ns as f32 / total_ns as f32).clamp(0.0, 1.0);
+            let st_end_r = (st_end_ns as f32 / total_ns as f32).clamp(st_start_r, 1.0);
+            let st_seg_w = ((st_end_r - st_start_r) * wf_col_w).max(6.0);
+            let st_left_px = (st_start_r * wf_col_w).min(wf_col_w - st_seg_w).max(0.0);
+            let st_bar_color = if stage.break_event.is_some() {
+                err_color
+            } else {
+                pal.brand
+            };
 
             timeline = timeline.child(
                 h_flex()
                     .id(("stage-hdr", sid.0))
                     .h(px(30.))
-                    .px_3()
-                    .justify_between()
+                    .px_4()
+                    .gap_3()
+                    .items_center()
                     .border_b_1()
                     .border_color(border)
                     .bg(pal.shell)
@@ -2195,21 +2220,50 @@ impl WirefinApp {
                     }))
                     .child(
                         h_flex()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child(chevron))
+                            .flex_1()
+                            .min_w_0()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(div().text_xs().text_color(muted).child(chevron))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(SharedString::from(st_title)),
+                                    ),
+                            )
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
                                     .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(SharedString::from(st_title)),
+                                    .text_color(muted)
+                                    .child(SharedString::from(st_meta)),
                             ),
                     )
                     .child(
                         div()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(st_meta)),
+                            .relative()
+                            .w(px(wf_col_w))
+                            .h(px(8.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .bg(bar_track_bg)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left(px(st_left_px))
+                                    .w(px(st_seg_w))
+                                    .h(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(st_bar_color),
+                            ),
                     ),
             );
 
@@ -2245,14 +2299,37 @@ impl WirefinApp {
                     Direction::Error => err_color,
                     Direction::Retransmission => warn_color,
                 };
-                let wf_track_w: f32 = 124.0;
-                let wf_start_ns = pkt.rel_ns.saturating_sub(pkt.delta_prev_ns);
-                let wf_start_r = (wf_start_ns as f32 / total_ns as f32).clamp(0.0, 1.0);
-                let wf_end_r = (pkt.rel_ns as f32 / total_ns as f32).clamp(wf_start_r, 1.0);
-                let wf_seg_w = ((wf_end_r - wf_start_r) * wf_track_w).max(5.0);
-                let wf_left_px = (wf_start_r * wf_track_w)
-                    .min(wf_track_w - wf_seg_w)
-                    .max(0.0);
+                let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
+                let delta_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
+                let heat_track_w: f32 = 84.0;
+                let heat_ratio = if pkt.delta_prev_ns == 0 {
+                    0.0_f32
+                } else {
+                    let num = (1.0 + delta_ms * 10.0).log10();
+                    let den = (1.0 + max_delta_ms * 10.0).log10();
+                    (num / den).clamp(0.06, 1.0) as f32
+                };
+                let heat_w = if pkt.delta_prev_ns == 0 {
+                    4.0
+                } else {
+                    (heat_ratio * heat_track_w).max(5.0)
+                };
+                let heat_color = match pkt.direction {
+                    Direction::Error => err_color,
+                    Direction::Retransmission => warn_color,
+                    _ if delta_ms >= 100.0 => err_color,
+                    _ if delta_ms >= 20.0 => warn_color,
+                    Direction::Outbound if delta_ms >= 1.0 => out_color,
+                    Direction::Inbound if delta_ms >= 1.0 => in_color,
+                    _ => pal.faint,
+                };
+                let delta_text_color = match pkt.direction {
+                    Direction::Error => err_color,
+                    Direction::Retransmission => warn_color,
+                    _ if delta_ms >= 100.0 => err_color,
+                    _ if delta_ms >= 20.0 => warn_color,
+                    _ => muted,
+                };
                 let pair_btn = pkt.pair_id.and_then(|pair_id| {
                     peer_map
                         .get(&pair_id)
@@ -2263,7 +2340,11 @@ impl WirefinApp {
                 } else if is_paired {
                     pair_bg
                 } else {
-                    bg
+                    match pkt.direction {
+                        Direction::Error => pal.red_bg,
+                        Direction::Retransmission => pal.amber_bg,
+                        _ => bg,
+                    }
                 };
 
                 timeline = timeline.child(
@@ -2348,27 +2429,39 @@ impl WirefinApp {
                             )
                         })
                         .child(
-                            div()
-                                .relative()
-                                .w(px(wf_track_w))
-                                .h(px(6.))
+                            h_flex()
+                                .w(px(wf_col_w))
                                 .flex_shrink_0()
-                                .rounded(px(3.))
-                                .bg(bar_track_bg)
+                                .gap(px(8.))
+                                .items_center()
                                 .child(
                                     div()
-                                        .absolute()
-                                        .top_0()
-                                        .left(px(wf_left_px))
-                                        .w(px(wf_seg_w))
+                                        .w(px(56.))
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_right()
+                                        .text_color(delta_text_color)
+                                        .child(SharedString::from(delta_text)),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w(px(heat_track_w))
                                         .h(px(6.))
+                                        .flex_shrink_0()
                                         .rounded(px(3.))
-                                        .bg(match pkt.direction {
-                                            Direction::Error => err_color,
-                                            Direction::Retransmission => warn_color,
-                                            Direction::Inbound => in_color,
-                                            Direction::Outbound => out_color,
-                                        }),
+                                        .bg(bar_track_bg)
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .w(px(heat_w))
+                                                .h(px(6.))
+                                                .rounded(px(3.))
+                                                .bg(heat_color),
+                                        ),
                                 ),
                         ),
                 );
@@ -2592,13 +2685,11 @@ impl WirefinApp {
                     .child(div().w(px(48.)).text_right().child("长度"))
                     .child(div().flex_1().min_w_0().child("报文摘要"))
                     .child(
-                        h_flex()
-                            .w(px(124.))
+                        div()
+                            .w(px(148.))
                             .flex_shrink_0()
-                            .justify_between()
-                            .font_family(mono.clone())
-                            .child("0")
-                            .child(SharedString::from(format_duration_ns(flow.duration_ns()))),
+                            .text_right()
+                            .child("间隔 Δt"),
                     ),
             )
             .child(timeline)
