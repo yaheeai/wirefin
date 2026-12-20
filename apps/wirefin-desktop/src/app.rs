@@ -3577,12 +3577,16 @@ impl WirefinApp {
         }
 
         // Wireshark 风格帧概览卡片：汇总方向、协议、端点、时间偏移、线长/捕获长度与关联进程
-        let dir_label = match pkt.direction {
-            Direction::Outbound => "↑ 出站 (Client → Server)",
-            Direction::Inbound => "↓ 入站 (Server → Client)",
-            Direction::Retransmission => "↻ 重传 (Retransmission)",
-            Direction::Error => "✕ 异常 (Error / RST)",
-        };
+        let dir_label = format!(
+            "{} {}",
+            pkt.direction.glyph(),
+            match pkt.direction {
+                Direction::Outbound => "出站 (Client → Server)",
+                Direction::Inbound => "入站 (Server → Client)",
+                Direction::Retransmission => "重传 (Retransmission)",
+                Direction::Error => "异常 (Error / RST)",
+            }
+        );
         let dir_color = match pkt.direction {
             Direction::Outbound => pal.blue,
             Direction::Inbound => pal.green,
