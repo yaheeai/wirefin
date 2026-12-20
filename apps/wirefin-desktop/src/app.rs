@@ -19,6 +19,9 @@ use wirefin_ai::{
     save_settings,
 };
 use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture};
+use wirefin_capture::{
+    InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
+};
 use wirefin_core::{
     AppProto, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange, LayerLevel,
     PacketId, SelectionState, Severity, SortOrder, StageId, TimeDisplayMode,
@@ -79,6 +82,9 @@ pub(crate) struct WirefinApp {
     ai_custom_counter: usize,
     settings_status: Option<String>,
     update_status: String,
+    capture_perm: PermissionState,
+    capture_ifaces: Vec<InterfaceInfo>,
+    selected_iface: String,
     settings_open: bool,
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
@@ -95,6 +101,12 @@ impl WirefinApp {
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
         let (flows, source_label) = load_initial_flows();
+        let capture_perm = check_capture_permission();
+        let capture_ifaces = load_capture_interfaces();
+        let selected_iface = capture_ifaces
+            .first()
+            .map(|i| i.name.clone())
+            .unwrap_or_else(|| "en0".to_string());
         let mut selection = SelectionState::new();
         selection.selected_flow = flows.first().map(|f| f.id);
 
@@ -119,6 +131,9 @@ impl WirefinApp {
             ai_custom_counter: 1,
             settings_status: None,
             update_status: "已是最新 v0.1.0".to_string(),
+            capture_perm,
+            capture_ifaces,
+            selected_iface,
             settings_open: false,
             settings_tab: "providers",
             open_menu: None,
@@ -167,6 +182,39 @@ impl WirefinApp {
             }
         }
         cx.notify();
+    }
+
+    fn cycle_interface(&mut self, cx: &mut Context<Self>) {
+        if self.capture_ifaces.is_empty() {
+            return;
+        }
+        let next_idx = self
+            .capture_ifaces
+            .iter()
+            .position(|i| i.name == self.selected_iface)
+            .map(|i| (i + 1) % self.capture_ifaces.len())
+            .unwrap_or(0);
+        self.selected_iface = self.capture_ifaces[next_idx].name.clone();
+        cx.notify();
+    }
+
+    fn refresh_capture_probe(&mut self, cx: &mut Context<Self>) {
+        self.capture_perm = check_capture_permission();
+        self.capture_ifaces = load_capture_interfaces();
+        if !self.capture_ifaces.iter().any(|i| i.name == self.selected_iface)
+            && let Some(first) = self.capture_ifaces.first()
+        {
+            self.selected_iface = first.name.clone();
+        }
+        cx.notify();
+    }
+
+    fn capture_status_text(&self) -> String {
+        if self.capture_perm.is_ready() {
+            format!("抓包: {} 就绪", self.selected_iface)
+        } else {
+            format!("抓包: {} 需权限", self.selected_iface)
+        }
     }
 
     fn toggle_menu(&mut self, name: &'static str, cx: &mut Context<Self>) {
@@ -629,6 +677,21 @@ impl WirefinApp {
                         |this, window, cx| this.open_settings(window, cx),
                         cx,
                     ))
+                    .child(self.menu_item(
+                        "m-cycle-iface",
+                        "切换抓包网卡",
+                        None,
+                        |this, _, cx| this.cycle_interface(cx),
+                        cx,
+                    ))
+                    .child(self.menu_item(
+                        "m-refresh-perm",
+                        "重新检测抓包权限",
+                        None,
+                        |this, _, cx| this.refresh_capture_probe(cx),
+                        cx,
+                    ))
+                    .child(self.menu_sep(cx))
                     .child(self.menu_item(
                         "m-mcp-hint",
                         "MCP Server (stdio) 启动提示",
@@ -2850,7 +2913,7 @@ impl WirefinApp {
                             .font_family(mono.clone())
                             .text_xs()
                             .text_color(muted)
-                            .child("抓包: 空闲"),
+                            .child(SharedString::from(self.capture_status_text())),
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
@@ -3017,6 +3080,18 @@ impl Render for WirefinApp {
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_focus_search))
     }
+}
+
+fn load_capture_interfaces() -> Vec<InterfaceInfo> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(ifaces) = wirefin_capture::list_live_interfaces()
+            && !ifaces.is_empty()
+        {
+            return ifaces;
+        }
+    }
+    default_interfaces()
 }
 
 fn load_initial_flows() -> (Vec<FlowChain>, String) {

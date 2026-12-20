@@ -17,4 +17,5 @@ path = "src/main.rs"
 gpui-kit.workspace = true
 wirefin-ai = { path = "../../crates/wirefin-ai" }
 wirefin-analyzer = { path = "../../crates/wirefin-analyzer" }
+wirefin-capture = { path = "../../crates/wirefin-capture" }
 wirefin-core = { path = "../../crates/wirefin-core" }
