@@ -1016,7 +1016,11 @@ impl WirefinApp {
                                 .rounded(px(6.))
                                 .cursor_pointer()
                                 .text_lg()
-                                .text_color(if self.settings_open { pal.fg } else { pal.muted })
+                                .text_color(if self.settings_open {
+                                    pal.fg
+                                } else {
+                                    pal.muted
+                                })
                                 .when(self.settings_open, |el| el.bg(pal.surface_hover))
                                 .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1278,7 +1282,11 @@ impl WirefinApp {
                             .items_center()
                             .rounded(px(7.))
                             .cursor_pointer()
-                            .text_color(if self.settings_open { pal.fg } else { pal.muted })
+                            .text_color(if self.settings_open {
+                                pal.fg
+                            } else {
+                                pal.muted
+                            })
                             .when(self.settings_open, |el| el.bg(pal.surface_hover))
                             .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1559,9 +1567,27 @@ impl WirefinApp {
                                                     .bg(dark_pal.shell)
                                                     .border_r_1()
                                                     .border_color(dark_pal.border)
-                                                    .child(div().h(px(6.)).w(px(20.)).rounded(px(2.)).bg(dark_pal.brand))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface_selected))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(dark_pal.surface)),
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w(px(20.))
+                                                            .rounded(px(2.))
+                                                            .bg(dark_pal.brand),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(dark_pal.surface_selected),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(dark_pal.surface),
+                                                    ),
                                             )
                                             .child(
                                                 v_flex()
@@ -1570,9 +1596,27 @@ impl WirefinApp {
                                                     .p(px(6.))
                                                     .gap(px(5.))
                                                     .bg(dark_pal.workspace)
-                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(dark_pal.surface))
-                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(dark_pal.surface))
-                                                    .child(div().h(px(6.)).w(px(88.)).rounded(px(2.)).bg(dark_pal.violet_bg)),
+                                                    .child(
+                                                        div()
+                                                            .h(px(8.))
+                                                            .w(px(72.))
+                                                            .rounded(px(3.))
+                                                            .bg(dark_pal.surface),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(dark_pal.surface),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w(px(88.))
+                                                            .rounded(px(2.))
+                                                            .bg(dark_pal.violet_bg),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -1626,9 +1670,27 @@ impl WirefinApp {
                                                     .bg(light_pal.shell)
                                                     .border_r_1()
                                                     .border_color(light_pal.border)
-                                                    .child(div().h(px(6.)).w(px(20.)).rounded(px(2.)).bg(light_pal.brand))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface_selected))
-                                                    .child(div().h(px(5.)).w_full().rounded(px(2.)).bg(light_pal.surface)),
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w(px(20.))
+                                                            .rounded(px(2.))
+                                                            .bg(light_pal.brand),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(light_pal.surface_selected),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(light_pal.surface),
+                                                    ),
                                             )
                                             .child(
                                                 v_flex()
@@ -1637,9 +1699,27 @@ impl WirefinApp {
                                                     .p(px(6.))
                                                     .gap(px(5.))
                                                     .bg(light_pal.workspace)
-                                                    .child(div().h(px(8.)).w(px(72.)).rounded(px(3.)).bg(light_pal.border))
-                                                    .child(div().h(px(6.)).w_full().rounded(px(2.)).bg(light_pal.shell))
-                                                    .child(div().h(px(6.)).w(px(88.)).rounded(px(2.)).bg(light_pal.violet_bg)),
+                                                    .child(
+                                                        div()
+                                                            .h(px(8.))
+                                                            .w(px(72.))
+                                                            .rounded(px(3.))
+                                                            .bg(light_pal.border),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w_full()
+                                                            .rounded(px(2.))
+                                                            .bg(light_pal.shell),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(6.))
+                                                            .w(px(88.))
+                                                            .rounded(px(2.))
+                                                            .bg(light_pal.violet_bg),
+                                                    ),
                                             ),
                                     )
                                     .child(
@@ -1688,8 +1768,19 @@ impl WirefinApp {
                             .child(
                                 v_flex()
                                     .gap(px(2.))
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(pal.fg).child("时间轴显示格式"))
-                                    .child(div().text_xs().text_color(pal.muted).child(SharedString::from(format!("当前：{}", time_mode_label(self.time_mode))))),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.fg)
+                                            .child("时间轴显示格式"),
+                                    )
+                                    .child(div().text_xs().text_color(pal.muted).child(
+                                        SharedString::from(format!(
+                                            "当前：{}",
+                                            time_mode_label(self.time_mode)
+                                        )),
+                                    )),
                             )
                             .child(
                                 Button::new("view-cycle-time")
@@ -1714,8 +1805,19 @@ impl WirefinApp {
                             .child(
                                 v_flex()
                                     .gap(px(2.))
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(pal.fg).child("演示样本与本地文件"))
-                                    .child(div().text_xs().text_color(pal.muted).child(SharedString::from(self.source_label.clone()))),
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.fg)
+                                            .child("演示样本与本地文件"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(SharedString::from(self.source_label.clone())),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -1770,12 +1872,9 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .child("MCP 服务（Headless stdio）"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child("供 Claude Code / Cursor / Codex 等外部 Agent 直接调用 Wirefin 分析抓包。"),
-                    ),
+                    .child(div().text_xs().text_color(pal.muted).child(
+                        "供 Claude Code / Cursor / Codex 等外部 Agent 直接调用 Wirefin 分析抓包。",
+                    )),
             )
             .child(
                 h_flex()
@@ -3672,7 +3771,8 @@ impl WirefinApp {
                                                     })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.settings_tab = "ai";
-                                                        this.ai_settings_subtab = if this.ai_use_cli {
+                                                        this.ai_settings_subtab = if this.ai_use_cli
+                                                        {
                                                             "cli"
                                                         } else {
                                                             "providers"
@@ -3780,8 +3880,8 @@ impl WirefinApp {
         match self.settings_tab {
             "ai" => {
                 let is_prov = self.ai_settings_subtab == "providers";
-                content = content
-                    .child(
+                content =
+                    content.child(
                         h_flex()
                             .justify_between()
                             .items_center()
@@ -3795,12 +3895,9 @@ impl WirefinApp {
                                             .text_color(pal.fg)
                                             .child("AI 模型配置"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("管理直连 HTTP 大模型 Provider 与本地外部 Agent CLI"),
-                                    ),
+                                    .child(div().text_xs().text_color(muted).child(
+                                        "管理直连 HTTP 大模型 Provider 与本地外部 Agent CLI",
+                                    )),
                             )
                             .child(
                                 h_flex()
@@ -3952,14 +4049,16 @@ impl WirefinApp {
                         .bg(card_bg);
 
                     if let Some(sel_id) = resolved_id.as_deref()
-                        && let Some(prov) = self.ai_settings.providers.iter().find(|p| p.id == sel_id)
+                        && let Some(prov) =
+                            self.ai_settings.providers.iter().find(|p| p.id == sel_id)
                     {
                         let supported = prov.preset.supported_protocols();
                         let mut proto_row = h_flex().flex_wrap().gap_1();
                         for (idx, &proto) in supported.iter().enumerate() {
                             let pid = prov.id.clone();
                             let active_proto = prov.protocol == proto;
-                            let mut btn = Button::new(("proto-opt", idx)).small().label(proto.label());
+                            let mut btn =
+                                Button::new(("proto-opt", idx)).small().label(proto.label());
                             btn = if active_proto {
                                 btn.outline()
                             } else {
@@ -3971,8 +4070,10 @@ impl WirefinApp {
                                         this.ai_settings.providers.iter_mut().find(|x| x.id == pid)
                                     {
                                         p.set_protocol(proto);
-                                        this.settings_status =
-                                            Some(format!("已切换协议为 {}（已保存）", proto.label()));
+                                        this.settings_status = Some(format!(
+                                            "已切换协议为 {}（已保存）",
+                                            proto.label()
+                                        ));
                                     }
                                     this.persist_ai_settings();
                                     cx.notify();
@@ -4269,7 +4370,8 @@ impl WirefinApp {
                         );
                     }
 
-                    content = content.child(h_flex().gap_3().items_start().child(master).child(detail));
+                    content =
+                        content.child(h_flex().gap_3().items_start().child(master).child(detail));
                 } else {
                     content = content.child(
                         div()
@@ -4315,7 +4417,9 @@ impl WirefinApp {
                                                 .font_family(mono.clone())
                                                 .text_xs()
                                                 .text_color(muted)
-                                                .child(SharedString::from(agent.executable.clone())),
+                                                .child(SharedString::from(
+                                                    agent.executable.clone(),
+                                                )),
                                         ),
                                 )
                                 .child(
@@ -4361,18 +4465,20 @@ impl WirefinApp {
                                                 .outline()
                                                 .small()
                                                 .label(if enabled { "禁用" } else { "启用" })
-                                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                                    if let Some(a) = this
-                                                        .ai_settings
-                                                        .cli_agents
-                                                        .iter_mut()
-                                                        .find(|x| x.id == aid_toggle)
-                                                    {
-                                                        a.enabled = !a.enabled;
-                                                    }
-                                                    this.persist_ai_settings();
-                                                    cx.notify();
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        if let Some(a) = this
+                                                            .ai_settings
+                                                            .cli_agents
+                                                            .iter_mut()
+                                                            .find(|x| x.id == aid_toggle)
+                                                        {
+                                                            a.enabled = !a.enabled;
+                                                        }
+                                                        this.persist_ai_settings();
+                                                        cx.notify();
+                                                    },
+                                                )),
                                         ),
                                 ),
                         );
@@ -4406,13 +4512,13 @@ impl WirefinApp {
                                     .gap_1()
                                     .rounded(px(8.))
                                     .border_2()
-                                    .border_color(if is_zh { pal.accent } else { border })
+                                    .border_color(if is_zh { pal.brand } else { border })
                                     .bg(card_bg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ui_language = "zh-CN";
                                         this.settings_status =
-                                            "界面语言已切换为简体中文".to_string();
+                                            Some("界面语言已切换为简体中文".to_string());
                                         cx.notify();
                                     }))
                                     .child(
@@ -4429,11 +4535,15 @@ impl WirefinApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(if is_zh {
-                                                        pal.accent
+                                                        pal.brand
                                                     } else {
                                                         muted
                                                     })
-                                                    .child(if is_zh { "● 当前" } else { "选择" }),
+                                                    .child(if is_zh {
+                                                        "● 当前"
+                                                    } else {
+                                                        "选择"
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -4451,13 +4561,14 @@ impl WirefinApp {
                                     .gap_1()
                                     .rounded(px(8.))
                                     .border_2()
-                                    .border_color(if !is_zh { pal.accent } else { border })
+                                    .border_color(if !is_zh { pal.brand } else { border })
                                     .bg(card_bg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ui_language = "en-US";
                                         this.settings_status =
-                                            "Language preference saved: English (en-US)".to_string();
+                                            Some("Language preference saved: English (en-US)"
+                                                .to_string());
                                         cx.notify();
                                     }))
                                     .child(
@@ -4474,11 +4585,15 @@ impl WirefinApp {
                                                 div()
                                                     .text_xs()
                                                     .text_color(if !is_zh {
-                                                        pal.accent
+                                                        pal.brand
                                                     } else {
                                                         muted
                                                     })
-                                                    .child(if !is_zh { "● Active" } else { "Select" }),
+                                                    .child(if !is_zh {
+                                                        "● Active"
+                                                    } else {
+                                                        "Select"
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -4489,12 +4604,12 @@ impl WirefinApp {
                                     ),
                             ),
                     );
-                if !self.settings_status.is_empty() {
+                if let Some(ref status) = self.settings_status {
                     content = content.child(
                         div()
                             .text_xs()
-                            .text_color(pal.accent)
-                            .child(SharedString::from(self.settings_status.clone())),
+                            .text_color(pal.brand)
+                            .child(SharedString::from(status.clone())),
                     );
                 }
             }
@@ -4561,12 +4676,12 @@ impl WirefinApp {
                                                     .to_string();
                                                 if val.is_empty() {
                                                     this.settings_status =
-                                                        "请输入有效的目录路径，或点击「选择文件夹…」"
-                                                            .to_string();
+                                                        Some("请输入有效的目录路径，或点击「选择文件夹…」"
+                                                            .to_string());
                                                 } else {
                                                     this.export_dir = val.clone();
                                                     this.settings_status =
-                                                        format!("已更新默认导出目录：{val}");
+                                                        Some(format!("已更新默认导出目录：{val}"));
                                                     this.export_dir_input = cx.new(|cx| {
                                                         InputState::new(window, cx)
                                                             .placeholder("例如 ~/Downloads/wirefin")
@@ -4592,14 +4707,14 @@ impl WirefinApp {
                                                             clean
                                                         };
                                                         this.export_dir = clean.clone();
-                                                        this.settings_status = format!(
+                                                        this.settings_status = Some(format!(
                                                             "已选择默认导出目录：{clean}"
-                                                        );
+                                                        ));
                                                     }
                                                     Ok(None) => {}
                                                     Err(err) => {
                                                         this.settings_status =
-                                                            format!("选择目录失败：{err}");
+                                                            Some(format!("选择目录失败：{err}"));
                                                     }
                                                 }
                                                 cx.notify();
@@ -4613,18 +4728,18 @@ impl WirefinApp {
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.export_dir = "pcapng".to_string();
                                                 this.settings_status =
-                                                    "已恢复默认导出目录：pcapng".to_string();
+                                                    Some("已恢复默认导出目录：pcapng".to_string());
                                                 cx.notify();
                                             })),
                                     ),
                             ),
                     );
-                if !self.settings_status.is_empty() {
+                if let Some(ref status) = self.settings_status {
                     content = content.child(
                         div()
                             .text_xs()
-                            .text_color(pal.accent)
-                            .child(SharedString::from(self.settings_status.clone())),
+                            .text_color(pal.brand)
+                            .child(SharedString::from(status.clone())),
                     );
                 }
             }
@@ -5183,7 +5298,12 @@ impl Render for WirefinApp {
                         "view" => self.render_view_page(cx).into_any_element(),
                         "mcp" => self.render_mcp_page(cx).into_any_element(),
                         "shortcuts" => self.render_shortcuts_page(cx).into_any_element(),
-                        _ => div().flex_1().min_w_0().h_full().child(panels).into_any_element(),
+                        _ => div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(panels)
+                            .into_any_element(),
                     }),
             )
             .child(self.render_status_bar(cx))
