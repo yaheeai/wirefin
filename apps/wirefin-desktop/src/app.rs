@@ -2121,20 +2121,22 @@ impl WirefinApp {
             .min_h_0()
             .track_scroll(&self.flows_scroll)
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(move |this, _ev: &ScrollWheelEvent, _window, cx| {
-                if total_flows_for_scroll > this.flows_render_limit.max(60) {
-                    let max_y = this.flows_scroll.max_offset().y;
-                    let cur_y = -this.flows_scroll.offset().y;
-                    if max_y <= px(0.) || cur_y + px(220.) >= max_y {
-                        this.flows_render_limit = this
-                            .flows_render_limit
-                            .max(60)
-                            .saturating_add(120)
-                            .min(total_flows_for_scroll);
-                        cx.notify();
+            .on_scroll_wheel(
+                cx.listener(move |this, _ev: &ScrollWheelEvent, _window, cx| {
+                    if total_flows_for_scroll > this.flows_render_limit.max(60) {
+                        let max_y = this.flows_scroll.max_offset().y;
+                        let cur_y = -this.flows_scroll.offset().y;
+                        if max_y <= px(0.) || cur_y + px(220.) >= max_y {
+                            this.flows_render_limit = this
+                                .flows_render_limit
+                                .max(60)
+                                .saturating_add(120)
+                                .min(total_flows_for_scroll);
+                            cx.notify();
+                        }
                     }
-                }
-            }));
+                }),
+            );
         if flows.is_empty() {
             list =
                 list.child(
@@ -2379,7 +2381,9 @@ impl WirefinApp {
                         .border_color(border)
                         .bg(pal.shell)
                         .child(div().text_xs().text_color(muted).child(SharedString::from(
-                            format!("已显示 {flow_limit} / {total_visible_flows} · 向下滚动自动展开"),
+                            format!(
+                                "已显示 {flow_limit} / {total_visible_flows} · 向下滚动自动展开"
+                            ),
                         )))
                         .child(
                             h_flex()
@@ -2843,20 +2847,22 @@ impl WirefinApp {
             .min_h_0()
             .track_scroll(&self.timeflow_scroll)
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(move |this, _ev: &ScrollWheelEvent, _window, cx| {
-                if max_stage_pkts > this.timeflow_pkt_limit.max(50) {
-                    let max_y = this.timeflow_scroll.max_offset().y;
-                    let cur_y = -this.timeflow_scroll.offset().y;
-                    if max_y <= px(0.) || cur_y + px(220.) >= max_y {
-                        this.timeflow_pkt_limit = this
-                            .timeflow_pkt_limit
-                            .max(50)
-                            .saturating_add(200)
-                            .min(max_stage_pkts);
-                        cx.notify();
+            .on_scroll_wheel(
+                cx.listener(move |this, _ev: &ScrollWheelEvent, _window, cx| {
+                    if max_stage_pkts > this.timeflow_pkt_limit.max(50) {
+                        let max_y = this.timeflow_scroll.max_offset().y;
+                        let cur_y = -this.timeflow_scroll.offset().y;
+                        if max_y <= px(0.) || cur_y + px(220.) >= max_y {
+                            this.timeflow_pkt_limit = this
+                                .timeflow_pkt_limit
+                                .max(50)
+                                .saturating_add(200)
+                                .min(max_stage_pkts);
+                            cx.notify();
+                        }
                     }
-                }
-            }));
+                }),
+            );
 
         for stage in &flow.stages {
             let sid = stage.id;
@@ -6610,25 +6616,23 @@ impl WirefinApp {
             .gap_1();
 
         if filtered.is_empty() {
-            list = list.child(
-                v_flex()
-                    .py_8()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.fg)
-                            .child("未检测到异常项"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(pal.muted)
-                            .child("当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。"),
-                    ),
-            );
+            list =
+                list.child(
+                    v_flex()
+                        .py_8()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.fg)
+                                .child("未检测到异常项"),
+                        )
+                        .child(div().text_xs().text_color(pal.muted).child(
+                            "当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。",
+                        )),
+                );
         } else {
             for (idx, item) in filtered.into_iter().enumerate() {
                 let (sev_fg, sev_bg, sev_bd) = match item.severity {
@@ -6661,11 +6665,8 @@ impl WirefinApp {
                             cx.listener(move |this, _, _window, cx| {
                                 cx.stop_propagation();
                                 // Clear flow filter if the target flow would otherwise be hidden
-                                let target_visible = this
-                                    .compute_visible_flows()
-                                    .0
-                                    .iter()
-                                    .any(|f| f.id == fid);
+                                let target_visible =
+                                    this.compute_visible_flows().0.iter().any(|f| f.id == fid);
                                 if !target_visible {
                                     this.filter.clear_all();
                                     this.search_input.update(cx, |input, cx| {
@@ -6678,10 +6679,8 @@ impl WirefinApp {
                                     // Ensure stage packet limit covers the jumped packet
                                     if let Some(flow) = this.current_flow() {
                                         for st in &flow.stages {
-                                            if let Some(pos) = st
-                                                .packets
-                                                .iter()
-                                                .position(|p| p.id == packet_id)
+                                            if let Some(pos) =
+                                                st.packets.iter().position(|p| p.id == packet_id)
                                             {
                                                 if pos >= this.timeflow_pkt_limit {
                                                     this.timeflow_pkt_limit = pos + 50;
@@ -6900,44 +6899,42 @@ impl WirefinApp {
             0.0
         };
 
-        let make_tab = |id: &'static str,
-                        label: &'static str,
-                        is_ep: bool,
-                        cx: &mut Context<Self>| {
-            let selected = show_ep == is_ep;
-            div()
-                .id(id)
-                .h(px(24.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded(px(5.))
-                .border_1()
-                .border_color(if selected { pal.primary } else { pal.border })
-                .bg(if selected {
-                    pal.surface_selected
-                } else {
-                    pal.surface
-                })
-                .text_xs()
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if selected { pal.fg } else { pal.muted })
-                .cursor_pointer()
-                .hover(|s| s.bg(pal.surface_hover))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _window, cx| {
-                        cx.stop_propagation();
-                        this.stats_show_endpoints = is_ep;
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-        };
+        let make_tab =
+            |id: &'static str, label: &'static str, is_ep: bool, cx: &mut Context<Self>| {
+                let selected = show_ep == is_ep;
+                div()
+                    .id(id)
+                    .h(px(24.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if selected { pal.primary } else { pal.border })
+                    .bg(if selected {
+                        pal.surface_selected
+                    } else {
+                        pal.surface
+                    })
+                    .text_xs()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if selected { pal.fg } else { pal.muted })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.stats_show_endpoints = is_ep;
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            };
 
         let mut body = v_flex()
             .id("stats-scroll")
@@ -6981,7 +6978,13 @@ impl WirefinApp {
                     .child(div().w(px(64.)).flex_shrink_0().text_right().child("会话"))
                     .child(div().w(px(72.)).flex_shrink_0().text_right().child("报文"))
                     .child(div().w(px(86.)).flex_shrink_0().text_right().child("字节"))
-                    .child(div().w(px(68.)).flex_shrink_0().text_right().child("异常率")),
+                    .child(
+                        div()
+                            .w(px(68.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child("异常率"),
+                    ),
             );
             for (idx, proto) in stats.protocols.iter().enumerate() {
                 let p_err_pct = if proto.flow_count > 0 {
@@ -7098,7 +7101,12 @@ impl WirefinApp {
                     .gap_2()
                     .text_size(px(11.))
                     .text_color(pal.muted)
-                    .child(div().flex_1().min_w_0().child("服务端端点（点击按 IP 过滤）"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child("服务端端点（点击按 IP 过滤）"),
+                    )
                     .child(div().w(px(64.)).flex_shrink_0().text_right().child("会话"))
                     .child(div().w(px(72.)).flex_shrink_0().text_right().child("报文"))
                     .child(div().w(px(90.)).flex_shrink_0().text_right().child("字节"))
@@ -7416,11 +7424,7 @@ impl WirefinApp {
                                 div()
                                     .font_family(mono.clone())
                                     .text_xs()
-                                    .text_color(if exp.error_count > 0 {
-                                        pal.red
-                                    } else {
-                                        muted
-                                    })
+                                    .text_color(if exp.error_count > 0 { pal.red } else { muted })
                                     .child(SharedString::from(label)),
                             )
                     })
@@ -8242,10 +8246,7 @@ fn default_ai_settings() -> AiSettings {
 }
 
 fn extract_full_l7_text(pkt: &DecodedPacket, max_chars: usize) -> Option<String> {
-    let l7 = pkt
-        .layers
-        .iter()
-        .find(|l| l.level == LayerLevel::L7)?;
+    let l7 = pkt.layers.iter().find(|l| l.level == LayerLevel::L7)?;
     let start = l7.byte_range.start;
     let end = l7.byte_range.end.min(pkt.raw_bytes.len());
     if start >= end {
