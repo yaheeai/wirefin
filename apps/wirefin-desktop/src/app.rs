@@ -82,6 +82,23 @@ struct AiChatMessage {
     text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnalysisScope {
+    All,
+    Filtered,
+    CurrentFlow,
+}
+
+impl AnalysisScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Filtered => "当前筛选",
+            Self::CurrentFlow => "当前会话",
+        }
+    }
+}
+
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -140,6 +157,8 @@ pub(crate) struct WirefinApp {
     expert_info_filter: Option<ExpertSeverity>,
     stats_open: bool,
     stats_show_endpoints: bool,
+    expert_info_scope: AnalysisScope,
+    stats_scope: AnalysisScope,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -223,6 +242,8 @@ impl WirefinApp {
             expert_info_filter: None,
             stats_open: false,
             stats_show_endpoints: false,
+            expert_info_scope: AnalysisScope::All,
+            stats_scope: AnalysisScope::All,
             flow_ctx_pos: None,
         }
     }
@@ -382,6 +403,23 @@ impl WirefinApp {
                 );
                 (list, df_status)
             }
+        }
+    }
+
+    fn scoped_flows(&self, scope: AnalysisScope) -> Vec<FlowChain> {
+        match scope {
+            AnalysisScope::All => self.flows.clone(),
+            AnalysisScope::Filtered => self
+                .compute_visible_flows()
+                .0
+                .into_iter()
+                .cloned()
+                .collect(),
+            AnalysisScope::CurrentFlow => self
+                .current_flow()
+                .cloned()
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -796,7 +834,13 @@ impl WirefinApp {
         let mut out = String::new();
         for stage in &flow.stages {
             for pkt in &stage.packets {
-                if let Some(txt) = extract_full_l7_text(pkt, 16_384) {
+                let txt_opt = extract_full_l7_text(pkt, 16_384).or_else(|| {
+                    pkt.payload_preview
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string())
+                });
+                if let Some(txt) = txt_opt {
                     let dir = match pkt.direction {
                         Direction::Outbound => "C→S",
                         Direction::Inbound => "S→C",
@@ -1198,13 +1242,16 @@ impl WirefinApp {
             .gap_4()
             .cursor_pointer()
             .hover(|s| s.bg(hover_bg))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.open_menu = None;
-                this.flow_ctx_pos = None;
-                action(this, window, cx);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_menu = None;
+                    this.flow_ctx_pos = None;
+                    action(this, window, cx);
+                    cx.notify();
+                }),
+            )
             .child(div().text_xs().child(label))
             .when_some(shortcut, |el, kbd| {
                 el.child(
@@ -6728,7 +6775,9 @@ impl WirefinApp {
     fn render_expert_info_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let mono = cx.theme().mono_font_family.clone();
-        let summary = collect_expert_info(&self.flows);
+        let active_scope = self.expert_info_scope;
+        let scoped = self.scoped_flows(active_scope);
+        let summary = collect_expert_info(&scoped);
         let active_filter = self.expert_info_filter;
 
         let filtered: Vec<_> = summary
@@ -7048,7 +7097,62 @@ impl WirefinApp {
                                 Some(ExpertSeverity::Note),
                                 pal.blue,
                                 cx,
-                            )),
+                            ))
+                            .child(div().flex_1())
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .children(
+                                        [
+                                            AnalysisScope::All,
+                                            AnalysisScope::Filtered,
+                                            AnalysisScope::CurrentFlow,
+                                        ]
+                                        .into_iter()
+                                        .map(|sc| {
+                                            let sel = active_scope == sc;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "exp-scope-{}",
+                                                    sc.label()
+                                                )))
+                                                .h(px(22.))
+                                                .px(px(8.))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(if sel {
+                                                    pal.primary
+                                                } else {
+                                                    pal.border
+                                                })
+                                                .bg(if sel {
+                                                    pal.surface_selected
+                                                } else {
+                                                    pal.surface
+                                                })
+                                                .text_size(px(10.))
+                                                .text_color(if sel {
+                                                    pal.fg
+                                                } else {
+                                                    pal.muted
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(pal.surface_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.expert_info_scope = sc;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(sc.label())
+                                        }),
+                                    ),
+                            ),
                     )
                     .child(list),
             )
@@ -7057,7 +7161,9 @@ impl WirefinApp {
     fn render_stats_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let mono = cx.theme().mono_font_family.clone();
-        let stats = compute_capture_stats(&self.flows);
+        let active_scope = self.stats_scope;
+        let scoped = self.scoped_flows(active_scope);
+        let stats = compute_capture_stats(&scoped);
         let show_ep = self.stats_show_endpoints;
         let err_pct = if stats.total_flows > 0 {
             (stats.error_flows as f32 / stats.total_flows as f32) * 100.0
@@ -7462,7 +7568,62 @@ impl WirefinApp {
                             .border_color(pal.border)
                             .bg(pal.workspace)
                             .child(make_tab("stats-tab-proto", "协议层级 (Protocol Hierarchy)", false, cx))
-                            .child(make_tab("stats-tab-ep", "Top 通信端点 (Endpoints)", true, cx)),
+                            .child(make_tab("stats-tab-ep", "Top 通信端点 (Endpoints)", true, cx))
+                            .child(div().flex_1())
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .children(
+                                        [
+                                            AnalysisScope::All,
+                                            AnalysisScope::Filtered,
+                                            AnalysisScope::CurrentFlow,
+                                        ]
+                                        .into_iter()
+                                        .map(|sc| {
+                                            let sel = active_scope == sc;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "stats-scope-{}",
+                                                    sc.label()
+                                                )))
+                                                .h(px(22.))
+                                                .px(px(8.))
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(if sel {
+                                                    pal.primary
+                                                } else {
+                                                    pal.border
+                                                })
+                                                .bg(if sel {
+                                                    pal.surface_selected
+                                                } else {
+                                                    pal.surface
+                                                })
+                                                .text_size(px(10.))
+                                                .text_color(if sel {
+                                                    pal.fg
+                                                } else {
+                                                    pal.muted
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(pal.surface_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.stats_scope = sc;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(sc.label())
+                                        }),
+                                    ),
+                            ),
                     )
                     .child(body),
             )
