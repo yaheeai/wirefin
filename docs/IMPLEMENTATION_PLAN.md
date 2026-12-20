@@ -304,7 +304,7 @@ pub struct FieldSpan {
 
 ### 第一档：高价值、低成本（优先落地）
 - [x] **Follow TCP / HTTP Stream（追踪流）**：按时序拼接单条 `FlowChain` 双向载荷，蓝/绿区分 `Client → Server` 与 `Server → Client`，支持文本 / Hex 切换与一键复制；入口位于会话右键菜单与 `TIMEFLOW` 顶栏。
-- [ ] **轻量 Display Filter（显示过滤表达式）**：在现有 `FLOWS` 搜索框支持常用 Wireshark 语法（`ip.addr ==`、`ip.src ==`、`ip.dst ==`、`tcp.port ==`、`udp.port ==`、`tcp.flags.reset == 1`、`tcp.analysis.retransmission`、`frame.len >`、`http.status >=`），带语法合法/错误边框提示。
+- [x] **轻量 Display Filter（显示过滤表达式）**：在现有 `FLOWS` 搜索框支持常用 Wireshark 语法（`ip.addr ==`、`ip.src ==`、`ip.dst ==`、`tcp.port ==`、`udp.port ==`、`tcp.flags.reset == 1`、`tcp.analysis.retransmission`、`frame.len >`、`http.status >=`），带语法合法/错误边框提示。
 - [ ] **Expert Information（专家信息汇总）**：跨所有会话聚合 `RST`、断口、重传、高延迟（`Δt >= 100ms`）、TLS/DNS/HTTP 错误，提供可点击直达故障包的汇总面板。
 
 ### 第二档：中成本、大文件效率跃升

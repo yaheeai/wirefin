@@ -1,4 +1,5 @@
 mod app;
+mod display_filter;
 mod view_model;
 
 use app::WirefinApp;

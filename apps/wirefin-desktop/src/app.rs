@@ -31,6 +31,7 @@ use wirefin_core::{
     LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder, StageId, TimeDisplayMode,
 };
 
+use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
     format_timestamp, next_sort_order, next_time_mode, sort_order_label, time_mode_label,
@@ -139,7 +140,7 @@ pub(crate) struct WirefinApp {
 impl WirefinApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Host / 协议 / 端口"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Host/端口，或 ip.addr == / tcp.port == 443"));
         let ai_endpoint_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的 Endpoint 后点保存"));
         let ai_env_input =
@@ -340,6 +341,36 @@ impl WirefinApp {
 
     fn sync_search_text(&mut self, cx: &App) {
         self.filter.search_text = self.search_input.read(cx).value().to_string();
+    }
+
+    fn compute_visible_flows(&self) -> (Vec<&FlowChain>, DisplayFilterStatus) {
+        let df_status = parse_display_filter(&self.filter.search_text);
+        match &df_status {
+            DisplayFilterStatus::Expr(expr) => {
+                let mut base_filter = self.filter.clone();
+                base_filter.search_text.clear();
+                let list = visible_flows(
+                    &self.flows,
+                    &base_filter,
+                    &self.pinned_flows,
+                    self.sort_order,
+                )
+                .into_iter()
+                .filter(|f| expr.matches(f))
+                .collect();
+                (list, df_status)
+            }
+            DisplayFilterStatus::Invalid(_) => (Vec::new(), df_status),
+            DisplayFilterStatus::Empty | DisplayFilterStatus::PlainText => {
+                let list = visible_flows(
+                    &self.flows,
+                    &self.filter,
+                    &self.pinned_flows,
+                    self.sort_order,
+                );
+                (list, df_status)
+            }
+        }
     }
 
     fn close_capture(&mut self, cx: &mut Context<Self>) {
@@ -749,15 +780,12 @@ impl WirefinApp {
     }
 
     fn reconcile_selection(&mut self) {
-        let visible_ids: Vec<FlowId> = visible_flows(
-            &self.flows,
-            &self.filter,
-            &self.pinned_flows,
-            self.sort_order,
-        )
-        .into_iter()
-        .map(|f| f.id)
-        .collect();
+        let visible_ids: Vec<FlowId> = self
+            .compute_visible_flows()
+            .0
+            .into_iter()
+            .map(|f| f.id)
+            .collect();
         self.selection.reconcile_visible_flows(&visible_ids);
     }
 
@@ -2032,12 +2060,7 @@ impl WirefinApp {
         let warn_color = pal.amber;
         let ok_color = pal.green;
 
-        let flows = visible_flows(
-            &self.flows,
-            &self.filter,
-            &self.pinned_flows,
-            self.sort_order,
-        );
+        let (flows, df_status) = self.compute_visible_flows();
         let count_text = if flows.len() != self.flows.len() {
             format!("{} / {}", flows.len(), self.flows.len())
         } else {
@@ -2485,7 +2508,42 @@ impl WirefinApp {
                     .gap_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(Input::new(&self.search_input).small())
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(match &df_status {
+                                        DisplayFilterStatus::Expr(_) => pal.green,
+                                        DisplayFilterStatus::Invalid(_) => pal.red,
+                                        _ => border,
+                                    })
+                                    .child(Input::new(&self.search_input).small()),
+                            )
+                            .when_some(
+                                match &df_status {
+                                    DisplayFilterStatus::Expr(_) => {
+                                        Some(("Display Filter 生效".to_string(), pal.green))
+                                    }
+                                    DisplayFilterStatus::Invalid(err) => {
+                                        Some((err.clone(), pal.red))
+                                    }
+                                    _ => None,
+                                },
+                                |el, (msg, col)| {
+                                    el.child(
+                                        div()
+                                            .px_1()
+                                            .text_size(px(10.))
+                                            .text_color(col)
+                                            .truncate()
+                                            .child(msg),
+                                    )
+                                },
+                            ),
+                    )
                     .child(
                         h_flex()
                             .flex_wrap()

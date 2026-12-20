@@ -1,0 +1,593 @@
+//! Lightweight Wireshark-style display filter parser and evaluator for `FlowChain`.
+//!
+//! Supported syntax (case-insensitive):
+//! - Bare protocol flags: `tcp`, `udp`, `http`, `https`, `tls`, `dns`, `ws`, `websocket`
+//! - Bare analysis/flag flags: `tcp.analysis.retransmission`, `tcp.flags.reset`, `tcp.flags.rst`,
+//!   `tcp.flags.syn`, `tcp.flags.fin`
+//! - IP comparisons: `ip.addr == 1.2.3.4`, `ip.src != 10.0.0.1`, `ip.dst == ...`
+//! - Port comparisons: `tcp.port == 443`, `udp.port == 53`, `port == 8080`,
+//!   `tcp.srcport`, `tcp.dstport`, `udp.srcport`, `udp.dstport` (`==`, `!=`, `>`, `<`, `>=`, `<=`)
+//! - Numeric comparisons: `frame.len > 1000`, `http.status >= 400`, `tcp.flags.reset == 1`
+//! - Substring matches: `host contains foo`, `sni contains bar`, `service contains baz`,
+//!   `dns.qry.name contains example.com`, `proc contains curl`
+//! - Boolean combinators: `&&` / `and`, `||` / `or`, unary `!` / `not`
+
+use std::net::IpAddr;
+use wirefin_core::{AppProto, Direction, FlowChain, TransportProto};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayFilterStatus {
+    Empty,
+    PlainText,
+    Expr(FilterExpr),
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterExpr {
+    And(Box<FilterExpr>, Box<FilterExpr>),
+    Or(Box<FilterExpr>, Box<FilterExpr>),
+    Not(Box<FilterExpr>),
+    Proto(ProtoFilter),
+    Ip(IpField, EqOp, IpAddr),
+    Port(PortField, CmpOp, u16),
+    FrameLen(CmpOp, u32),
+    HttpStatus(CmpOp, u16),
+    TcpReset(bool),
+    TcpSyn(bool),
+    TcpFin(bool),
+    Retransmission(bool),
+    TextContains(TextField, String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtoFilter {
+    Tcp,
+    Udp,
+    Http,
+    Https,
+    Tls,
+    Dns,
+    WebSocket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpField {
+    Addr,
+    Src,
+    Dst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortField {
+    Any,
+    TcpAny,
+    TcpSrc,
+    TcpDst,
+    UdpAny,
+    UdpSrc,
+    UdpDst,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextField {
+    Host,
+    Process,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EqOp {
+    Eq,
+    Ne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Ge,
+    Le,
+}
+
+impl CmpOp {
+    fn eval_u32(self, lhs: u32, rhs: u32) -> bool {
+        match self {
+            Self::Eq => lhs == rhs,
+            Self::Ne => lhs != rhs,
+            Self::Gt => lhs > rhs,
+            Self::Lt => lhs < rhs,
+            Self::Ge => lhs >= rhs,
+            Self::Le => lhs <= rhs,
+        }
+    }
+
+    fn eval_u16(self, lhs: u16, rhs: u16) -> bool {
+        self.eval_u32(u32::from(lhs), u32::from(rhs))
+    }
+}
+
+impl FilterExpr {
+    pub fn matches(&self, flow: &FlowChain) -> bool {
+        match self {
+            Self::And(a, b) => a.matches(flow) && b.matches(flow),
+            Self::Or(a, b) => a.matches(flow) || b.matches(flow),
+            Self::Not(inner) => !inner.matches(flow),
+            Self::Proto(p) => match p {
+                ProtoFilter::Tcp => flow.key.proto == TransportProto::Tcp,
+                ProtoFilter::Udp => flow.key.proto == TransportProto::Udp,
+                ProtoFilter::Http => {
+                    matches!(flow.app_proto, AppProto::Http1)
+                        || flow.title.to_ascii_lowercase().starts_with("get ")
+                        || flow.title.to_ascii_lowercase().starts_with("post ")
+                }
+                ProtoFilter::Https => matches!(flow.app_proto, AppProto::Https),
+                ProtoFilter::Tls => matches!(flow.app_proto, AppProto::Tls | AppProto::Https),
+                ProtoFilter::Dns => matches!(flow.app_proto, AppProto::Dns),
+                ProtoFilter::WebSocket => matches!(flow.app_proto, AppProto::WebSocket),
+            },
+            Self::Ip(field, op, target) => {
+                let hit = match field {
+                    IpField::Addr => flow.key.client.ip == *target || flow.key.server.ip == *target,
+                    IpField::Src => flow.key.client.ip == *target,
+                    IpField::Dst => flow.key.server.ip == *target,
+                };
+                match op {
+                    EqOp::Eq => hit,
+                    EqOp::Ne => !hit,
+                }
+            }
+            Self::Port(field, op, target) => {
+                let proto_ok = match field {
+                    PortField::Any => true,
+                    PortField::TcpAny | PortField::TcpSrc | PortField::TcpDst => {
+                        flow.key.proto == TransportProto::Tcp
+                    }
+                    PortField::UdpAny | PortField::UdpSrc | PortField::UdpDst => {
+                        flow.key.proto == TransportProto::Udp
+                    }
+                };
+                if !proto_ok {
+                    return false;
+                }
+                match field {
+                    PortField::Any | PortField::TcpAny | PortField::UdpAny => match op {
+                        CmpOp::Ne => {
+                            flow.key.client.port != *target && flow.key.server.port != *target
+                        }
+                        _ => {
+                            op.eval_u16(flow.key.client.port, *target)
+                                || op.eval_u16(flow.key.server.port, *target)
+                        }
+                    },
+                    PortField::TcpSrc | PortField::UdpSrc => {
+                        op.eval_u16(flow.key.client.port, *target)
+                    }
+                    PortField::TcpDst | PortField::UdpDst => {
+                        op.eval_u16(flow.key.server.port, *target)
+                    }
+                }
+            }
+            Self::FrameLen(op, target) => flow
+                .stages
+                .iter()
+                .flat_map(|s| s.packets.iter())
+                .any(|p| op.eval_u32(p.wire_len, *target)),
+            Self::HttpStatus(op, target) => {
+                let mut found = extract_http_status(&flow.title);
+                if found.is_none() {
+                    if let Some(flag) = flow.flag_text.as_deref() {
+                        found = extract_http_status(flag);
+                    }
+                }
+                if found.is_none() {
+                    for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
+                        if let Some(code) = extract_http_status(&pkt.summary) {
+                            if op.eval_u16(code, *target) {
+                                return true;
+                            }
+                            found = Some(code);
+                        }
+                    }
+                }
+                found.map(|c| op.eval_u16(c, *target)).unwrap_or(false)
+            }
+            Self::TcpReset(want) => {
+                let has_rst = flow
+                    .flag_text
+                    .as_deref()
+                    .map(|f| f.to_ascii_uppercase().contains("RST"))
+                    .unwrap_or(false)
+                    || flow
+                        .stages
+                        .iter()
+                        .flat_map(|s| s.packets.iter())
+                        .any(|p| {
+                            p.direction == Direction::Error
+                                || p.summary.to_ascii_uppercase().contains("RST")
+                        });
+                has_rst == *want
+            }
+            Self::TcpSyn(want) => {
+                let has_syn = flow
+                    .stages
+                    .iter()
+                    .flat_map(|s| s.packets.iter())
+                    .any(|p| p.summary.to_ascii_uppercase().contains("SYN"));
+                has_syn == *want
+            }
+            Self::TcpFin(want) => {
+                let has_fin = flow
+                    .stages
+                    .iter()
+                    .flat_map(|s| s.packets.iter())
+                    .any(|p| p.summary.to_ascii_uppercase().contains("FIN"));
+                has_fin == *want
+            }
+            Self::Retransmission(want) => {
+                let has_ret = flow
+                    .stages
+                    .iter()
+                    .flat_map(|s| s.packets.iter())
+                    .any(|p| p.direction == Direction::Retransmission);
+                has_ret == *want
+            }
+            Self::TextContains(field, needle) => match field {
+                TextField::Host => {
+                    flow.service_name.to_ascii_lowercase().contains(needle)
+                        || flow.title.to_ascii_lowercase().contains(needle)
+                }
+                TextField::Process => flow
+                    .process
+                    .as_ref()
+                    .map(|p| {
+                        p.name.to_ascii_lowercase().contains(needle)
+                            || p.pid.to_string().contains(needle)
+                    })
+                    .unwrap_or(false),
+            },
+        }
+    }
+}
+
+fn extract_http_status(text: &str) -> Option<u16> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("http/1.") {
+        let rest = lower[pos..].split_whitespace().nth(1)?;
+        if rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return rest.parse::<u16>().ok();
+        }
+    }
+    for tok in text.split(|c: char| !c.is_ascii_digit()) {
+        if tok.len() == 3 {
+            if let Ok(code) = tok.parse::<u16>() {
+                if (100..=599).contains(&code)
+                    && (lower.contains("http") || lower.contains("status"))
+                {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether the raw input is intended as a Wireshark-style display filter
+/// rather than a normal host/keyword substring search.
+fn looks_like_filter(input: &str) -> bool {
+    let t = input.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "tcp" | "udp" | "http" | "https" | "tls" | "dns" | "ws" | "websocket"
+    ) {
+        return true;
+    }
+    if lower.contains("==")
+        || lower.contains("!=")
+        || lower.contains(">=")
+        || lower.contains("<=")
+        || lower.contains("&&")
+        || lower.contains("||")
+        || lower.contains(" contains ")
+    {
+        return true;
+    }
+    let prefixes = [
+        "ip.", "tcp.", "udp.", "frame.", "http.", "dns.", "tls.", "port ", "port>", "port<",
+        "port=", "host ", "sni ", "service ", "proc ", "process ", "!",
+    ];
+    prefixes.iter().any(|p| lower.starts_with(p))
+}
+
+pub fn parse_display_filter(raw: &str) -> DisplayFilterStatus {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DisplayFilterStatus::Empty;
+    }
+    if !looks_like_filter(trimmed) {
+        return DisplayFilterStatus::PlainText;
+    }
+    match parse_or(trimmed) {
+        Ok(expr) => DisplayFilterStatus::Expr(expr),
+        Err(err) => DisplayFilterStatus::Invalid(err),
+    }
+}
+
+fn split_top_level<'a>(input: &'a str, sep_sym: &str, sep_word: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote {
+            if input[i..].starts_with(sep_sym) {
+                parts.push(input[start..i].trim());
+                i += sep_sym.len();
+                start = i;
+                continue;
+            }
+            let wlen = sep_word.len();
+            if input.len() >= i + wlen && input[i..i + wlen].eq_ignore_ascii_case(sep_word) {
+                let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
+                let next_ws = i + wlen == bytes.len() || bytes[i + wlen].is_ascii_whitespace();
+                if prev_ws && next_ws {
+                    parts.push(input[start..i].trim());
+                    i += wlen;
+                    start = i;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
+fn parse_or(input: &str) -> Result<FilterExpr, String> {
+    let parts = split_top_level(input, "||", "or");
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err("逻辑运算符 || 两侧不能为空".to_string());
+    }
+    let mut iter = parts.into_iter();
+    let mut expr = parse_and(iter.next().unwrap())?;
+    for part in iter {
+        expr = FilterExpr::Or(Box::new(expr), Box::new(parse_and(part)?));
+    }
+    Ok(expr)
+}
+
+fn parse_and(input: &str) -> Result<FilterExpr, String> {
+    let parts = split_top_level(input, "&&", "and");
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err("逻辑运算符 && 两侧不能为空".to_string());
+    }
+    let mut iter = parts.into_iter();
+    let mut expr = parse_atom(iter.next().unwrap())?;
+    for part in iter {
+        expr = FilterExpr::And(Box::new(expr), Box::new(parse_atom(part)?));
+    }
+    Ok(expr)
+}
+
+fn parse_atom(input: &str) -> Result<FilterExpr, String> {
+    let s = input.trim();
+    if let Some(rest) = s.strip_prefix('!') {
+        return Ok(FilterExpr::Not(Box::new(parse_atom(rest)?)));
+    }
+    let lower = s.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("not ") {
+        let orig_rest = &s[s.len() - rest.len()..];
+        return Ok(FilterExpr::Not(Box::new(parse_atom(orig_rest)?)));
+    }
+
+    // Bare flags / protocol keywords
+    match lower.as_str() {
+        "tcp" => return Ok(FilterExpr::Proto(ProtoFilter::Tcp)),
+        "udp" => return Ok(FilterExpr::Proto(ProtoFilter::Udp)),
+        "http" => return Ok(FilterExpr::Proto(ProtoFilter::Http)),
+        "https" => return Ok(FilterExpr::Proto(ProtoFilter::Https)),
+        "tls" => return Ok(FilterExpr::Proto(ProtoFilter::Tls)),
+        "dns" => return Ok(FilterExpr::Proto(ProtoFilter::Dns)),
+        "ws" | "websocket" => return Ok(FilterExpr::Proto(ProtoFilter::WebSocket)),
+        "tcp.flags.reset" | "tcp.flags.rst" => return Ok(FilterExpr::TcpReset(true)),
+        "tcp.flags.syn" => return Ok(FilterExpr::TcpSyn(true)),
+        "tcp.flags.fin" => return Ok(FilterExpr::TcpFin(true)),
+        "tcp.analysis.retransmission" => return Ok(FilterExpr::Retransmission(true)),
+        _ => {}
+    }
+
+    // `field contains value`
+    if let Some(pos) = lower.find(" contains ") {
+        let field = lower[..pos].trim();
+        let val = s[pos + " contains ".len()..]
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        if val.is_empty() {
+            return Err("contains 右侧不能为空".to_string());
+        }
+        return match field {
+            "host" | "sni" | "service" | "dns.qry.name" => {
+                Ok(FilterExpr::TextContains(TextField::Host, val))
+            }
+            "proc" | "process" => Ok(FilterExpr::TextContains(TextField::Process, val)),
+            _ => Err(format!("不支持的字段：{field}")),
+        };
+    }
+
+    // Binary comparison operators (longest first)
+    let ops = [
+        ("==", CmpOp::Eq),
+        ("!=", CmpOp::Ne),
+        (">=", CmpOp::Ge),
+        ("<=", CmpOp::Le),
+        (">", CmpOp::Gt),
+        ("<", CmpOp::Lt),
+    ];
+    for (sym, op) in ops {
+        if let Some(pos) = s.find(sym) {
+            let field = s[..pos].trim().to_ascii_lowercase();
+            let val = s[pos + sym.len()..].trim().trim_matches('"');
+            if val.is_empty() {
+                return Err(format!("操作符 {sym} 右侧缺少值"));
+            }
+            return build_cmp_expr(&field, op, val);
+        }
+    }
+
+    Err(format!("无法识别过滤条件：{s}"))
+}
+
+fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, String> {
+    match field {
+        "ip.addr" | "ip.src" | "ip.dst" => {
+            let eq_op = match op {
+                CmpOp::Eq => EqOp::Eq,
+                CmpOp::Ne => EqOp::Ne,
+                _ => return Err(format!("{field} 仅支持 == / !=")),
+            };
+            let ip: IpAddr = val
+                .parse()
+                .map_err(|_| format!("无效 IP 地址：{val}"))?;
+            let ip_field = match field {
+                "ip.addr" => IpField::Addr,
+                "ip.src" => IpField::Src,
+                _ => IpField::Dst,
+            };
+            Ok(FilterExpr::Ip(ip_field, eq_op, ip))
+        }
+        "port" | "tcp.port" | "tcp.srcport" | "tcp.dstport" | "udp.port" | "udp.srcport"
+        | "udp.dstport" => {
+            let port: u16 = val
+                .parse()
+                .map_err(|_| format!("无效端口号：{val}"))?;
+            let pf = match field {
+                "port" => PortField::Any,
+                "tcp.port" => PortField::TcpAny,
+                "tcp.srcport" => PortField::TcpSrc,
+                "tcp.dstport" => PortField::TcpDst,
+                "udp.port" => PortField::UdpAny,
+                "udp.srcport" => PortField::UdpSrc,
+                _ => PortField::UdpDst,
+            };
+            Ok(FilterExpr::Port(pf, op, port))
+        }
+        "frame.len" => {
+            let len: u32 = val
+                .parse()
+                .map_err(|_| format!("无效帧长度：{val}"))?;
+            Ok(FilterExpr::FrameLen(op, len))
+        }
+        "http.status" | "http.response.code" => {
+            let code: u16 = val
+                .parse()
+                .map_err(|_| format!("无效 HTTP 状态码：{val}"))?;
+            Ok(FilterExpr::HttpStatus(op, code))
+        }
+        "tcp.flags.reset" | "tcp.flags.rst" => {
+            let b = parse_flag_bool(val)?;
+            let want = match op {
+                CmpOp::Eq => b,
+                CmpOp::Ne => !b,
+                _ => return Err(format!("{field} 仅支持 == / !=")),
+            };
+            Ok(FilterExpr::TcpReset(want))
+        }
+        "tcp.flags.syn" => {
+            let b = parse_flag_bool(val)?;
+            let want = match op {
+                CmpOp::Eq => b,
+                CmpOp::Ne => !b,
+                _ => return Err(format!("{field} 仅支持 == / !=")),
+            };
+            Ok(FilterExpr::TcpSyn(want))
+        }
+        "tcp.flags.fin" => {
+            let b = parse_flag_bool(val)?;
+            let want = match op {
+                CmpOp::Eq => b,
+                CmpOp::Ne => !b,
+                _ => return Err(format!("{field} 仅支持 == / !=")),
+            };
+            Ok(FilterExpr::TcpFin(want))
+        }
+        "tcp.analysis.retransmission" => {
+            let b = parse_flag_bool(val)?;
+            let want = match op {
+                CmpOp::Eq => b,
+                CmpOp::Ne => !b,
+                _ => return Err(format!("{field} 仅支持 == / !=")),
+            };
+            Ok(FilterExpr::Retransmission(want))
+        }
+        _ => Err(format!("不支持的字段：{field}")),
+    }
+}
+
+fn parse_flag_bool(val: &str) -> Result<bool, String> {
+    match val.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(format!("标志位取值应为 0/1 或 true/false：{val}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_does_not_trigger_filter_syntax() {
+        assert_eq!(parse_display_filter(""), DisplayFilterStatus::Empty);
+        assert_eq!(
+            parse_display_filter("google.com"),
+            DisplayFilterStatus::PlainText
+        );
+        assert_eq!(
+            parse_display_filter("autoSign"),
+            DisplayFilterStatus::PlainText
+        );
+    }
+
+    #[test]
+    fn parses_compound_wireshark_expression() {
+        let status = parse_display_filter(
+            "ip.addr == 192.168.1.10 && tcp.port == 443 || tcp.flags.reset == 1",
+        );
+        assert!(matches!(status, DisplayFilterStatus::Expr(_)));
+    }
+
+    #[test]
+    fn reports_invalid_expression() {
+        let status = parse_display_filter("ip.addr == not_an_ip");
+        assert!(matches!(status, DisplayFilterStatus::Invalid(_)));
+    }
+
+    #[test]
+    fn parses_frame_len_and_http_status() {
+        assert!(matches!(
+            parse_display_filter("frame.len > 1000"),
+            DisplayFilterStatus::Expr(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("http.status >= 400"),
+            DisplayFilterStatus::Expr(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("tcp.analysis.retransmission"),
+            DisplayFilterStatus::Expr(_)
+        ));
+    }
+}
