@@ -319,6 +319,40 @@ impl WirefinApp {
         cx.notify();
     }
 
+    fn apply_sslkeylog_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        match load_sslkeylog(path) {
+            Ok(log) => {
+                let msg = match self.sslkeylog_target_flow {
+                    Some(fid) => {
+                        let m = format!(
+                            "已为流 #{} 加载 {} 条密钥（{} 会话）",
+                            fid.0,
+                            log.entry_count,
+                            log.unique_sessions()
+                        );
+                        self.flow_sslkeylogs.insert(fid, log);
+                        m
+                    }
+                    None => {
+                        let m = format!(
+                            "已加载默认 TLS 密钥：{} 条（{} 会话）",
+                            log.entry_count,
+                            log.unique_sessions()
+                        );
+                        self.sslkeylog = Some(log);
+                        m
+                    }
+                };
+                self.sslkeylog_status = msg.clone();
+                self.update_status = msg;
+            }
+            Err(err) => {
+                self.sslkeylog_status = err;
+            }
+        }
+        cx.notify();
+    }
+
     fn persist_ai_settings(&mut self) {
         if let Some(path) = default_settings_path() {
             if let Err(err) = save_settings(&path, &self.ai_settings) {
@@ -8287,7 +8321,40 @@ impl WirefinApp {
                         v_flex()
                             .p_4()
                             .gap_3()
-                            .child(Input::new(&self.sslkeylog_input).small())
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.sslkeylog_input).small()),
+                                    )
+                                    .child(
+                                        Button::new("sslkeylog-browse")
+                                            .ghost()
+                                            .small()
+                                            .label("选择文件…")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                match pick_sslkeylog_file_native() {
+                                                    Ok(Some(path)) => {
+                                                        this.sslkeylog_input.update(cx, |inp, cx| {
+                                                            inp.set_value(path.clone(), window, cx);
+                                                        });
+                                                        this.apply_sslkeylog_path(&path, cx);
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(err) => {
+                                                        this.sslkeylog_status = format!(
+                                                            "打开文件对话框失败：{err}"
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .font_family(mono)
@@ -8336,37 +8403,7 @@ impl WirefinApp {
                                                     .read(cx)
                                                     .value()
                                                     .to_string();
-                                                match load_sslkeylog(&path) {
-                                                    Ok(log) => {
-                                                        let msg = match this.sslkeylog_target_flow {
-                                                            Some(fid) => {
-                                                                let m = format!(
-                                                                    "已为流 #{} 加载 {} 条密钥（{} 会话）",
-                                                                    fid.0,
-                                                                    log.entry_count,
-                                                                    log.unique_sessions()
-                                                                );
-                                                                this.flow_sslkeylogs.insert(fid, log);
-                                                                m
-                                                            }
-                                                            None => {
-                                                                let m = format!(
-                                                                    "已加载默认 TLS 密钥：{} 条（{} 会话）",
-                                                                    log.entry_count,
-                                                                    log.unique_sessions()
-                                                                );
-                                                                this.sslkeylog = Some(log);
-                                                                m
-                                                            }
-                                                        };
-                                                        this.sslkeylog_status = msg.clone();
-                                                        this.update_status = msg;
-                                                    }
-                                                    Err(err) => {
-                                                        this.sslkeylog_status = err;
-                                                    }
-                                                }
-                                                cx.notify();
+                                                this.apply_sslkeylog_path(&path, cx);
                                             })),
                                     ),
                             ),
@@ -9138,6 +9175,36 @@ fn pick_capture_file_native() -> Result<Option<String>, String> {
         use std::process::Command;
         let script = r#"try
 POSIX path of (choose file with prompt "选择 .pcap / .pcapng 抓包文件" of type {"pcap", "pcapng", "cap"})
+on error number -128
+return ""
+end try"#;
+        let output = Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(stderr.trim().to_string());
+        }
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if path.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(path))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("当前平台暂未实现原生文件对话框".to_string())
+    }
+}
+
+fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let script = r#"try
+POSIX path of (choose file with prompt "选择 TLS 密钥文件（SSLKEYLOGFILE）")
 on error number -128
 return ""
 end try"#;
