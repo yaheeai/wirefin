@@ -32,6 +32,7 @@ use wirefin_core::{
 };
 
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
+use crate::expert_info::{ExpertSeverity, collect_expert_info};
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
     format_timestamp, next_sort_order, next_time_mode, sort_order_label, time_mode_label,
@@ -134,6 +135,8 @@ pub(crate) struct WirefinApp {
     hovered_tf_dot: Option<usize>,
     follow_stream_open: bool,
     follow_stream_hex: bool,
+    expert_info_open: bool,
+    expert_info_filter: Option<ExpertSeverity>,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -213,6 +216,8 @@ impl WirefinApp {
             hovered_tf_dot: None,
             follow_stream_open: false,
             follow_stream_hex: false,
+            expert_info_open: false,
+            expert_info_filter: None,
             flow_ctx_pos: None,
         }
     }
@@ -6380,6 +6385,309 @@ impl WirefinApp {
             )
     }
 
+    fn render_expert_info_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let summary = collect_expert_info(&self.flows);
+        let active_filter = self.expert_info_filter;
+
+        let filtered: Vec<_> = summary
+            .items
+            .iter()
+            .filter(|it| active_filter.map(|f| it.severity == f).unwrap_or(true))
+            .collect();
+
+        let make_tab = |id: &'static str,
+                        label: String,
+                        target: Option<ExpertSeverity>,
+                        color: Hsla,
+                        cx: &mut Context<Self>| {
+            let selected = active_filter == target;
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if selected { color } else { pal.border })
+                .bg(if selected {
+                    pal.surface_selected
+                } else {
+                    pal.surface
+                })
+                .text_xs()
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { pal.fg } else { pal.muted })
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.surface_hover))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.expert_info_filter = target;
+                    cx.notify();
+                }))
+                .child(SharedString::from(label))
+        };
+
+        let mut list = v_flex()
+            .id("expert-info-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_1();
+
+        if filtered.is_empty() {
+            list = list.child(
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.fg)
+                            .child("未检测到异常项"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。"),
+                    ),
+            );
+        } else {
+            for (idx, item) in filtered.into_iter().enumerate() {
+                let (sev_fg, sev_bg, sev_bd) = match item.severity {
+                    ExpertSeverity::Error => (pal.red, pal.red_bg, pal.red_bd),
+                    ExpertSeverity::Warning => (pal.amber, pal.amber_bg, pal.border_strong),
+                    ExpertSeverity::Note => (pal.blue, pal.surface_hover, pal.border),
+                };
+                let fid = item.flow_id;
+                let pid = item.packet_id;
+                let frame_label = item
+                    .frame_no
+                    .map(|n| format!("#{n}"))
+                    .unwrap_or_else(|| "—".to_string());
+                let rel_label = format!("+{}", format_duration_ns(item.rel_ns));
+                list = list.child(
+                    h_flex()
+                        .id(("expert-row", idx))
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.select_flow(fid, cx);
+                            if let Some(packet_id) = pid {
+                                this.select_packet(packet_id, cx);
+                            }
+                            this.expert_info_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(sev_bd)
+                                .bg(sev_bg)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(sev_fg)
+                                .child(item.category.label()),
+                        )
+                        .child(
+                            div()
+                                .w(px(52.))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .child(SharedString::from(frame_label)),
+                        )
+                        .child(
+                            div()
+                                .w(px(66.))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(pal.muted)
+                                .child(SharedString::from(rel_label)),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.fg)
+                                        .truncate()
+                                        .child(SharedString::from(item.flow_title.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.))
+                                        .text_color(pal.muted)
+                                        .truncate()
+                                        .child(SharedString::from(item.detail.clone())),
+                                ),
+                        ),
+                );
+            }
+            if summary.truncated {
+                list = list.child(
+                    div()
+                        .pt_2()
+                        .text_center()
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .child("仅展示前 200 条异常项；总数已在上方面板汇总"),
+                );
+            }
+        }
+
+        div()
+            .id("expert-info-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla(0., 0., 0., 0.55))
+            .on_click(cx.listener(|this, _, _window, cx| {
+                this.expert_info_open = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("expert-info-card")
+                    .occlude()
+                    .w(px(780.))
+                    .max_w(relative(0.92))
+                    .h(px(540.))
+                    .max_h(relative(0.84))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.shell)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child("Expert Information · 专家信息汇总"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(SharedString::from(format!(
+                                                "{} 错误 · {} 警告 · {} 提示（点击任意行直达故障包）",
+                                                summary.error_count,
+                                                summary.warn_count,
+                                                summary.note_count
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("expert-close")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.expert_info_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .bg(pal.workspace)
+                            .child(make_tab(
+                                "exp-tab-all",
+                                format!("全部 ({})", summary.total_count()),
+                                None,
+                                pal.primary,
+                                cx,
+                            ))
+                            .child(make_tab(
+                                "exp-tab-err",
+                                format!("错误 ({})", summary.error_count),
+                                Some(ExpertSeverity::Error),
+                                pal.red,
+                                cx,
+                            ))
+                            .child(make_tab(
+                                "exp-tab-warn",
+                                format!("警告 ({})", summary.warn_count),
+                                Some(ExpertSeverity::Warning),
+                                pal.amber,
+                                cx,
+                            ))
+                            .child(make_tab(
+                                "exp-tab-note",
+                                format!("提示 ({})", summary.note_count),
+                                Some(ExpertSeverity::Note),
+                                pal.blue,
+                                cx,
+                            )),
+                    )
+                    .child(list),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let border = pal.border;
@@ -6470,6 +6778,46 @@ impl WirefinApp {
                                 "{flow_count} flows · {pkt_count} pkts"
                             ))),
                     )
+                    .child(div().w(px(1.)).h(px(12.)).bg(border))
+                    .child({
+                        let exp = collect_expert_info(&self.flows);
+                        let dot_col = if exp.error_count > 0 {
+                            pal.red
+                        } else if exp.warn_count > 0 {
+                            pal.amber
+                        } else {
+                            pal.green
+                        };
+                        let label = if exp.total_count() > 0 {
+                            format!("专家 {}", exp.total_count())
+                        } else {
+                            "专家 0".to_string()
+                        };
+                        h_flex()
+                            .id("status-expert-info")
+                            .gap_1()
+                            .items_center()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.surface_hover))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.expert_info_open = true;
+                                cx.notify();
+                            }))
+                            .child(div().size(px(6.)).rounded_full().bg(dot_col))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(if exp.error_count > 0 {
+                                        pal.red
+                                    } else {
+                                        muted
+                                    })
+                                    .child(SharedString::from(label)),
+                            )
+                    })
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         div()
@@ -6842,6 +7190,9 @@ impl Render for WirefinApp {
             })
             .when(self.follow_stream_open, |this| {
                 this.child(self.render_follow_stream_modal(cx))
+            })
+            .when(self.expert_info_open, |this| {
+                this.child(self.render_expert_info_modal(cx))
             })
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_toggle_ai))
