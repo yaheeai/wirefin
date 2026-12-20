@@ -297,20 +297,6 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn cycle_interface(&mut self, cx: &mut Context<Self>) {
-        if self.capture_ifaces.is_empty() {
-            return;
-        }
-        let next_idx = self
-            .capture_ifaces
-            .iter()
-            .position(|i| i.name == self.selected_iface)
-            .map(|i| (i + 1) % self.capture_ifaces.len())
-            .unwrap_or(0);
-        self.selected_iface = self.capture_ifaces[next_idx].name.clone();
-        cx.notify();
-    }
-
     fn refresh_capture_probe(&mut self, cx: &mut Context<Self>) {
         self.capture_perm = check_capture_permission();
         self.capture_ifaces = load_capture_interfaces();
@@ -749,50 +735,144 @@ impl WirefinApp {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let brand = hsla(198. / 360., 0.88, 0.58, 1.0);
+        let green = hsla(152. / 360., 0.72, 0.48, 1.0);
+        let green_bg = hsla(152. / 360., 0.72, 0.45, 0.14);
+        let green_bd = hsla(152. / 360., 0.72, 0.48, 0.42);
+        let red = hsla(0., 0.82, 0.62, 1.0);
+        let red_bg = hsla(0., 0.82, 0.55, 0.16);
+        let red_bd = hsla(0., 0.82, 0.60, 0.50);
+        let violet = hsla(262. / 360., 0.85, 0.68, 1.0);
+        let violet_bg = hsla(262. / 360., 0.82, 0.60, 0.18);
+        let violet_bd = hsla(262. / 360., 0.82, 0.64, 0.48);
+        let amber = hsla(38. / 360., 0.88, 0.56, 1.0);
+        let menu_open = self.open_menu.is_some();
 
         TitleBar::new()
             .child(
                 h_flex()
                     .flex_1()
                     .gap_2()
+                    .items_center()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Wirefin"),
+                        h_flex()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(div().text_sm().text_color(brand).child("◈"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Wirefin"),
+                            ),
                     )
                     .child(div().w(px(1.)).h(px(14.)).mx_1().bg(border))
                     .child(
-                        h_flex()
-                            .gap(px(2.))
-                            .child(self.menu_trigger("file", "文件", cx))
-                            .child(self.menu_trigger("view", "视图", cx))
-                            .child(self.menu_trigger("tools", "工具", cx)),
+                        div()
+                            .id("tb-open-file")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(muted)
+                            .hover(|s| s.bg(cx.theme().accent).text_color(fg))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                match pick_capture_file_native() {
+                                    Ok(Some(path)) => this.load_capture_path(&path, cx),
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        this.update_status = format!("打开文件对话框失败：{err}");
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .child("打开"),
                     )
                     .child(
                         div()
-                            .ml_1()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(3.))
+                            .id("iface-picker-btn")
+                            .h(px(24.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(5.))
                             .border_1()
                             .border_color(border)
+                            .cursor_pointer()
                             .text_xs()
-                            .text_color(muted)
-                            .child("M4/M5"),
+                            .text_color(fg)
+                            .hover(|s| s.bg(cx.theme().accent))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.capture_ifaces = load_capture_interfaces();
+                                this.iface_picker_open = true;
+                                cx.notify();
+                            }))
+                            .child(div().size(px(6.)).rounded_full().bg(if self.capture_running {
+                                red
+                            } else if self.capture_perm.is_ready() {
+                                green
+                            } else {
+                                amber
+                            }))
+                            .child(SharedString::from(format!("{} ▾", self.selected_iface))),
+                    )
+                    .child(
+                        div()
+                            .id("live-capture-toggle")
+                            .h(px(24.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(if self.capture_running { red_bd } else { green_bd })
+                            .bg(if self.capture_running { red_bg } else { green_bg })
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.capture_running { red } else { green })
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.trigger_live_capture_button(cx);
+                            }))
+                            .child(if self.capture_running {
+                                "■ 停止抓包"
+                            } else {
+                                "● 开始抓包"
+                            }),
                     ),
             )
             .child(
                 h_flex()
-                    .gap_1()
+                    .gap(px(6.))
+                    .items_center()
                     .child(
-                        Button::new("ai-toggle")
-                            .ghost()
-                            .small()
-                            .label("✦ AI")
-                            .on_click(cx.listener(|this, _, _window, cx| this.toggle_ai(cx))),
+                        div()
+                            .id("ai-toggle")
+                            .h(px(24.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(if self.ai_open { violet_bd } else { border })
+                            .bg(if self.ai_open { violet_bg } else { cx.theme().sidebar })
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(violet)
+                            .hover(|s| s.bg(violet_bg).border_color(violet_bd))
+                            .on_click(cx.listener(|this, _, _window, cx| this.toggle_ai(cx)))
+                            .child("✦ AI"),
                     )
                     .child(
                         Button::new("restart-update")
@@ -805,44 +885,25 @@ impl WirefinApp {
                             })),
                     )
                     .child(
-                        Button::new("open-settings")
-                            .ghost()
-                            .small()
-                            .label("⚙")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
-                            ),
+                        div()
+                            .id("unified-menu-btn")
+                            .h(px(24.))
+                            .w(px(26.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_sm()
+                            .text_color(if menu_open { fg } else { muted })
+                            .when(menu_open, |el| el.bg(cx.theme().accent))
+                            .hover(|s| s.bg(cx.theme().accent).text_color(fg))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.toggle_menu("main", cx);
+                            }))
+                            .child("⚙"),
                     ),
             )
-    }
-
-    fn menu_trigger(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let open = self.open_menu == Some(id);
-        let active_bg = cx.theme().accent;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-
-        div()
-            .id(SharedString::from(format!("menu-trigger-{id}")))
-            .h(px(24.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .rounded(px(4.))
-            .cursor_pointer()
-            .text_xs()
-            .text_color(if open { fg } else { muted })
-            .when(open, |el| el.bg(active_bg))
-            .hover(|s| s.bg(active_bg).text_color(fg))
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                this.toggle_menu(id, cx);
-            }))
-            .child(label)
     }
 
     fn menu_item(
@@ -889,169 +950,103 @@ impl WirefinApp {
 
     fn render_menu_overlay(
         &self,
-        menu_id: &'static str,
+        _menu_id: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let border = cx.theme().border;
         let bg = cx.theme().popover;
-        let left_px = match menu_id {
-            "file" => 152.0,
-            "view" => 196.0,
-            "tools" => 240.0,
-            _ => 152.0,
-        };
 
-        let mut panel = v_flex()
+        let panel = v_flex()
             .absolute()
             .top(px(34.))
-            .left(px(left_px))
-            .min_w(px(232.))
+            .right(px(10.))
+            .min_w(px(236.))
             .p(px(4.))
-            .rounded(px(6.))
+            .rounded(px(8.))
             .border_1()
             .border_color(border)
             .bg(bg)
-            .shadow_md();
-
-        match menu_id {
-            "file" => {
-                panel = panel
-                    .child(self.menu_item(
-                        "m-open-file-dialog",
-                        "打开抓包文件...",
-                        None,
-                        |this, _, cx| match pick_capture_file_native() {
-                            Ok(Some(path)) => this.load_capture_path(&path, cx),
-                            Ok(None) => {}
-                            Err(err) => {
-                                this.update_status = format!("打开文件对话框失败：{err}");
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(self.menu_sep(cx))
-                    .child(self.menu_item(
-                        "m-open-demo",
-                        "加载示例 (demo.pcapng)",
-                        None,
-                        |this, _, cx| this.load_demo(cx),
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-open-live-proc",
-                        "打开抓包 (wirefin-live-proc)",
-                        None,
-                        |this, _, cx| this.load_capture_path("pcapng/wirefin-live-proc.pcapng", cx),
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-open-live",
-                        "打开抓包 (wirefin-live)",
-                        None,
-                        |this, _, cx| this.load_capture_path("pcapng/wirefin-live.pcapng", cx),
-                        cx,
-                    ))
-                    .child(self.menu_sep(cx))
-                    .child(self.menu_item(
-                        "m-settings",
-                        "设置...",
-                        Some("⌘,"),
-                        |this, window, cx| this.open_settings(window, cx),
-                        cx,
-                    ));
-            }
-            "view" => {
-                panel = panel
-                    .child(self.menu_item(
-                        "m-toggle-stages",
-                        "展开 / 折叠所有阶段",
-                        None,
-                        |this, _, cx| this.toggle_all_stages(cx),
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-time-mode",
-                        "切换时间格式",
-                        None,
-                        |this, _, _| {
-                            this.time_mode = next_time_mode(this.time_mode);
-                        },
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-toggle-ai",
-                        "切换 AI 助手面板",
-                        Some("A"),
-                        |this, _, cx| this.toggle_ai(cx),
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-toggle-theme",
-                        "切换明暗主题",
-                        Some("T"),
-                        |this, window, cx| this.toggle_theme(window, cx),
-                        cx,
-                    ))
-                    .child(self.menu_sep(cx))
-                    .child(self.menu_item(
-                        "m-focus-search",
-                        "聚焦搜索框",
-                        Some("/"),
-                        |this, window, cx| {
-                            let handle = this.search_input.read(cx).focus_handle(cx);
-                            handle.focus(window, cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-clear-filters",
-                        "清除全部筛选",
-                        None,
-                        |this, _, _| {
-                            this.filter.clear_all();
-                            this.reconcile_selection();
-                        },
-                        cx,
-                    ));
-            }
-            "tools" => {
-                panel = panel
-                    .child(self.menu_item(
-                        "m-ai-settings",
-                        "AI 模型与 Agent CLI 设置...",
-                        None,
-                        |this, window, cx| this.open_settings(window, cx),
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-cycle-iface",
-                        "切换抓包网卡",
-                        None,
-                        |this, _, cx| this.cycle_interface(cx),
-                        cx,
-                    ))
-                    .child(self.menu_item(
-                        "m-refresh-perm",
-                        "重新检测抓包权限",
-                        None,
-                        |this, _, cx| this.refresh_capture_probe(cx),
-                        cx,
-                    ))
-                    .child(self.menu_sep(cx))
-                    .child(self.menu_item(
-                        "m-mcp-hint",
-                        "MCP Server (stdio) 启动提示",
-                        None,
-                        |this, _, _| {
-                            this.source_label =
-                                "MCP · 运行: wirefin mcp --stdio --file fixtures/demo.pcapng"
-                                    .to_string();
-                        },
-                        cx,
-                    ));
-            }
-            _ => {}
-        }
+            .shadow_md()
+            .child(self.menu_item(
+                "m-open-file-dialog",
+                "打开抓包文件...",
+                None,
+                |this, _, cx| match pick_capture_file_native() {
+                    Ok(Some(path)) => this.load_capture_path(&path, cx),
+                    Ok(None) => {}
+                    Err(err) => {
+                        this.update_status = format!("打开文件对话框失败：{err}");
+                    }
+                },
+                cx,
+            ))
+            .child(self.menu_item(
+                "m-open-demo",
+                "加载演示样本 (demo.pcapng)",
+                None,
+                |this, _, cx| this.load_demo(cx),
+                cx,
+            ))
+            .child(self.menu_sep(cx))
+            .child(self.menu_item(
+                "m-time-mode",
+                "切换时间格式 (+ms / Δms / 时钟)",
+                None,
+                |this, _, _| {
+                    this.time_mode = next_time_mode(this.time_mode);
+                },
+                cx,
+            ))
+            .child(self.menu_item(
+                "m-toggle-stages",
+                "展开 / 折叠所有阶段",
+                None,
+                |this, _, cx| this.toggle_all_stages(cx),
+                cx,
+            ))
+            .child(self.menu_item(
+                "m-clear-filters",
+                "清除全部筛选",
+                None,
+                |this, _, _| {
+                    this.filter.clear_all();
+                    this.reconcile_selection();
+                },
+                cx,
+            ))
+            .child(self.menu_sep(cx))
+            .child(self.menu_item(
+                "m-pick-iface",
+                "选择抓包网卡...",
+                None,
+                |this, _, _| {
+                    this.capture_ifaces = load_capture_interfaces();
+                    this.iface_picker_open = true;
+                },
+                cx,
+            ))
+            .child(self.menu_item(
+                "m-refresh-perm",
+                "重新检测抓包权限",
+                None,
+                |this, _, cx| this.refresh_capture_probe(cx),
+                cx,
+            ))
+            .child(self.menu_item(
+                "m-toggle-theme",
+                "切换深色 / 浅色主题",
+                Some("T"),
+                |this, window, cx| this.toggle_theme(window, cx),
+                cx,
+            ))
+            .child(self.menu_sep(cx))
+            .child(self.menu_item(
+                "m-settings",
+                "偏好设置、AI 与关于...",
+                Some("⌘,"),
+                |this, window, cx| this.open_settings(window, cx),
+                cx,
+            ));
 
         div()
             .id("menu-backdrop")
@@ -1061,91 +1056,6 @@ impl WirefinApp {
                 this.close_menu(cx);
             }))
             .child(panel)
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let bg = cx.theme().sidebar;
-        let muted = cx.theme().muted_foreground;
-        let ok = hsla(142. / 360., 0.55, 0.45, 1.0);
-        let has_flows = !self.flows.is_empty();
-
-        h_flex()
-            .h(px(38.))
-            .px_3()
-            .justify_between()
-            .border_b_1()
-            .border_color(border)
-            .bg(bg)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .rounded_full()
-                            .bg(if has_flows { ok } else { muted }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(SharedString::from(self.source_label.clone())),
-                    )
-                    .child(div().text_xs().text_color(muted).child("·"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(format!("{} 条会话", self.flows.len()))),
-                    )
-                    .child(
-                        Button::new("iface-picker-btn")
-                            .ghost()
-                            .small()
-                            .label(SharedString::from(format!("{} ▾", self.selected_iface)))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.capture_ifaces = load_capture_interfaces();
-                                this.iface_picker_open = true;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("live-capture-toggle")
-                            .small()
-                            .when(self.capture_running, |b| b.outline())
-                            .when(!self.capture_running, |b| b.ghost())
-                            .label(if self.capture_running {
-                                "■ 停止"
-                            } else {
-                                "● 抓包"
-                            })
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.trigger_live_capture_button(cx);
-                            })),
-                    )
-                    .when(self.capture_running, |el| {
-                        el.child(
-                            Button::new("live-capture-flush")
-                                .ghost()
-                                .small()
-                                .label("刷新")
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.flush_captured_packets();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(Self::shortcut_hint("/", "搜索", cx))
-                    .child(Self::shortcut_hint("P", "置顶", cx))
-                    .child(Self::shortcut_hint("T", "主题", cx))
-                    .child(Self::shortcut_hint("A", "AI", cx))
-                    .child(Self::shortcut_hint("⌘,", "设置", cx)),
-            )
     }
 
     fn render_flows(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3552,14 +3462,9 @@ impl WirefinApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("选择抓包网卡"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(SharedString::from(format!(
-                                                "{active_count} 个激活"
-                                            ))),
-                                    ),
+                                    .child(div().text_xs().text_color(muted).child(
+                                        SharedString::from(format!("{active_count} 个激活")),
+                                    )),
                             )
                             .child(
                                 Button::new("iface-picker-close")
@@ -3696,15 +3601,6 @@ impl WirefinApp {
             .child(key)
     }
 
-    fn shortcut_hint(key: &'static str, label: &'static str, cx: &App) -> Div {
-        h_flex().gap_1().child(Self::keycap(key, cx)).child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-    }
-
     fn shortcut_row(key: &'static str, label: &'static str, cx: &App) -> Div {
         h_flex()
             .justify_between()
@@ -3776,7 +3672,6 @@ impl Render for WirefinApp {
             .bg(background)
             .text_color(foreground)
             .child(self.render_title_bar(cx))
-            .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(panels))
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
