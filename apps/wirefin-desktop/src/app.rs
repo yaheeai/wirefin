@@ -131,8 +131,8 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的 Endpoint 后点保存"));
         let ai_env_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如 OPENAI_API_KEY（留空清除）"));
-        let ai_prompt_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("输入排障问题（基于下方脱敏摘要）"));
+        let ai_prompt_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入排障问题，或点上方快捷诊断…"));
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
         let (flows, source_label) = load_initial_flows();
@@ -2279,55 +2279,51 @@ impl WirefinApp {
     }
 
     fn render_ai(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().sidebar;
-        let card_bg = cx.theme().background;
-        let border = cx.theme().border;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
-        let violet = hsla(262. / 360., 0.85, 0.68, 1.0);
-        let violet_bg = hsla(262. / 360., 0.80, 0.58, 0.16);
-        let violet_bd = hsla(262. / 360., 0.80, 0.62, 0.45);
-        let green = hsla(152. / 360., 0.70, 0.48, 1.0);
-        let err_color = hsla(0., 0.80, 0.62, 1.0);
-        let err_bg = hsla(0., 0.75, 0.50, 0.10);
-        let err_bd = hsla(0., 0.75, 0.56, 0.40);
         let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
 
-        let model_badge = if self.ai_use_cli {
+        let short_model = if self.ai_use_cli {
             self.ai_settings
                 .cli_agents
                 .iter()
                 .find(|a| a.enabled)
-                .map(|a| format!("CLI · {}", a.display_name))
-                .unwrap_or_else(|| "CLI · 未启用".to_string())
-        } else if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
-            let pname = self
-                .ai_settings
-                .providers
-                .iter()
-                .find(|p| p.id == *pid)
-                .map(|p| p.display_name.as_str())
-                .unwrap_or(pid.as_str());
-            format!("★ {pname} · {model}")
+                .map(|a| a.display_name.clone())
+                .unwrap_or_else(|| "CLI 未启用".to_string())
+        } else if let Some((_, ref model)) = self.ai_settings.default_reply_model {
+            model.clone()
         } else {
             self.ai_settings
                 .resolved_selected_provider_id()
                 .and_then(|id| self.ai_settings.providers.iter().find(|p| p.id == id))
-                .map(|p| {
-                    let m = p.models.first().map(|s| s.as_str()).unwrap_or("未设模型");
-                    format!("{} · {m}", p.display_name)
-                })
-                .unwrap_or_else(|| "未配置模型".to_string())
+                .and_then(|p| p.models.first().cloned())
+                .unwrap_or_else(|| "未设模型".to_string())
         };
 
-        let context_brief = match self.ai_scope {
+        let target_label = match self.ai_scope {
             AiContextScope::Current => self
                 .current_flow()
-                .map(|f| format!("当前 · #{} {}", f.id.0, f.title))
-                .unwrap_or_else(|| "当前 · 未选中会话".to_string()),
-            AiContextScope::Attached => format!("置顶 · {} 条会话", self.pinned_flows.len()),
-            AiContextScope::AllFlows => format!("全部 · {} 条会话", self.flows.len().min(12)),
+                .map(|f| format!("#{} {}", f.id.0, f.service_name))
+                .unwrap_or_else(|| "未选中会话".to_string()),
+            AiContextScope::Attached => format!("置顶 {} 条会话", self.pinned_flows.len()),
+            AiContextScope::AllFlows => format!("全部 {} 条会话", self.flows.len().min(12)),
+        };
+
+        let target_detail = match self.ai_scope {
+            AiContextScope::Current => self
+                .current_flow()
+                .map(|f| {
+                    format!(
+                        "{} · {} · {} pkts",
+                        f.app_proto.label(),
+                        format_duration_ns(f.duration_ns()),
+                        f.packet_count()
+                    )
+                })
+                .unwrap_or_else(|| "左栏点击任意会话即可自动绑定上下文".to_string()),
+            AiContextScope::Attached => "包含所有标星置顶的会话摘要".to_string(),
+            AiContextScope::AllFlows => "包含当前列表前 12 条会话摘要".to_string(),
         };
 
         let digest_for_send = match self.ai_scope {
@@ -2357,24 +2353,27 @@ impl WirefinApp {
             digest_for_send.clone()
         };
 
-        let scope_btn = |id: &'static str,
-                         label: &'static str,
-                         scope: AiContextScope,
-                         active: bool,
-                         cx: &mut Context<Self>| {
+        let scope_chip = |id: &'static str,
+                          label: &'static str,
+                          scope: AiContextScope,
+                          active: bool,
+                          cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .h(px(22.))
-                .px(px(8.))
+                .h(px(20.))
+                .px(px(6.))
                 .flex()
                 .items_center()
                 .rounded(px(4.))
-                .border_1()
-                .border_color(if active { violet_bd } else { border })
-                .bg(if active { violet_bg } else { card_bg })
+                .bg(if active {
+                    pal.surface_selected
+                } else {
+                    hsla(0., 0., 0., 0.)
+                })
                 .cursor_pointer()
                 .text_xs()
-                .text_color(if active { violet } else { muted })
+                .text_color(if active { pal.fg } else { pal.muted })
+                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     this.ai_scope = scope;
                     cx.notify();
@@ -2405,26 +2404,26 @@ impl WirefinApp {
             ),
         ];
 
-        let mut quick_row = h_flex().flex_wrap().gap(px(5.));
+        let mut quick_row = h_flex().flex_wrap().gap(px(6.));
         for (qid, label, prompt_text) in quick_prompts {
             let d = digest_for_send.clone();
             quick_row = quick_row.child(
                 div()
                     .id(qid)
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(12.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(violet_bd)
-                    .bg(violet_bg)
+                    .border_color(pal.border)
+                    .bg(pal.surface)
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(violet)
-                    .hover(|s| s.bg(hsla(262. / 360., 0.80, 0.58, 0.28)))
+                    .text_color(pal.fg)
+                    .hover(|s| s.bg(pal.surface_hover).border_color(pal.violet_bd))
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.send_ai_question(prompt_text.to_string(), d.clone(), cx);
                     }))
-                    .child(label),
+                    .child(SharedString::from(format!("✦ {label}"))),
             );
         }
 
@@ -2434,9 +2433,9 @@ impl WirefinApp {
             .min_h_0()
             .overflow_y_scroll()
             .p_3()
-            .gap_2();
+            .gap_3();
 
-        // Collapsible context digest card
+        // Motty-style inline collapsible context tool card (↳ 读取会话摘要 · 已脱敏)
         let chevron = if self.ai_digest_expanded {
             "▾"
         } else {
@@ -2449,18 +2448,19 @@ impl WirefinApp {
         };
         chat_stream = chat_stream.child(
             v_flex()
-                .rounded(px(6.))
+                .rounded(px(8.))
                 .border_1()
-                .border_color(border)
-                .bg(card_bg)
+                .border_color(pal.border)
+                .bg(pal.surface)
                 .child(
                     h_flex()
                         .id("ai-context-toggle")
                         .px(px(10.))
-                        .py(px(6.))
+                        .py(px(7.))
                         .justify_between()
                         .gap_2()
                         .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
                         .on_click(cx.listener(|this, _, _window, cx| {
                             this.ai_digest_expanded = !this.ai_digest_expanded;
                             cx.notify();
@@ -2470,30 +2470,38 @@ impl WirefinApp {
                                 .flex_1()
                                 .min_w_0()
                                 .gap(px(6.))
-                                .child(div().text_xs().text_color(violet).child(chevron))
+                                .items_center()
+                                .child(div().text_xs().text_color(pal.muted).child(chevron))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
                                         .text_xs()
-                                        .text_color(fg)
-                                        .child(SharedString::from(context_brief)),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.fg)
+                                        .child("↳ 读取会话摘要"),
                                 ),
                         )
                         .child(
                             div()
                                 .id("ai-toggle-redact")
-                                .px(px(5.))
+                                .px(px(6.))
                                 .py(px(1.))
-                                .rounded(px(3.))
+                                .rounded(px(4.))
                                 .border_1()
-                                .border_color(border)
+                                .border_color(if self.ai_settings.redaction_enabled {
+                                    pal.green_bd
+                                } else {
+                                    pal.border
+                                })
+                                .bg(if self.ai_settings.redaction_enabled {
+                                    pal.green_bg
+                                } else {
+                                    pal.workspace
+                                })
                                 .text_xs()
                                 .text_color(if self.ai_settings.redaction_enabled {
-                                    green
+                                    pal.green
                                 } else {
-                                    muted
+                                    pal.amber
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _window, cx| {
@@ -2505,72 +2513,67 @@ impl WirefinApp {
                                 .child(redact_tag),
                         ),
                 )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .pb(px(7.))
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .text_color(pal.muted)
+                        .truncate()
+                        .child(SharedString::from(format!("{target_label} · {target_detail}"))),
+                )
                 .when(self.ai_digest_expanded, |el| {
                     el.child(
                         div()
-                            .p(px(10.))
-                            .border_t_1()
-                            .border_color(border)
+                            .mx(px(8.))
+                            .mb(px(8.))
+                            .p(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.workspace)
                             .font_family(mono.clone())
                             .text_xs()
-                            .text_color(muted)
+                            .text_color(pal.muted)
                             .child(SharedString::from(digest_preview)),
                     )
                 }),
         );
 
-        // Quick diagnostic chips
-        chat_stream = chat_stream.child(quick_row);
-
-        // Multi-turn chat messages
+        // Chat messages or clean welcome suggestions
         if self.ai_messages.is_empty() && !self.ai_in_flight {
-            chat_stream = chat_stream.child(
-                v_flex()
-                    .mt_2()
-                    .p(px(12.))
-                    .gap_1()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(violet)
-                            .child("✦ 点击上方快捷诊断，或在下方直接提问"),
-                    )
-                    .child(div().text_xs().text_color(muted).child(
-                        "问题会自动携带已脱敏的会话链时序与异常断口，不包含敏感凭证与原始 Hex。",
-                    )),
-            );
+            chat_stream = chat_stream
+                .child(
+                    v_flex()
+                        .mt_2()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.muted)
+                                .child("快速开始"),
+                        )
+                        .child(quick_row),
+                );
         } else {
             for (mi, msg) in self.ai_messages.iter().enumerate() {
                 match msg.role {
                     AiChatRole::User => {
                         chat_stream = chat_stream.child(
                             h_flex().justify_end().child(
-                                v_flex()
+                                div()
                                     .max_w(px(268.))
-                                    .px(px(10.))
-                                    .py(px(7.))
-                                    .gap(px(2.))
-                                    .rounded(px(8.))
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .rounded(px(10.))
                                     .border_1()
-                                    .border_color(violet_bd)
-                                    .bg(violet_bg)
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(violet)
-                                            .child(SharedString::from(msg.meta.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(fg)
-                                            .child(SharedString::from(msg.text.clone())),
-                                    ),
+                                    .border_color(pal.border_strong)
+                                    .bg(pal.surface_selected)
+                                    .text_xs()
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(msg.text.clone())),
                             ),
                         );
                     }
@@ -2578,20 +2581,17 @@ impl WirefinApp {
                         let copy_body = msg.text.clone();
                         chat_stream = chat_stream.child(
                             v_flex()
-                                .p(px(10.))
-                                .gap_1()
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(border)
-                                .bg(card_bg)
+                                .px(px(2.))
+                                .gap(px(6.))
                                 .child(
                                     h_flex()
                                         .justify_between()
+                                        .items_center()
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(violet)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(pal.violet)
                                                 .child(SharedString::from(format!(
                                                     "✦ {}",
                                                     msg.meta
@@ -2600,13 +2600,15 @@ impl WirefinApp {
                                         .child(
                                             div()
                                                 .id(("ai-copy-msg", mi))
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(3.))
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
                                                 .cursor_pointer()
                                                 .text_xs()
-                                                .text_color(muted)
-                                                .hover(|s| s.bg(cx.theme().accent).text_color(fg))
+                                                .text_color(pal.muted)
+                                                .hover(|s| {
+                                                    s.bg(pal.surface_hover).text_color(pal.fg)
+                                                })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
                                                         this.update_status =
@@ -2626,7 +2628,7 @@ impl WirefinApp {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(fg)
+                                        .text_color(pal.fg)
                                         .child(SharedString::from(msg.text.clone())),
                                 ),
                         );
@@ -2638,8 +2640,8 @@ impl WirefinApp {
                                 .gap_2()
                                 .rounded(px(8.))
                                 .border_1()
-                                .border_color(err_bd)
-                                .bg(err_bg)
+                                .border_color(pal.red_bd)
+                                .bg(pal.red_bg)
                                 .child(
                                     h_flex()
                                         .justify_between()
@@ -2647,20 +2649,20 @@ impl WirefinApp {
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(err_color)
+                                                .text_color(pal.red)
                                                 .child(SharedString::from(msg.meta.clone())),
                                         )
                                         .child(
                                             div()
                                                 .id(("ai-err-cfg", mi))
-                                                .px(px(6.))
-                                                .py(px(1.))
+                                                .px(px(7.))
+                                                .py(px(2.))
                                                 .rounded(px(4.))
                                                 .border_1()
-                                                .border_color(err_bd)
+                                                .border_color(pal.red_bd)
                                                 .cursor_pointer()
                                                 .text_xs()
-                                                .text_color(err_color)
+                                                .text_color(pal.red)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.settings_tab = if this.ai_use_cli {
                                                         "cli"
@@ -2675,7 +2677,7 @@ impl WirefinApp {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(err_color)
+                                        .text_color(pal.red)
                                         .child(SharedString::from(msg.text.clone())),
                                 ),
                         );
@@ -2692,175 +2694,287 @@ impl WirefinApp {
                     .items_center()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(violet_bd)
-                    .bg(violet_bg)
-                    .child(div().size(px(6.)).rounded_full().bg(violet))
+                    .border_color(pal.violet_bd)
+                    .bg(pal.violet_bg)
+                    .child(div().size(px(7.)).rounded_full().bg(pal.violet))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(violet)
-                            .child("AI 正在分析会话，回复将自动显示…"),
+                            .text_color(pal.violet)
+                            .child("正在分析会话，回复将自动显示…"),
                     ),
             );
         }
 
         v_flex()
             .size_full()
-            .bg(bg)
+            .bg(pal.shell)
+            // Motty 1-line clean header: ✦ AI 助手  |  +  ⚙  ×
             .child(
                 h_flex()
-                    .h(px(36.))
+                    .h(px(40.))
                     .px_3()
                     .justify_between()
+                    .items_center()
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(pal.border)
                     .child(
                         h_flex()
-                            .gap(px(5.))
+                            .gap(px(6.))
                             .items_center()
-                            .child(div().text_xs().text_color(violet).child("✦"))
+                            .child(div().text_sm().text_color(pal.violet).child("✦"))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
                                     .child("AI 助手"),
                             ),
                     )
                     .child(
                         h_flex()
-                            .gap_1()
-                            .when(!self.ai_messages.is_empty(), |el| {
-                                el.child(
-                                    Button::new("ai-clear-chat")
-                                        .ghost()
-                                        .small()
-                                        .label("清空")
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.ai_messages.clear();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
+                            .gap(px(2.))
+                            .items_center()
                             .child(
-                                Button::new("ai-open-settings")
-                                    .ghost()
-                                    .small()
-                                    .label("⚙")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings_tab = "providers";
-                                        this.open_settings(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .px_3()
-                    .py(px(6.))
-                    .justify_between()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(scope_btn(
-                                "ai-scope-cur",
-                                "当前",
-                                AiContextScope::Current,
-                                self.ai_scope == AiContextScope::Current,
-                                cx,
-                            ))
-                            .child(scope_btn(
-                                "ai-scope-att",
-                                "置顶",
-                                AiContextScope::Attached,
-                                self.ai_scope == AiContextScope::Attached,
-                                cx,
-                            ))
-                            .child(scope_btn(
-                                "ai-scope-all",
-                                "全部",
-                                AiContextScope::AllFlows,
-                                self.ai_scope == AiContextScope::AllFlows,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_right()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(SharedString::from(model_badge)),
-                    ),
-            )
-            .child(chat_stream)
-            .child(
-                v_flex()
-                    .p_2()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(border)
-                    .bg(card_bg)
-                    .child(Input::new(&self.ai_prompt_input).small())
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("ai-mode-api")
-                                            .small()
-                                            .label("API")
-                                            .when(!self.ai_use_cli, |b| b.outline())
-                                            .when(self.ai_use_cli, |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.ai_use_cli = false;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("ai-mode-cli")
-                                            .small()
-                                            .label("CLI")
-                                            .when(self.ai_use_cli, |b| b.outline())
-                                            .when(!self.ai_use_cli, |b| b.ghost())
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.ai_use_cli = true;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                div()
+                                    .id("ai-new-chat")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_base()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ai_messages.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("+"),
                             )
                             .child(
                                 div()
-                                    .id("ai-send")
-                                    .h(px(24.))
-                                    .px(px(12.))
+                                    .id("ai-open-settings")
+                                    .w(px(26.))
+                                    .h(px(26.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(violet_bd)
-                                    .bg(violet_bg)
+                                    .justify_center()
+                                    .rounded(px(6.))
                                     .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(violet)
-                                    .hover(|s| s.bg(hsla(262. / 360., 0.80, 0.58, 0.30)))
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        let q = this.ai_prompt_input.read(cx).value().to_string();
-                                        this.send_ai_question(q, digest_for_send.clone(), cx);
+                                    .text_base()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings_tab = "providers";
+                                        this.open_settings(window, cx);
                                     }))
-                                    .child(if self.ai_in_flight {
-                                        "分析中…"
-                                    } else {
-                                        "发送 ↵"
-                                    }),
+                                    .child("⚙"),
+                            )
+                            .child(
+                                div()
+                                    .id("ai-close-panel")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_base()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ai_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    ),
+            )
+            .child(chat_stream)
+            // Motty unified bottom composer: target pill + single rounded composer card
+            .child(
+                v_flex()
+                    .px(px(10.))
+                    .pt(px(8.))
+                    .pb(px(10.))
+                    .gap(px(6.))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(5.))
+                                    .items_center()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .bg(pal.surface)
+                                    .child(div().size(px(6.)).rounded_full().bg(pal.brand))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(target_label)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(px(2.))
+                                    .child(scope_chip(
+                                        "ai-scope-cur",
+                                        "当前",
+                                        AiContextScope::Current,
+                                        self.ai_scope == AiContextScope::Current,
+                                        cx,
+                                    ))
+                                    .child(scope_chip(
+                                        "ai-scope-att",
+                                        "置顶",
+                                        AiContextScope::Attached,
+                                        self.ai_scope == AiContextScope::Attached,
+                                        cx,
+                                    ))
+                                    .child(scope_chip(
+                                        "ai-scope-all",
+                                        "全部",
+                                        AiContextScope::AllFlows,
+                                        self.ai_scope == AiContextScope::AllFlows,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p(px(8.))
+                            .gap(px(8.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .bg(pal.surface)
+                            .child(Input::new(&self.ai_prompt_input).small())
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(4.))
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id("ai-mode-toggle")
+                                                    .h(px(24.))
+                                                    .px(px(7.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .border_color(pal.border)
+                                                    .bg(pal.workspace)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(pal.fg)
+                                                    .hover(|s| s.bg(pal.surface_hover))
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.ai_use_cli = !this.ai_use_cli;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(if self.ai_use_cli {
+                                                        "CLI ▾"
+                                                    } else {
+                                                        "API ▾"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ai-model-pill")
+                                                    .h(px(24.))
+                                                    .max_w(px(136.))
+                                                    .px(px(7.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(5.))
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(pal.muted)
+                                                    .hover(|s| {
+                                                        s.bg(pal.surface_hover).text_color(pal.fg)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.settings_tab = if this.ai_use_cli {
+                                                                "cli"
+                                                            } else {
+                                                                "providers"
+                                                            };
+                                                            this.open_settings(window, cx);
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .child(SharedString::from(short_model)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ai-send")
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .bg(if self.ai_in_flight {
+                                                pal.surface_hover
+                                            } else {
+                                                pal.primary
+                                            })
+                                            .cursor_pointer()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.primary_fg)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let q = this
+                                                    .ai_prompt_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .to_string();
+                                                this.send_ai_question(
+                                                    q,
+                                                    digest_for_send.clone(),
+                                                    cx,
+                                                );
+                                                this.ai_prompt_input = cx.new(|cx| {
+                                                    InputState::new(window, cx).placeholder(
+                                                        "输入排障问题，或点上方快捷诊断…",
+                                                    )
+                                                });
+                                            }))
+                                            .child(if self.ai_in_flight { "…" } else { "↑" }),
+                                    ),
                             ),
                     ),
             )
@@ -4104,6 +4218,7 @@ impl Render for WirefinApp {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 struct UiPalette {
     shell: Hsla,
     workspace: Hsla,
