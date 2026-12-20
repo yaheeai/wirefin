@@ -1486,7 +1486,7 @@ impl WirefinApp {
         let tls_badge = tls_decrypted
             .as_ref()
             .filter(|r| r.decrypted_count > 0)
-            .map(|r| format!(" · TLS 1.3 已解密 {} 条 ({})", r.decrypted_count, r.cipher_name))
+            .map(|r| format!(" · 已解密 {} 条 ({})", r.decrypted_count, r.cipher_name))
             .unwrap_or_default();
         let meta_text = format!(
             "{proto} · {} 个载荷片段 · 约 {} B{}{}",
@@ -8213,11 +8213,11 @@ impl WirefinApp {
         let (modal_title, modal_subtitle) = match target_flow {
             Some(fid) => (
                 format!("当前流 #{} 的 TLS 密钥（SSLKEYLOGFILE）", fid.0),
-                "仅覆盖该会话的密钥文件，优先级高于默认密钥；清空后回退到默认密钥",
+                "仅覆盖当前会话密钥（支持 TLS 1.3 / RFC 8998 / TLCP SM3·SM4），清空后回退至默认密钥",
             ),
             None => (
                 "默认 TLS 密钥（全局回退）".to_string(),
-                "未单独指定密钥的会话默认使用此 NSS SSLKEYLOGFILE（AEAD 明文解密待接入加密后端）",
+                "全局回退密钥（支持 TLS 1.3 AES-128/256-GCM、RFC 8998 SM4-GCM-SM3 及 TLCP SM4-GCM/CBC-SM3）",
             ),
         };
         let active_log = match target_flow {

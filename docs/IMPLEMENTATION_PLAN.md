@@ -313,7 +313,7 @@ pub struct FieldSpan {
 - [x] **单流 TCP 趋势图（RTT / Window / 吞吐）**：基于 `rel_ns`、`delta_prev_ns`、`wire_len` 与 TCP 字段绘制轻量抖动/阻塞曲线。
 
 ### 第三档：高成本、按需启动
-- [x] **TLS 解密（导入 `SSLKEYLOGFILE`）**（支持按流覆盖 / 顶部菜单默认密钥、原生文件选择器、`ClientHello` 匹配与纯 Rust TLS 1.3 `AES-128-GCM-SHA256` / `AES-256-GCM-SHA384` AEAD 解密；`ChaCha20-Poly1305` 与 TLS 1.2 待按需扩展）
+- [x] **TLS / 国密解密（导入 `SSLKEYLOGFILE`）**（支持按流覆盖 / 顶部 `工具 → TLS密钥` 默认密钥、原生文件选择器、`ClientHello` 匹配，以及纯 Rust TLS 1.3 `AES-128/256-GCM`、RFC 8998 `TLS_SM4_GCM_SM3` 与 TLCP `ECC_SM4_GCM_SM3` / `ECC_SM4_CBC_SM3` 对称记录解密；`ChaCha20-Poly1305`、标准 TLS 1.2 与 SM2 私钥离线解密待按需扩展）
 - [x] **捕获过滤器（BPF 表达式）**
 
 ### 明确不复刻
