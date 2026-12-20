@@ -1838,7 +1838,7 @@ impl WirefinApp {
     fn render_menu_overlay(
         &self,
         menu_id: &'static str,
-        cx: &mut Context<Self>,
+        window: &Window, cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let cur_flow_id = self.current_flow().map(|f| f.id);
@@ -1992,16 +1992,25 @@ impl WirefinApp {
                 let cur_host = self.current_flow().map(|f| f.service_name.clone());
                 let host_only = cur_host.clone();
                 let host_hide = cur_host;
-                let (pos_x, pos_y) = self
+                let (raw_x, raw_y) = self
                     .flow_ctx_pos
                     .map(|p| (p.x, p.y))
                     .unwrap_or((px(180.), px(120.)));
+                let vp = window.viewport_size();
+                let est_w = px(260.);
+                let est_h = px(330.);
+                let margin = px(12.);
+                let pos_x = raw_x.min((vp.width - est_w - margin).max(margin)).max(margin);
+                let flip_up = raw_y + est_h + margin > vp.height;
+                let bottom_offset = (vp.height - raw_y).max(margin);
+                let top_offset = raw_y.max(margin);
 
                 v_flex()
                     .absolute()
                     .left(pos_x)
-                    .top(pos_y)
-                    .min_w(px(200.))
+                    .when(!flip_up, |el| el.top(top_offset))
+                    .when(flip_up, |el| el.bottom(bottom_offset))
+                    .min_w(px(210.))
                     .p(px(5.))
                     .rounded(px(10.))
                     .border_1()
@@ -9912,7 +9921,7 @@ impl Render for WirefinApp {
             })
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
-                this.child(self.render_menu_overlay(menu_id, cx))
+                this.child(self.render_menu_overlay(menu_id, window, cx))
             })
             .when(self.iface_picker_open, |this| {
                 this.child(self.render_iface_picker(cx))
