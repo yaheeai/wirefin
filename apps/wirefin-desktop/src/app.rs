@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -334,8 +333,10 @@ impl WirefinApp {
         self.toggled_layers.clear();
         self.filter.clear_all();
         self.selection = SelectionState::new();
-        self.live_raw_packets.clear();
-        self.live_packet_count = 0;
+        if let Ok(mut guard) = self.capture_packets.lock() {
+            guard.clear();
+        }
+        self.last_captured_len = 0;
         self.source_label = "就绪".to_string();
         self.open_menu = None;
         cx.notify();
@@ -1609,19 +1610,17 @@ impl WirefinApp {
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("view-clear-filters")
-                                            .ghost()
-                                            .small()
-                                            .label("清除筛选")
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.filter.clear_all();
-                                                this.reconcile_selection();
-                                                cx.notify();
-                                            })),
-                                    ),
+                                h_flex().gap_2().child(
+                                    Button::new("view-clear-filters")
+                                        .ghost()
+                                        .small()
+                                        .label("清除筛选")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.filter.clear_all();
+                                            this.reconcile_selection();
+                                            cx.notify();
+                                        })),
+                                ),
                             ),
                     ),
             )
@@ -5084,13 +5083,6 @@ impl WirefinApp {
             .child(div().text_xs().child(label))
             .child(Self::keycap(key, cx))
     }
-}
-
-impl Focusable for WirefinApp {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
 
     fn render_empty_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
@@ -5156,7 +5148,11 @@ impl Focusable for WirefinApp {
                         div()
                             .text_xs()
                             .text_color(if is_active { pal.green } else { pal.muted })
-                            .child(if is_active { "点击抓包 →" } else { "选择 →" }),
+                            .child(if is_active {
+                                "点击抓包 →"
+                            } else {
+                                "选择 →"
+                            }),
                     ),
             );
         }
@@ -5255,14 +5251,11 @@ impl Focusable for WirefinApp {
                                             .label("打开抓包文件…")
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 match pick_capture_file_native() {
-                                                    Ok(Some(path)) => {
-                                                        this.load_capture_path(&path, cx)
-                                                    }
+                                                    Ok(Some(path)) => this.load_capture_path(&path, cx),
                                                     Ok(None) => {}
                                                     Err(err) => {
-                                                        this.update_status = format!(
-                                                            "打开文件对话框失败：{err}"
-                                                        );
+                                                        this.update_status =
+                                                            format!("打开文件对话框失败：{err}");
                                                         cx.notify();
                                                     }
                                                 }
@@ -5303,6 +5296,14 @@ impl Focusable for WirefinApp {
                     ),
             )
     }
+
+}
+
+impl Focusable for WirefinApp {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
 
 impl Render for WirefinApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
