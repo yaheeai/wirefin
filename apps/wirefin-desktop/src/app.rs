@@ -2779,13 +2779,6 @@ impl WirefinApp {
         }
 
         // 内层在上、外层在下（L7 应用层 → L4 TCP/UDP → L3 IP → L2 Ethernet → L1 Frame）
-        let outer_to_inner_breadcrumb = pkt
-            .layers
-            .iter()
-            .map(|l| l.level.label())
-            .collect::<Vec<_>>()
-            .join(" › ");
-
         for (display_idx, (orig_idx, layer)) in pkt.layers.iter().enumerate().enumerate() {
             let level = layer.level;
             let layer_anomaly = layer.fields.iter().find_map(|f| {
@@ -3155,34 +3148,6 @@ impl WirefinApp {
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().text_xs().text_color(muted).child("内层 → 外层"))
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_xs()
-                                    .text_color(pal.fg)
-                                    .child(SharedString::from(outer_to_inner_breadcrumb)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(self.depth_pill("depth-1", "内层", 1, cx))
-                            .child(self.depth_pill("depth-2", "L4–L7", 2, cx))
-                            .child(self.depth_pill("depth-5", "全部", 5, cx)),
-                    ),
-            )
             .child(tree)
             .child(
                 v_flex()
@@ -3218,6 +3183,7 @@ impl WirefinApp {
             )
     }
 
+    #[allow(dead_code)]
     fn depth_pill(
         &self,
         id: &'static str,
