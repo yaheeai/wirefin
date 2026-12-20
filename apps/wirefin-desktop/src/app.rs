@@ -13,15 +13,15 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding, Render,
-    SharedString, Window, actions, div, hsla, px,
+    App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla, KeyBinding,
+    Render, SharedString, Window, actions, div, hsla, px,
 };
 use wirefin_ai::{
     AiContextScope, AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
     ProviderPreset, SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
     load_settings, run_cli_agent, run_http_request, save_settings,
 };
-use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture, write_pcapng};
+use wirefin_analyzer::{analyze_packets, read_capture, write_pcapng};
 use wirefin_capture::{
     CaptureConfig, DEFAULT_MAX_BATCH_SIZE, InterfaceInfo, PacketSource, PermissionState,
     check_capture_permission, default_interfaces,
@@ -141,12 +141,12 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
         let export_dir_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如 ~/Downloads/wirefin"));
-        let (flows, source_label) = load_initial_flows();
+        let flows: Vec<FlowChain> = Vec::new();
+        let source_label = "就绪".to_string();
         let capture_perm = check_capture_permission();
         let capture_ifaces = load_capture_interfaces();
         let selected_iface = pick_default_interface(&capture_ifaces);
-        let mut selection = SelectionState::new();
-        selection.selected_flow = flows.first().map(|f| f.id);
+        let selection = SelectionState::new();
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -324,13 +324,19 @@ impl WirefinApp {
         self.filter.search_text = self.search_input.read(cx).value().to_string();
     }
 
-    fn load_demo(&mut self, cx: &mut Context<Self>) {
-        self.flows = analyze_packets(&build_demo_packets());
-        self.source_label = "示例 · demo.pcapng".to_string();
+    fn close_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capture_running {
+            self.stop_live_capture(cx);
+        }
+        self.flows.clear();
+        self.pinned_flows.clear();
         self.collapsed_stages.clear();
         self.toggled_layers.clear();
+        self.filter.clear_all();
         self.selection = SelectionState::new();
-        self.selection.selected_flow = self.flows.first().map(|f| f.id);
+        self.live_raw_packets.clear();
+        self.live_packet_count = 0;
+        self.source_label = "就绪".to_string();
         self.open_menu = None;
         cx.notify();
     }
@@ -959,8 +965,7 @@ impl WirefinApp {
                                 } else {
                                     "● 开始抓包"
                                 }),
-                        )
-,
+                        ),
                 )
                 .child(
                     h_flex()
@@ -1094,7 +1099,7 @@ impl WirefinApp {
                 .absolute()
                 .top(px(40.))
                 .left(px(148.))
-                .min_w(px(210.))
+                .min_w(px(220.))
                 .p(px(5.))
                 .rounded(px(10.))
                 .border_1()
@@ -1103,7 +1108,7 @@ impl WirefinApp {
                 .shadow_md()
                 .child(self.menu_item(
                     "file-open",
-                    "打开抓包文件…",
+                    "打开…",
                     Some("⌘O"),
                     |this, _, cx| match pick_capture_file_native() {
                         Ok(Some(path)) => this.load_capture_path(&path, cx),
@@ -1116,10 +1121,34 @@ impl WirefinApp {
                     cx,
                 ))
                 .child(self.menu_item(
-                    "file-demo",
-                    "加载示例抓包",
+                    "file-close",
+                    "关闭",
                     None,
-                    |this, _, cx| this.load_demo(cx),
+                    |this, _, cx| this.close_capture(cx),
+                    cx,
+                ))
+                .child(self.menu_sep(cx))
+                .child(self.menu_item(
+                    "file-capture-toggle",
+                    if self.capture_running {
+                        "停止抓包"
+                    } else {
+                        "开始抓包"
+                    },
+                    None,
+                    |this, _, cx| this.trigger_live_capture_button(cx),
+                    cx,
+                ))
+                .child(self.menu_item(
+                    "file-capture-ifaces",
+                    "选择网卡与权限…",
+                    None,
+                    |this, _, cx| {
+                        this.capture_perm = check_capture_permission();
+                        this.capture_ifaces = load_capture_interfaces();
+                        this.iface_picker_open = true;
+                        cx.notify();
+                    },
                     cx,
                 ))
                 .child(self.menu_sep(cx))
@@ -1136,7 +1165,7 @@ impl WirefinApp {
                 ))
                 .child(self.menu_item(
                     "file-export-dir",
-                    "默认导出路径…",
+                    "导出路径设置…",
                     None,
                     |this, window, cx| {
                         this.settings_tab = "export";
@@ -1582,16 +1611,6 @@ impl WirefinApp {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(
-                                        Button::new("view-load-demo")
-                                            .outline()
-                                            .small()
-                                            .label("载入示例")
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.load_demo(cx);
-                                                this.settings_open = false;
-                                            })),
-                                    )
                                     .child(
                                         Button::new("view-clear-filters")
                                             .ghost()
@@ -5073,6 +5092,218 @@ impl Focusable for WirefinApp {
     }
 }
 
+    fn render_empty_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+
+        let mut quick_ifaces: Vec<&InterfaceInfo> = self
+            .capture_ifaces
+            .iter()
+            .filter(|i| i.is_active())
+            .take(4)
+            .collect();
+        if quick_ifaces.is_empty() {
+            quick_ifaces = self.capture_ifaces.iter().take(4).collect();
+        }
+
+        let mut iface_list = v_flex().gap_1();
+        for (idx, iface) in quick_ifaces.iter().enumerate() {
+            let name = iface.name.clone();
+            let label = iface.label.clone();
+            let is_active = iface.is_active();
+            iface_list = iface_list.child(
+                h_flex()
+                    .id(("welcome-iface", idx))
+                    .px_3()
+                    .py_2()
+                    .justify_between()
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.selected_iface = name.clone();
+                        this.capture_perm = check_capture_permission();
+                        if !this.capture_perm.is_ready() {
+                            this.iface_picker_open = true;
+                            cx.notify();
+                        } else {
+                            this.start_live_capture(cx);
+                        }
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().size(px(7.)).rounded_full().bg(if is_active {
+                                pal.green
+                            } else {
+                                pal.muted
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(label)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_active { pal.green } else { pal.muted })
+                            .child(if is_active { "点击抓包 →" } else { "选择 →" }),
+                    ),
+            );
+        }
+
+        v_flex()
+            .id("empty-workspace")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(pal.workspace)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if let Some(first) = paths.paths().first() {
+                    let path_str = first.to_string_lossy().to_string();
+                    this.load_capture_path(&path_str, cx);
+                }
+            }))
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(520.))
+                    .gap_5()
+                    .child(
+                        v_flex()
+                            .id("empty-dropzone")
+                            .w_full()
+                            .p_8()
+                            .gap_3()
+                            .items_center()
+                            .rounded(px(12.))
+                            .border_2()
+                            .border_color(pal.border_strong)
+                            .bg(pal.surface)
+                            .child(
+                                div()
+                                    .w(px(40.))
+                                    .h(px(40.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(10.))
+                                    .bg(pal.brand)
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.primary_fg)
+                                    .child("W"),
+                            )
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child("拖入抓包文件，或开始实时抓包"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(pal.muted)
+                                    .child("支持将 .pcap / .pcapng / .cap 文件直接拖入窗口"),
+                            )
+                            .child(
+                                h_flex()
+                                    .mt_2()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id("empty-start-capture")
+                                            .h(px(32.))
+                                            .px(px(16.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .rounded(px(7.))
+                                            .border_1()
+                                            .border_color(pal.green_bd)
+                                            .bg(pal.green_bg)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.green)
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.trigger_live_capture_button(cx);
+                                            }))
+                                            .child(SharedString::from(format!(
+                                                "● 开始抓包 ({})",
+                                                self.selected_iface
+                                            ))),
+                                    )
+                                    .child(
+                                        Button::new("empty-open-file")
+                                            .outline()
+                                            .small()
+                                            .label("打开抓包文件…")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                match pick_capture_file_native() {
+                                                    Ok(Some(path)) => {
+                                                        this.load_capture_path(&path, cx)
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(err) => {
+                                                        this.update_status = format!(
+                                                            "打开文件对话框失败：{err}"
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.muted)
+                                            .child("快速选择网卡"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("empty-all-ifaces")
+                                            .text_xs()
+                                            .text_color(pal.brand)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.capture_perm = check_capture_permission();
+                                                this.capture_ifaces = load_capture_interfaces();
+                                                this.iface_picker_open = true;
+                                                cx.notify();
+                                            }))
+                                            .child("全部网卡与权限…"),
+                                    ),
+                            )
+                            .child(iface_list),
+                    ),
+            )
+    }
+
 impl Render for WirefinApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_search_text(cx);
@@ -5124,6 +5355,8 @@ impl Render for WirefinApp {
             );
         }
 
+        let is_empty_start = self.flows.is_empty() && !self.capture_running;
+
         v_flex()
             .id("wirefin-root")
             .key_context(ROOT_CONTEXT)
@@ -5132,8 +5365,18 @@ impl Render for WirefinApp {
             .size_full()
             .bg(background)
             .text_color(foreground)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                if let Some(first) = paths.paths().first() {
+                    let path_str = first.to_string_lossy().to_string();
+                    this.load_capture_path(&path_str, cx);
+                }
+            }))
             .child(self.render_title_bar(cx))
-            .child(div().flex_1().min_h_0().child(panels))
+            .child(if is_empty_start {
+                self.render_empty_workspace(cx).into_any_element()
+            } else {
+                div().flex_1().min_h_0().child(panels).into_any_element()
+            })
             .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, cx))
@@ -5410,22 +5653,6 @@ fn load_capture_interfaces() -> Vec<InterfaceInfo> {
         }
     }
     default_interfaces()
-}
-
-fn load_initial_flows() -> (Vec<FlowChain>, String) {
-    let fixture_path = Path::new("fixtures/demo.pcapng");
-    if let Ok(bytes) = fs::read(fixture_path)
-        && let Ok(packets) = read_capture(&bytes)
-    {
-        return (
-            analyze_packets(&packets),
-            "示例 · fixtures/demo.pcapng".to_string(),
-        );
-    }
-    (
-        analyze_packets(&build_demo_packets()),
-        "示例 · 内置演示".to_string(),
-    )
 }
 
 fn load_initial_ai_settings() -> AiSettings {
