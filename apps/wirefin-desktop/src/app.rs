@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -15,8 +16,8 @@ use gpui_kit::{
 };
 use wirefin_ai::{
     AiContextScope, AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
-    ProviderPreset, SecretRedactor, build_flow_digest, default_settings_path, load_settings,
-    save_settings,
+    ProviderPreset, SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
+    load_settings, run_cli_agent, run_http_request, save_settings,
 };
 use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture};
 use wirefin_capture::{
@@ -76,6 +77,11 @@ pub(crate) struct WirefinApp {
     ai_open: bool,
     ai_scope: AiContextScope,
     ai_settings: AiSettings,
+    ai_prompt_input: Entity<InputState>,
+    ai_use_cli: bool,
+    ai_reply: Option<Result<String, String>>,
+    ai_pending: Arc<Mutex<Option<Result<String, String>>>>,
+    ai_in_flight: bool,
     ai_endpoint_input: Entity<InputState>,
     ai_env_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
@@ -98,6 +104,8 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的 Endpoint 后点保存"));
         let ai_env_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如 OPENAI_API_KEY（留空清除）"));
+        let ai_prompt_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入排障问题（基于下方脱敏摘要）"));
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入模型 ID（如 gpt-4.1）"));
         let (flows, source_label) = load_initial_flows();
@@ -125,6 +133,11 @@ impl WirefinApp {
             ai_open: false,
             ai_scope: AiContextScope::Current,
             ai_settings: load_initial_ai_settings(),
+            ai_prompt_input,
+            ai_use_cli: false,
+            ai_reply: None,
+            ai_pending: Arc::new(Mutex::new(None)),
+            ai_in_flight: false,
             ai_endpoint_input,
             ai_env_input,
             ai_model_input,
@@ -146,6 +159,84 @@ impl WirefinApp {
                 self.settings_status = Some(format!("配置保存失败：{err}"));
             }
         }
+    }
+
+    fn poll_ai_pending(&mut self) {
+        if let Ok(mut slot) = self.ai_pending.lock()
+            && let Some(result) = slot.take()
+        {
+            self.ai_reply = Some(result);
+            self.ai_in_flight = false;
+        }
+    }
+
+    fn send_ai_prompt(&mut self, digest_text: String, cx: &mut Context<Self>) {
+        if self.ai_in_flight {
+            return;
+        }
+        let question = self.ai_prompt_input.read(cx).value().trim().to_string();
+        if question.is_empty() {
+            self.ai_reply = Some(Err("请先输入排障问题".to_string()));
+            cx.notify();
+            return;
+        }
+        let system_prompt =
+            "你是 Wirefin 网络排障助手。仅依据提供的脱敏会话摘要给出简洁、可执行的根因与排查步骤。";
+        let user_prompt = format!("问题：{question}\n\n脱敏会话摘要：\n{digest_text}");
+        let slot = Arc::clone(&self.ai_pending);
+
+        if self.ai_use_cli {
+            let Some(agent) = self.ai_settings.cli_agents.iter().find(|a| a.enabled).cloned()
+            else {
+                self.ai_reply = Some(Err("没有启用的外部 CLI Agent，请先在设置中启用".to_string()));
+                cx.notify();
+                return;
+            };
+            self.ai_in_flight = true;
+            self.ai_reply = None;
+            let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
+            std::thread::spawn(move || {
+                let res = run_cli_agent(&agent, &full_prompt);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(res);
+                }
+            });
+        } else {
+            let target = if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
+                self.ai_settings
+                    .providers
+                    .iter()
+                    .find(|p| p.id == *pid && p.enabled)
+                    .map(|p| (p.clone(), model.clone()))
+            } else {
+                self.ai_settings
+                    .resolved_selected_provider_id()
+                    .and_then(|id| {
+                        self.ai_settings
+                            .providers
+                            .iter()
+                            .find(|p| p.id == id && p.enabled)
+                    })
+                    .or_else(|| self.ai_settings.providers.iter().find(|p| p.enabled))
+                    .and_then(|p| p.models.first().map(|m| (p.clone(), m.clone())))
+            };
+            let Some((provider, model)) = target else {
+                self.ai_reply = Some(Err("未找到可用 Provider/模型，请先在设置中配置".to_string()));
+                cx.notify();
+                return;
+            };
+            let protocol = provider.protocol;
+            let req = build_http_request(&provider, &model, system_prompt, &user_prompt);
+            self.ai_in_flight = true;
+            self.ai_reply = None;
+            std::thread::spawn(move || {
+                let res = run_http_request(protocol, &req);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(res);
+                }
+            });
+        }
+        cx.notify();
     }
 
     fn sync_search_text(&mut self, cx: &App) {
@@ -1854,6 +1945,27 @@ impl WirefinApp {
                 .unwrap_or_else(|| "未配置模型".to_string())
         };
 
+        let digest_for_send = match self.ai_scope {
+            AiContextScope::Current => self
+                .current_flow()
+                .map(|f| build_flow_digest(f, &redactor))
+                .unwrap_or_default(),
+            AiContextScope::Attached => self
+                .flows
+                .iter()
+                .filter(|f| self.pinned_flows.contains(&f.id))
+                .map(|f| build_flow_digest(f, &redactor))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            AiContextScope::AllFlows => self
+                .flows
+                .iter()
+                .take(12)
+                .map(|f| build_flow_digest(f, &redactor))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+
         let digest_text = match self.ai_scope {
             AiContextScope::Current => self
                 .current_flow()
@@ -2011,9 +2123,112 @@ impl WirefinApp {
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
-                            .font_family(mono)
+                            .font_family(mono.clone())
                             .text_xs()
                             .child(SharedString::from(digest_text)),
+                    )
+                    .when(self.ai_in_flight, |el| {
+                        el.child(
+                            h_flex()
+                                .justify_between()
+                                .p(px(8.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(border)
+                                .bg(card_bg)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("后台分析中… 可点右侧刷新"),
+                                )
+                                .child(
+                                    Button::new("ai-poll-reply")
+                                        .outline()
+                                        .small()
+                                        .label("刷新")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.poll_ai_pending();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when_some(self.ai_reply.clone(), |el, reply| {
+                        let (label, body, color) = match reply {
+                            Ok(text) => ("AI 回复", text, cx.theme().foreground),
+                            Err(err) => ("调用失败", err, hsla(0., 0.72, 0.58, 1.0)),
+                        };
+                        el.child(
+                            v_flex()
+                                .p(px(10.))
+                                .gap_1()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(border)
+                                .bg(card_bg)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(color)
+                                        .child(SharedString::from(body)),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .p_2()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(Input::new(&self.ai_prompt_input).small())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("ai-mode-api")
+                                            .small()
+                                            .label("API")
+                                            .when(!self.ai_use_cli, |b| b.outline())
+                                            .when(self.ai_use_cli, |b| b.ghost())
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.ai_use_cli = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ai-mode-cli")
+                                            .small()
+                                            .label("CLI")
+                                            .when(self.ai_use_cli, |b| b.outline())
+                                            .when(!self.ai_use_cli, |b| b.ghost())
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.ai_use_cli = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                Button::new("ai-send")
+                                    .outline()
+                                    .small()
+                                    .label(if self.ai_in_flight { "分析中…" } else { "发送" })
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.send_ai_prompt(digest_for_send.clone(), cx);
+                                    })),
+                            ),
                     ),
             )
     }
@@ -3019,6 +3234,7 @@ impl Focusable for WirefinApp {
 impl Render for WirefinApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_search_text(cx);
+        self.poll_ai_pending();
         self.reconcile_selection();
 
         let background = cx.theme().background;
