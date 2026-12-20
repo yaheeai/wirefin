@@ -65,6 +65,20 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiChatRole {
+    User,
+    Assistant,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+struct AiChatMessage {
+    role: AiChatRole,
+    meta: String,
+    text: String,
+}
+
 pub(crate) struct WirefinApp {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -83,8 +97,9 @@ pub(crate) struct WirefinApp {
     ai_settings: AiSettings,
     ai_prompt_input: Entity<InputState>,
     ai_use_cli: bool,
-    ai_reply: Option<Result<String, String>>,
-    ai_pending: Arc<Mutex<Option<Result<String, String>>>>,
+    ai_digest_expanded: bool,
+    ai_messages: Vec<AiChatMessage>,
+    ai_pending: Arc<Mutex<Option<(String, Result<String, String>)>>>,
     ai_in_flight: bool,
     ai_endpoint_input: Entity<InputState>,
     ai_env_input: Entity<InputState>,
@@ -144,7 +159,8 @@ impl WirefinApp {
             ai_settings: load_initial_ai_settings(),
             ai_prompt_input,
             ai_use_cli: false,
-            ai_reply: None,
+            ai_digest_expanded: false,
+            ai_messages: Vec::new(),
             ai_pending: Arc::new(Mutex::new(None)),
             ai_in_flight: false,
             ai_endpoint_input,
@@ -180,47 +196,76 @@ impl WirefinApp {
 
     fn poll_ai_pending(&mut self) {
         if let Ok(mut slot) = self.ai_pending.lock()
-            && let Some(result) = slot.take()
+            && let Some((meta, result)) = slot.take()
         {
-            self.ai_reply = Some(result);
+            match result {
+                Ok(text) => self.ai_messages.push(AiChatMessage {
+                    role: AiChatRole::Assistant,
+                    meta,
+                    text,
+                }),
+                Err(err) => self.ai_messages.push(AiChatMessage {
+                    role: AiChatRole::Error,
+                    meta,
+                    text: err,
+                }),
+            }
             self.ai_in_flight = false;
         }
     }
 
-    fn send_ai_prompt(&mut self, digest_text: String, cx: &mut Context<Self>) {
+    fn send_ai_question(
+        &mut self,
+        question: String,
+        digest_text: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.ai_in_flight {
             return;
         }
-        let question = self.ai_prompt_input.read(cx).value().trim().to_string();
-        if question.is_empty() {
-            self.ai_reply = Some(Err("请先输入排障问题".to_string()));
+        let q = question.trim().to_string();
+        if q.is_empty() {
+            self.ai_messages.push(AiChatMessage {
+                role: AiChatRole::Error,
+                meta: "提示".to_string(),
+                text: "请先输入排障问题，或直接点击上方快捷提问胶囊。".to_string(),
+            });
             cx.notify();
             return;
         }
+        self.ai_messages.push(AiChatMessage {
+            role: AiChatRole::User,
+            meta: if self.ai_use_cli {
+                "你 · CLI".to_string()
+            } else {
+                "你 · API".to_string()
+            },
+            text: q.clone(),
+        });
+
         let system_prompt =
             "你是 Wirefin 网络排障助手。仅依据提供的脱敏会话摘要给出简洁、可执行的根因与排查步骤。";
-        let user_prompt = format!("问题：{question}\n\n脱敏会话摘要：\n{digest_text}");
+        let user_prompt = format!("问题：{q}\n\n脱敏会话摘要：\n{digest_text}");
         let slot = Arc::clone(&self.ai_pending);
 
         if self.ai_use_cli {
-            let Some(agent) = self
-                .ai_settings
-                .cli_agents
-                .iter()
-                .find(|a| a.enabled)
-                .cloned()
+            let Some(agent) = self.ai_settings.cli_agents.iter().find(|a| a.enabled).cloned()
             else {
-                self.ai_reply = Some(Err("没有启用的外部 CLI Agent，请先在设置中启用".to_string()));
+                self.ai_messages.push(AiChatMessage {
+                    role: AiChatRole::Error,
+                    meta: "CLI 未就绪".to_string(),
+                    text: "没有启用的外部 CLI Agent，请先在设置中启用。".to_string(),
+                });
                 cx.notify();
                 return;
             };
+            let meta = format!("{} · {}", agent.display_name, agent.effective_model_label());
             self.ai_in_flight = true;
-            self.ai_reply = None;
             let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
             std::thread::spawn(move || {
                 let res = run_cli_agent(&agent, &full_prompt);
                 if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(res);
+                    *guard = Some((meta, res));
                 }
             });
         } else {
@@ -243,18 +288,22 @@ impl WirefinApp {
                     .and_then(|p| p.models.first().map(|m| (p.clone(), m.clone())))
             };
             let Some((provider, model)) = target else {
-                self.ai_reply = Some(Err("未找到可用 Provider/模型，请先在设置中配置".to_string()));
+                self.ai_messages.push(AiChatMessage {
+                    role: AiChatRole::Error,
+                    meta: "模型未配置".to_string(),
+                    text: "未找到可用 Provider/模型，请点下方「去配置」设置。".to_string(),
+                });
                 cx.notify();
                 return;
             };
+            let meta = format!("{} · {model}", provider.display_name);
             let protocol = provider.protocol;
             let req = build_http_request(&provider, &model, system_prompt, &user_prompt);
             self.ai_in_flight = true;
-            self.ai_reply = None;
             std::thread::spawn(move || {
                 let res = run_http_request(protocol, &req);
                 if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(res);
+                    *guard = Some((meta, res));
                 }
             });
         }
@@ -2174,11 +2223,26 @@ impl WirefinApp {
         let bg = cx.theme().sidebar;
         let card_bg = cx.theme().background;
         let border = cx.theme().border;
+        let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let mono = cx.theme().mono_font_family.clone();
+        let violet = hsla(262. / 360., 0.85, 0.68, 1.0);
+        let violet_bg = hsla(262. / 360., 0.80, 0.58, 0.16);
+        let violet_bd = hsla(262. / 360., 0.80, 0.62, 0.45);
+        let green = hsla(152. / 360., 0.70, 0.48, 1.0);
+        let err_color = hsla(0., 0.80, 0.62, 1.0);
+        let err_bg = hsla(0., 0.75, 0.50, 0.10);
+        let err_bd = hsla(0., 0.75, 0.56, 0.40);
         let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
 
-        let model_badge = if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
+        let model_badge = if self.ai_use_cli {
+            self.ai_settings
+                .cli_agents
+                .iter()
+                .find(|a| a.enabled)
+                .map(|a| format!("CLI · {}", a.display_name))
+                .unwrap_or_else(|| "CLI · 未启用".to_string())
+        } else if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
             let pname = self
                 .ai_settings
                 .providers
@@ -2196,6 +2260,15 @@ impl WirefinApp {
                     format!("{} · {m}", p.display_name)
                 })
                 .unwrap_or_else(|| "未配置模型".to_string())
+        };
+
+        let context_brief = match self.ai_scope {
+            AiContextScope::Current => self
+                .current_flow()
+                .map(|f| format!("当前 · #{} {}", f.id.0, f.title))
+                .unwrap_or_else(|| "当前 · 未选中会话".to_string()),
+            AiContextScope::Attached => format!("置顶 · {} 条会话", self.pinned_flows.len()),
+            AiContextScope::AllFlows => format!("全部 · {} 条会话", self.flows.len().min(12)),
         };
 
         let digest_for_send = match self.ai_scope {
@@ -2219,39 +2292,10 @@ impl WirefinApp {
                 .join("\n"),
         };
 
-        let digest_text = match self.ai_scope {
-            AiContextScope::Current => self
-                .current_flow()
-                .map(|f| build_flow_digest(f, &redactor))
-                .unwrap_or_else(|| "请先在左栏选择一条会话链。".to_string()),
-            AiContextScope::Attached => {
-                let attached: Vec<_> = self
-                    .flows
-                    .iter()
-                    .filter(|f| self.pinned_flows.contains(&f.id))
-                    .collect();
-                if attached.is_empty() {
-                    "暂无已置顶（★）的会话链，点击左栏星标或按 P 挂载上下文。".to_string()
-                } else {
-                    attached
-                        .into_iter()
-                        .map(|f| build_flow_digest(f, &redactor))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-            }
-            AiContextScope::AllFlows => {
-                if self.flows.is_empty() {
-                    "当前没有可分析的会话链。".to_string()
-                } else {
-                    self.flows
-                        .iter()
-                        .take(12)
-                        .map(|f| build_flow_digest(f, &redactor))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-            }
+        let digest_preview = if digest_for_send.is_empty() {
+            "暂无会话上下文，请先在左栏选择或置顶会话。".to_string()
+        } else {
+            digest_for_send.clone()
         };
 
         let scope_btn = |id: &'static str,
@@ -2259,48 +2303,383 @@ impl WirefinApp {
                          scope: AiContextScope,
                          active: bool,
                          cx: &mut Context<Self>| {
-            let mut b = Button::new(id).small().label(label);
-            b = if active { b.outline() } else { b.ghost() };
-            b.on_click(cx.listener(move |this, _, _window, cx| {
-                this.ai_scope = scope;
-                cx.notify();
-            }))
+            div()
+                .id(id)
+                .h(px(22.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if active { violet_bd } else { border })
+                .bg(if active { violet_bg } else { card_bg })
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if active { violet } else { muted })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.ai_scope = scope;
+                    cx.notify();
+                }))
+                .child(label)
         };
+
+        let quick_prompts: [(&'static str, &'static str, &'static str); 4] = [
+            ("qp-root", "诊断根因", "分析当前会话是否存在异常或中断，给出最可能的根因和验证步骤。"),
+            ("qp-lat", "分析耗时", "拆解当前会话各阶段耗时，找出延迟瓶颈并给出优化建议。"),
+            ("qp-sec", "安全检查", "检查当前会话的协议、加密状态与异常行为，指出潜在安全或配置风险。"),
+            ("qp-sum", "交互总结", "用 3-5 条要点简明总结这次网络交互的完整过程和结果。"),
+        ];
+
+        let mut quick_row = h_flex().flex_wrap().gap(px(5.));
+        for (qid, label, prompt_text) in quick_prompts {
+            let d = digest_for_send.clone();
+            quick_row = quick_row.child(
+                div()
+                    .id(qid)
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(violet_bd)
+                    .bg(violet_bg)
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(violet)
+                    .hover(|s| s.bg(hsla(262. / 360., 0.80, 0.58, 0.28)))
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.send_ai_question(prompt_text.to_string(), d.clone(), cx);
+                    }))
+                    .child(label),
+            );
+        }
+
+        let mut chat_stream = v_flex()
+            .id("ai-digest-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_2();
+
+        // Collapsible context digest card
+        let chevron = if self.ai_digest_expanded { "▾" } else { "▸" };
+        let redact_tag = if self.ai_settings.redaction_enabled {
+            "已脱敏"
+        } else {
+            "未脱敏"
+        };
+        chat_stream = chat_stream.child(
+            v_flex()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(border)
+                .bg(card_bg)
+                .child(
+                    h_flex()
+                        .id("ai-context-toggle")
+                        .px(px(10.))
+                        .py(px(6.))
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.ai_digest_expanded = !this.ai_digest_expanded;
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(div().text_xs().text_color(violet).child(chevron))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(SharedString::from(context_brief)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ai-toggle-redact")
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(3.))
+                                .border_1()
+                                .border_color(border)
+                                .text_xs()
+                                .text_color(if self.ai_settings.redaction_enabled {
+                                    green
+                                } else {
+                                    muted
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.ai_settings.redaction_enabled =
+                                        !this.ai_settings.redaction_enabled;
+                                    this.persist_ai_settings();
+                                    cx.notify();
+                                }))
+                                .child(redact_tag),
+                        ),
+                )
+                .when(self.ai_digest_expanded, |el| {
+                    el.child(
+                        div()
+                            .p(px(10.))
+                            .border_t_1()
+                            .border_color(border)
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(digest_preview)),
+                    )
+                }),
+        );
+
+        // Quick diagnostic chips
+        chat_stream = chat_stream.child(quick_row);
+
+        // Multi-turn chat messages
+        if self.ai_messages.is_empty() && !self.ai_in_flight {
+            chat_stream = chat_stream.child(
+                v_flex()
+                    .mt_2()
+                    .p(px(12.))
+                    .gap_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(violet)
+                            .child("✦ 点击上方快捷诊断，或在下方直接提问"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("问题会自动携带已脱敏的会话链时序与异常断口，不包含敏感凭证与原始 Hex。"),
+                    ),
+            );
+        } else {
+            for (mi, msg) in self.ai_messages.iter().enumerate() {
+                match msg.role {
+                    AiChatRole::User => {
+                        chat_stream = chat_stream.child(
+                            h_flex().justify_end().child(
+                                v_flex()
+                                    .max_w(px(268.))
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .gap(px(2.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(violet_bd)
+                                    .bg(violet_bg)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(violet)
+                                            .child(SharedString::from(msg.meta.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(fg)
+                                            .child(SharedString::from(msg.text.clone())),
+                                    ),
+                            ),
+                        );
+                    }
+                    AiChatRole::Assistant => {
+                        let copy_body = msg.text.clone();
+                        chat_stream = chat_stream.child(
+                            v_flex()
+                                .p(px(10.))
+                                .gap_1()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(border)
+                                .bg(card_bg)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(violet)
+                                                .child(SharedString::from(format!("✦ {}", msg.meta))),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ai-copy-msg", mi))
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .hover(|s| s.bg(cx.theme().accent).text_color(fg))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        this.update_status =
+                                                            match copy_text_to_clipboard(&copy_body)
+                                                            {
+                                                                Ok(()) => "已复制 AI 回复".to_string(),
+                                                                Err(e) => format!("复制失败：{e}"),
+                                                            };
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child("复制"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(SharedString::from(msg.text.clone())),
+                                ),
+                        );
+                    }
+                    AiChatRole::Error => {
+                        chat_stream = chat_stream.child(
+                            v_flex()
+                                .p(px(10.))
+                                .gap_2()
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(err_bd)
+                                .bg(err_bg)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(err_color)
+                                                .child(SharedString::from(msg.meta.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ai-err-cfg", mi))
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(err_bd)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(err_color)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.settings_tab = if this.ai_use_cli {
+                                                        "cli"
+                                                    } else {
+                                                        "providers"
+                                                    };
+                                                    this.open_settings(window, cx);
+                                                }))
+                                                .child("去配置"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(err_color)
+                                        .child(SharedString::from(msg.text.clone())),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
+        if self.ai_in_flight {
+            chat_stream = chat_stream.child(
+                h_flex()
+                    .p(px(10.))
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(violet_bd)
+                    .bg(violet_bg)
+                    .child(div().size(px(6.)).rounded_full().bg(violet))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(violet)
+                            .child("AI 正在分析会话，回复将自动显示…"),
+                    ),
+            );
+        }
 
         v_flex()
             .size_full()
             .bg(bg)
-            .child(Self::panel_header("AI ASSISTANT", "M5", cx))
             .child(
-                v_flex()
-                    .p_2()
-                    .gap_2()
+                h_flex()
+                    .h(px(36.))
+                    .px_3()
+                    .justify_between()
                     .border_b_1()
                     .border_color(border)
                     .child(
                         h_flex()
-                            .justify_between()
-                            .gap_2()
+                            .gap(px(5.))
+                            .items_center()
+                            .child(div().text_xs().text_color(violet).child("✦"))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
                                     .text_xs()
-                                    .text_color(muted)
-                                    .child(SharedString::from(model_badge)),
-                            )
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("AI 助手"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .when(!self.ai_messages.is_empty(), |el| {
+                                el.child(
+                                    Button::new("ai-clear-chat")
+                                        .ghost()
+                                        .small()
+                                        .label("清空")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.ai_messages.clear();
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("ai-open-settings")
                                     .ghost()
                                     .small()
-                                    .label("配置")
+                                    .label("⚙")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.settings_tab = "providers";
                                         this.open_settings(window, cx);
                                     })),
                             ),
-                    )
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_3()
+                    .py(px(6.))
+                    .justify_between()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(border)
                     .child(
                         h_flex()
                             .gap_1()
@@ -2327,121 +2706,24 @@ impl WirefinApp {
                             )),
                     )
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .child(div().text_xs().text_color(muted).child(
-                                if self.ai_settings.redaction_enabled {
-                                    "敏感头脱敏：已开启"
-                                } else {
-                                    "敏感头脱敏：已关闭"
-                                },
-                            ))
-                            .child(
-                                Button::new("ai-toggle-redact")
-                                    .ghost()
-                                    .small()
-                                    .label(if self.ai_settings.redaction_enabled {
-                                        "关闭"
-                                    } else {
-                                        "开启"
-                                    })
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.ai_settings.redaction_enabled =
-                                            !this.ai_settings.redaction_enabled;
-                                        this.persist_ai_settings();
-                                        cx.notify();
-                                    })),
-                            ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(model_badge)),
                     ),
             )
-            .child(
-                v_flex()
-                    .id("ai-digest-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(muted)
-                            .child("将注入模型的脱敏上下文摘要（不含 raw Hex）"),
-                    )
-                    .child(
-                        div()
-                            .p(px(10.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(card_bg)
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .child(SharedString::from(digest_text)),
-                    )
-                    .when(self.ai_in_flight, |el| {
-                        el.child(
-                            h_flex()
-                                .justify_between()
-                                .p(px(8.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(border)
-                                .bg(card_bg)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .child("后台分析中… 可点右侧刷新"),
-                                )
-                                .child(
-                                    Button::new("ai-poll-reply")
-                                        .outline()
-                                        .small()
-                                        .label("刷新")
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.poll_ai_pending();
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .when_some(self.ai_reply.clone(), |el, reply| {
-                        let (label, body, color) = match reply {
-                            Ok(text) => ("AI 回复", text, cx.theme().foreground),
-                            Err(err) => ("调用失败", err, hsla(0., 0.72, 0.58, 1.0)),
-                        };
-                        el.child(
-                            v_flex()
-                                .p(px(10.))
-                                .gap_1()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(border)
-                                .bg(card_bg)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(muted)
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(color)
-                                        .child(SharedString::from(body)),
-                                ),
-                        )
-                    }),
-            )
+            .child(chat_stream)
             .child(
                 v_flex()
                     .p_2()
                     .gap_2()
                     .border_t_1()
                     .border_color(border)
+                    .bg(card_bg)
                     .child(Input::new(&self.ai_prompt_input).small())
                     .child(
                         h_flex()
@@ -2474,17 +2756,26 @@ impl WirefinApp {
                                     ),
                             )
                             .child(
-                                Button::new("ai-send")
-                                    .outline()
-                                    .small()
-                                    .label(if self.ai_in_flight {
-                                        "分析中…"
-                                    } else {
-                                        "发送"
-                                    })
+                                div()
+                                    .id("ai-send")
+                                    .h(px(24.))
+                                    .px(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(violet_bd)
+                                    .bg(violet_bg)
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(violet)
+                                    .hover(|s| s.bg(hsla(262. / 360., 0.80, 0.58, 0.30)))
                                     .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.send_ai_prompt(digest_for_send.clone(), cx);
-                                    })),
+                                        let q = this.ai_prompt_input.read(cx).value().to_string();
+                                        this.send_ai_question(q, digest_for_send.clone(), cx);
+                                    }))
+                                    .child(if self.ai_in_flight { "分析中…" } else { "发送 ↵" }),
                             ),
                     ),
             )
@@ -3645,6 +3936,9 @@ impl Render for WirefinApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_search_text(cx);
         self.poll_ai_pending();
+        if self.ai_in_flight {
+            window.request_animation_frame();
+        }
         if self.capture_running {
             if self.last_capture_flush.elapsed() >= Duration::from_millis(250) {
                 self.flush_captured_packets_live();
