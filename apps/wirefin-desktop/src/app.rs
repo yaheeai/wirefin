@@ -1215,8 +1215,24 @@ impl WirefinApp {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _window: &mut Window, cx: &mut Context<Self>) {
-        // Esc 关闭优先级：顶部下拉菜单 > 模态弹窗 > 锁定 Hex 焦点 > 单包抽屉
+        // Unified Esc priority: dropdown menu > active modal > locked hex > packet drawer
         if self.open_menu.take().is_some() {
+            self.flow_ctx_pos = None;
+            cx.notify();
+        } else if self.sslkeylog_open {
+            self.sslkeylog_open = false;
+            cx.notify();
+        } else if self.follow_stream_open {
+            self.follow_stream_open = false;
+            cx.notify();
+        } else if self.expert_info_open {
+            self.expert_info_open = false;
+            cx.notify();
+        } else if self.stats_open {
+            self.stats_open = false;
+            cx.notify();
+        } else if self.tcp_trend_open {
+            self.tcp_trend_open = false;
             cx.notify();
         } else if self.iface_picker_open {
             self.iface_picker_open = false;
@@ -4011,16 +4027,16 @@ impl WirefinApp {
                             .child(
                                 div()
                                     .id("btn-follow-stream")
-                                    .h(px(24.))
-                                    .px(px(8.))
+                                    .h(px(26.))
+                                    .px(px(10.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(5.))
+                                    .rounded(tokens::RADIUS_CONTROL)
                                     .border_1()
                                     .border_color(border)
                                     .bg(pal.surface)
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(tokens::TEXT_BODY)
                                     .text_color(pal.fg)
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -4032,16 +4048,16 @@ impl WirefinApp {
                             .child(
                                 div()
                                     .id("btn-tcp-trend")
-                                    .h(px(24.))
-                                    .px(px(8.))
+                                    .h(px(26.))
+                                    .px(px(10.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(5.))
+                                    .rounded(tokens::RADIUS_CONTROL)
                                     .border_1()
                                     .border_color(border)
                                     .bg(pal.surface)
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(tokens::TEXT_BODY)
                                     .text_color(pal.fg)
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -4053,17 +4069,17 @@ impl WirefinApp {
                             .child(
                                 div()
                                     .id("time-mode")
-                                    .h(px(24.))
-                                    .px(px(8.))
+                                    .h(px(26.))
+                                    .px(px(10.))
                                     .flex()
                                     .items_center()
-                                    .rounded(px(5.))
+                                    .rounded(tokens::RADIUS_CONTROL)
                                     .border_1()
                                     .border_color(border)
                                     .bg(pal.surface)
                                     .cursor_pointer()
                                     .font_family(mono.clone())
-                                    .text_xs()
+                                    .text_size(tokens::TEXT_CAPTION)
                                     .text_color(pal.fg)
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -4076,7 +4092,7 @@ impl WirefinApp {
             )
             .child(
                 h_flex()
-                    .h(px(24.))
+                    .h(px(28.))
                     .pl_3()
                     .pr_6()
                     .gap_2()
@@ -4084,7 +4100,7 @@ impl WirefinApp {
                     .border_b_1()
                     .border_color(border)
                     .bg(pal.shell)
-                    .text_xs()
+                    .text_size(tokens::TEXT_CAPTION)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(div().w(px(48.)).flex_shrink_0().truncate().child(self.t("detail.col_seq")))
@@ -8829,7 +8845,7 @@ impl WirefinApp {
         let pkt_count: usize = self.flows.iter().map(|f| f.packet_count()).sum();
 
         h_flex()
-            .h(px(24.))
+            .h(px(26.))
             .px_3()
             .justify_between()
             .gap_3()
@@ -9134,10 +9150,11 @@ impl WirefinApp {
                             .p_8()
                             .gap_3()
                             .items_center()
-                            .rounded(px(12.))
-                            .border_2()
-                            .border_color(pal.border_strong)
+                            .rounded(tokens::RADIUS_MODAL)
+                            .border_1()
+                            .border_color(pal.border)
                             .bg(pal.surface)
+                            .shadow_sm()
                             .child(
                                 div()
                                     .w(px(40.))
@@ -9402,13 +9419,13 @@ struct UiPalette {
 fn ui_palette(dark: bool) -> UiPalette {
     if dark {
         UiPalette {
-            shell: hsla(224. / 360., 0.16, 0.105, 1.0),
-            workspace: hsla(224. / 360., 0.18, 0.075, 1.0),
-            surface: hsla(223. / 360., 0.15, 0.140, 1.0),
-            surface_hover: hsla(223. / 360., 0.16, 0.180, 1.0),
-            surface_selected: hsla(216. / 360., 0.36, 0.195, 1.0),
-            border: hsla(223. / 360., 0.14, 0.205, 1.0),
-            border_strong: hsla(223. / 360., 0.16, 0.285, 1.0),
+            shell: hsla(240. / 360., 0.06, 0.135, 1.0),
+            workspace: hsla(240. / 360., 0.06, 0.105, 1.0),
+            surface: hsla(240. / 360., 0.06, 0.165, 1.0),
+            surface_hover: hsla(240. / 360., 0.07, 0.210, 1.0),
+            surface_selected: hsla(213. / 360., 0.42, 0.230, 1.0),
+            border: hsla(240. / 360., 0.06, 0.225, 1.0),
+            border_strong: hsla(240. / 360., 0.07, 0.305, 1.0),
             fg: hsla(220. / 360., 0.22, 0.93, 1.0),
             muted: hsla(220. / 360., 0.12, 0.62, 1.0),
             faint: hsla(220. / 360., 0.10, 0.45, 1.0),
@@ -9430,13 +9447,13 @@ fn ui_palette(dark: bool) -> UiPalette {
         }
     } else {
         UiPalette {
-            shell: hsla(240. / 360., 0.10, 0.925, 1.0),
-            workspace: hsla(0., 0., 0.985, 1.0),
+            shell: hsla(240. / 360., 0.08, 0.955, 1.0),
+            workspace: hsla(0., 0., 0.992, 1.0),
             surface: hsla(0., 0., 1.0, 1.0),
-            surface_hover: hsla(220. / 360., 0.14, 0.935, 1.0),
-            surface_selected: hsla(214. / 360., 0.75, 0.93, 1.0),
-            border: hsla(220. / 360., 0.12, 0.855, 1.0),
-            border_strong: hsla(220. / 360., 0.14, 0.76, 1.0),
+            surface_hover: hsla(220. / 360., 0.10, 0.935, 1.0),
+            surface_selected: hsla(213. / 360., 0.82, 0.935, 1.0),
+            border: hsla(220. / 360., 0.09, 0.880, 1.0),
+            border_strong: hsla(220. / 360., 0.10, 0.790, 1.0),
             fg: hsla(224. / 360., 0.24, 0.14, 1.0),
             muted: hsla(220. / 360., 0.10, 0.42, 1.0),
             faint: hsla(220. / 360., 0.08, 0.56, 1.0),
