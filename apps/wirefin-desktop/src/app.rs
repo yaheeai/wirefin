@@ -2434,7 +2434,7 @@ impl WirefinApp {
             }
         }
 
-        let server_ip = flow.key.server.ip().to_string();
+        let server_ip = flow.key.server.ip.to_string();
         let show_distinct_service = !service_name.is_empty() && service_name != server_ip;
         let proto_label = flow.app_proto.label();
         let meta_stats = format!(
@@ -2482,11 +2482,7 @@ impl WirefinApp {
                                     } else {
                                         FontWeight::SEMIBOLD
                                     })
-                                    .text_color(if show_distinct_service {
-                                        muted
-                                    } else {
-                                        pal.fg
-                                    })
+                                    .text_color(if show_distinct_service { muted } else { pal.fg })
                                     .child(SharedString::from(endpoints)),
                             )
                             .child(
@@ -2583,7 +2579,13 @@ impl WirefinApp {
                     .child(div().w(px(28.)).flex().justify_center().child("方向"))
                     .child(div().w(px(48.)).text_right().child("长度"))
                     .child(div().flex_1().min_w_0().child("报文摘要"))
-                    .child(div().w(px(80.)).flex_shrink_0().text_right().child("时间轴")),
+                    .child(
+                        div()
+                            .w(px(80.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child("时间轴"),
+                    ),
             )
             .child(timeline)
     }
@@ -2652,7 +2654,11 @@ impl WirefinApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(a_fg)
-                            .child(if is_err { "⚠ 异常报文" } else { "△ 告警报文" }),
+                            .child(if is_err {
+                                "⚠ 异常报文"
+                            } else {
+                                "△ 告警报文"
+                            }),
                     )
                     .child(
                         div()
@@ -2886,9 +2892,7 @@ impl WirefinApp {
             tree = tree.child(
                 div()
                     .pl(px(indent))
-                    .when(display_idx > 0, |el| {
-                        el.border_l_2().border_color(layer_bd)
-                    })
+                    .when(display_idx > 0, |el| el.border_l_2().border_color(layer_bd))
                     .child(card),
             );
         }
@@ -3058,12 +3062,7 @@ impl WirefinApp {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("外层 → 内层"),
-                            )
+                            .child(div().text_xs().text_color(muted).child("外层 → 内层"))
                             .child(
                                 div()
                                     .font_family(mono.clone())
