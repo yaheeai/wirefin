@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod context;
+pub mod persist;
 pub mod redactor;
 
 pub use config::{
@@ -9,6 +10,7 @@ pub use config::{
     ProviderConfig, ProviderPreset,
 };
 pub use context::{AiAttachment, AiContextScope, build_flow_digest};
+pub use persist::{default_settings_path, load_settings, save_settings};
 pub use redactor::SecretRedactor;
 
 #[cfg(test)]
@@ -162,5 +164,47 @@ mod tests {
         assert_eq!(parsed_cloud.format_endpoint(), raw_cloud);
 
         assert!(EndpointSpec::parse_endpoint("   ").is_none());
+    }
+
+    #[test]
+    fn settings_json_persistence_round_trips() {
+        let mut p1 = ProviderConfig::from_preset(
+            "custom-cn",
+            ProviderPreset::Custom,
+            vec!["qwen-max".to_string(), "glm-4".to_string()],
+        );
+        p1.display_name = "中文模型 \"网关\"".to_string();
+        p1.endpoint = EndpointSpec::new(false, "127.0.0.1", Some(11434), "/v1/responses");
+        p1.protocol = ApiProtocol::OpenAiResponses;
+        p1.api_key_env = Some("MY_CUSTOM_KEY".to_string());
+        p1.enabled = false;
+
+        let agent = CliAgentConfig {
+            id: "claude-cli".to_string(),
+            kind: CliAgentKind::ClaudeCode,
+            display_name: "Claude Code".to_string(),
+            executable: "claude".to_string(),
+            extra_args: vec!["--model".to_string(), "sonnet".to_string()],
+            selected_model: Some("claude-sonnet-4".to_string()),
+            enabled: true,
+        };
+        let mut settings = AiSettings::new(vec![p1], vec![agent]);
+        settings.default_reply_model = Some(("custom-cn".to_string(), "qwen-max".to_string()));
+        settings.redaction_enabled = false;
+
+        let json = persist::to_json(&settings);
+        let loaded = persist::from_json(&json).expect("valid persisted JSON");
+        assert!(!loaded.redaction_enabled);
+        assert_eq!(
+            loaded.default_reply_model,
+            Some(("custom-cn".to_string(), "qwen-max".to_string()))
+        );
+        assert_eq!(loaded.providers.len(), 1);
+        assert_eq!(loaded.providers[0].display_name, "中文模型 \"网关\"");
+        assert_eq!(loaded.providers[0].endpoint.port, Some(11434));
+        assert_eq!(loaded.providers[0].protocol, ApiProtocol::OpenAiResponses);
+        assert!(!loaded.providers[0].enabled);
+        assert_eq!(loaded.cli_agents.len(), 1);
+        assert_eq!(loaded.cli_agents[0].extra_args, vec!["--model", "sonnet"]);
     }
 }

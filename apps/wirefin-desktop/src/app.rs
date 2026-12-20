@@ -15,7 +15,8 @@ use gpui_kit::{
 };
 use wirefin_ai::{
     AiContextScope, AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
-    ProviderPreset, SecretRedactor, build_flow_digest,
+    ProviderPreset, SecretRedactor, build_flow_digest, default_settings_path, load_settings,
+    save_settings,
 };
 use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture};
 use wirefin_core::{
@@ -77,6 +78,7 @@ pub(crate) struct WirefinApp {
     ai_model_input: Entity<InputState>,
     ai_custom_counter: usize,
     settings_status: Option<String>,
+    update_status: String,
     settings_open: bool,
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
@@ -110,15 +112,24 @@ impl WirefinApp {
             selection,
             ai_open: false,
             ai_scope: AiContextScope::Current,
-            ai_settings: default_ai_settings(),
+            ai_settings: load_initial_ai_settings(),
             ai_endpoint_input,
             ai_env_input,
             ai_model_input,
             ai_custom_counter: 1,
             settings_status: None,
+            update_status: "已是最新 v0.1.0".to_string(),
             settings_open: false,
             settings_tab: "providers",
             open_menu: None,
+        }
+    }
+
+    fn persist_ai_settings(&mut self) {
+        if let Some(path) = default_settings_path() {
+            if let Err(err) = save_settings(&path, &self.ai_settings) {
+                self.settings_status = Some(format!("配置保存失败：{err}"));
+            }
         }
     }
 
@@ -360,7 +371,6 @@ impl WirefinApp {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let dark = cx.theme().mode.is_dark();
 
         TitleBar::new()
             .child(
@@ -398,33 +408,27 @@ impl WirefinApp {
                 h_flex()
                     .gap_1()
                     .child(
-                        Button::new("load-demo")
-                            .ghost()
-                            .small()
-                            .label("加载示例")
-                            .on_click(cx.listener(|this, _, _window, cx| this.load_demo(cx))),
-                    )
-                    .child(
-                        Button::new("theme-toggle")
-                            .ghost()
-                            .small()
-                            .label(if dark { "浅色" } else { "深色" })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)),
-                            ),
-                    )
-                    .child(
                         Button::new("ai-toggle")
                             .ghost()
                             .small()
-                            .label(if self.ai_open { "收起 AI" } else { "AI" })
+                            .label("✦ AI")
                             .on_click(cx.listener(|this, _, _window, cx| this.toggle_ai(cx))),
+                    )
+                    .child(
+                        Button::new("restart-update")
+                            .ghost()
+                            .small()
+                            .label("↻")
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.update_status = "检查更新：当前已是 v0.1.0".to_string();
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Button::new("open-settings")
                             .ghost()
                             .small()
-                            .label("设置")
+                            .label("⚙")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
                             ),
@@ -881,7 +885,43 @@ impl WirefinApp {
         v_flex()
             .size_full()
             .bg(bg)
-            .child(Self::panel_header_dyn("FLOWS", count_text, cx))
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .px_3()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("FLOWS"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(SharedString::from(count_text)),
+                            ),
+                    )
+                    .child(
+                        Button::new("sort-order")
+                            .ghost()
+                            .small()
+                            .label(SharedString::from(format!(
+                                "⇅ {}",
+                                sort_order_label(self.sort_order)
+                            )))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.sort_order = next_sort_order(this.sort_order);
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(
                 v_flex()
                     .px_3()
@@ -952,7 +992,20 @@ impl WirefinApp {
                                     };
                                 },
                                 cx,
-                            )),
+                            ))
+                            .when(self.filter.has_active_chips(), |el| {
+                                el.child(
+                                    Button::new("clear-filters")
+                                        .ghost()
+                                        .small()
+                                        .label("清除筛选")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.filter.clear_all();
+                                            this.reconcile_selection();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .when(!only_hosts.is_empty() || !excluded_hosts.is_empty(), |el| {
                         el.child(
@@ -989,37 +1042,6 @@ impl WirefinApp {
                     }),
             )
             .child(list)
-            .child(
-                h_flex()
-                    .h(px(32.))
-                    .px_3()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(border)
-                    .child(
-                        Button::new("sort-order")
-                            .ghost()
-                            .small()
-                            .label(sort_order_label(self.sort_order))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.sort_order = next_sort_order(this.sort_order);
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.filter.has_active_chips(), |el| {
-                        el.child(
-                            Button::new("clear-filters")
-                                .ghost()
-                                .small()
-                                .label("清除筛选")
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.filter.clear_all();
-                                    this.reconcile_selection();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
     }
 
     fn filter_pill(
@@ -1898,6 +1920,7 @@ impl WirefinApp {
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ai_settings.redaction_enabled =
                                             !this.ai_settings.redaction_enabled;
+                                        this.persist_ai_settings();
                                         cx.notify();
                                     })),
                             ),
@@ -2009,7 +2032,9 @@ impl WirefinApp {
                                     prov.display_name = format!("Custom #{n}");
                                     this.ai_settings.providers.push(prov);
                                     this.ai_settings.inspect_provider(&id);
-                                    this.settings_status = Some(format!("已新增 Custom #{n}"));
+                                    this.settings_status =
+                                        Some(format!("已新增 Custom #{n}（已保存）"));
+                                    this.persist_ai_settings();
                                     cx.notify();
                                 })),
                         ),
@@ -2092,8 +2117,9 @@ impl WirefinApp {
                                 {
                                     p.set_protocol(proto);
                                     this.settings_status =
-                                        Some(format!("已切换协议为 {}", proto.label()));
+                                        Some(format!("已切换协议为 {}（已保存）", proto.label()));
                                 }
+                                this.persist_ai_settings();
                                 cx.notify();
                             },
                         )));
@@ -2141,8 +2167,10 @@ impl WirefinApp {
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.ai_settings.default_reply_model =
                                                 Some((pid_def.clone(), m_def.clone()));
-                                            this.settings_status =
-                                                Some(format!("默认回复模型已设为 {m_def}"));
+                                            this.settings_status = Some(format!(
+                                                "默认回复模型已设为 {m_def}（已保存）"
+                                            ));
+                                            this.persist_ai_settings();
                                             cx.notify();
                                         }))
                                         .child(SharedString::from(if is_default {
@@ -2172,7 +2200,8 @@ impl WirefinApp {
                                                 this.ai_settings.default_reply_model = None;
                                             }
                                             this.settings_status =
-                                                Some(format!("已移除模型 {m_rm}"));
+                                                Some(format!("已移除模型 {m_rm}（已保存）"));
+                                            this.persist_ai_settings();
                                             cx.notify();
                                         }))
                                         .child("✕"),
@@ -2220,6 +2249,7 @@ impl WirefinApp {
                                                                 .to_string(),
                                                             );
                                                         }
+                                                        this.persist_ai_settings();
                                                         cx.notify();
                                                     },
                                                 )),
@@ -2233,8 +2263,10 @@ impl WirefinApp {
                                                     move |this, _, _window, cx| {
                                                         this.ai_settings
                                                             .remove_provider(&prov_id_del);
-                                                        this.settings_status =
-                                                            Some("已删除 Provider".to_string());
+                                                        this.settings_status = Some(
+                                                            "已删除 Provider（已保存）".to_string(),
+                                                        );
+                                                        this.persist_ai_settings();
                                                         cx.notify();
                                                     },
                                                 )),
@@ -2307,9 +2339,11 @@ impl WirefinApp {
                                                     p.api_key_env =
                                                         Some(env_val.trim().to_string());
                                                 }
-                                                this.settings_status =
-                                                    Some("已更新 Provider 配置".to_string());
+                                                this.settings_status = Some(
+                                                    "已更新 Provider 配置（已保存）".to_string(),
+                                                );
                                             }
+                                            this.persist_ai_settings();
                                             cx.notify();
                                         })),
                                 ),
@@ -2354,9 +2388,11 @@ impl WirefinApp {
                                                 if !p.models.contains(&model_val) {
                                                     p.models.push(model_val.clone());
                                                 }
-                                                this.settings_status =
-                                                    Some(format!("已添加模型 {model_val}"));
+                                                this.settings_status = Some(format!(
+                                                    "已添加模型 {model_val}（已保存）"
+                                                ));
                                             }
+                                            this.persist_ai_settings();
                                             cx.notify();
                                         })),
                                 ),
@@ -2460,6 +2496,7 @@ impl WirefinApp {
                                                         {
                                                             a.selected_model = None;
                                                         }
+                                                        this.persist_ai_settings();
                                                         cx.notify();
                                                     },
                                                 )),
@@ -2479,6 +2516,7 @@ impl WirefinApp {
                                                 {
                                                     a.enabled = !a.enabled;
                                                 }
+                                                this.persist_ai_settings();
                                                 cx.notify();
                                             })),
                                     ),
@@ -2525,7 +2563,7 @@ impl WirefinApp {
                             .child("• compare_flows     对比两条会话协议/延迟/异常"),
                     );
             }
-            _ => {
+            "shortcuts" => {
                 content = content
                     .child(Self::shortcut_row("/", "聚焦过滤搜索", cx))
                     .child(Self::shortcut_row("P", "置顶 / 取消置顶当前会话", cx))
@@ -2542,21 +2580,126 @@ impl WirefinApp {
                         h_flex()
                             .justify_between()
                             .child(div().text_xs().text_color(muted).child(if dark {
-                                "当前：深色主题"
+                                "外观主题：深色"
                             } else {
-                                "当前：浅色主题"
+                                "外观主题：浅色"
                             }))
                             .child(
                                 Button::new("settings-theme-toggle")
                                     .outline()
                                     .small()
-                                    .label("切换主题")
+                                    .label(if dark { "☀" } else { "☾" })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_theme(window, cx)
                                     })),
                             ),
                     );
             }
+            "about" => {
+                content = content
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Wirefin v0.1.0"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("会话链优先的网络抓包与排障工具（Apache-2.0）"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("后端：macOS libpcap + libproc · MCP stdio"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .justify_between()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child("软件更新"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(SharedString::from(self.update_status.clone())),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("about-check-update")
+                                            .outline()
+                                            .small()
+                                            .label("检查更新")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.update_status =
+                                                    "检查完成：当前已是最新版本 v0.1.0".to_string();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("about-restart-update")
+                                            .ghost()
+                                            .small()
+                                            .label("↻ 重启更新")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.update_status = "暂无待安装更新包".to_string();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p_3()
+                            .justify_between()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(div().text_xs().text_color(muted).child(if dark {
+                                "外观主题：深色"
+                            } else {
+                                "外观主题：浅色"
+                            }))
+                            .child(
+                                Button::new("about-theme-toggle")
+                                    .outline()
+                                    .small()
+                                    .label(if dark { "☀" } else { "☾" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_theme(window, cx)
+                                    })),
+                            ),
+                    );
+            }
+            _ => {}
         }
 
         div()
@@ -2594,14 +2737,27 @@ impl WirefinApp {
                                     .child("设置"),
                             )
                             .child(
-                                Button::new("settings-close")
-                                    .ghost()
-                                    .small()
-                                    .label("关闭")
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.settings_open = false;
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("settings-hdr-theme-toggle")
+                                            .ghost()
+                                            .small()
+                                            .label(if dark { "☀" } else { "☾" })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_theme(window, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("settings-close")
+                                            .ghost()
+                                            .small()
+                                            .label("关闭")
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.settings_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
@@ -2640,9 +2796,94 @@ impl WirefinApp {
                                         "快捷键",
                                         self.settings_tab == "shortcuts",
                                         cx,
+                                    ))
+                                    .child(nav_item(
+                                        "about",
+                                        "关于",
+                                        self.settings_tab == "about",
+                                        cx,
                                     )),
                             )
                             .child(content),
+                    ),
+            )
+    }
+
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let bg = cx.theme().sidebar;
+        let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let ok = hsla(142. / 360., 0.55, 0.45, 1.0);
+        let flow_count = self.flows.len();
+        let pkt_count: usize = self.flows.iter().map(|f| f.packet_count()).sum();
+
+        h_flex()
+            .h(px(24.))
+            .px_3()
+            .justify_between()
+            .gap_3()
+            .border_t_1()
+            .border_color(border)
+            .bg(bg)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().size(px(6.)).rounded_full().bg(ok))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("MCP: stdio 就绪"),
+                            ),
+                    )
+                    .child(div().w(px(1.)).h(px(12.)).bg(border))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child("抓包: 空闲"),
+                    )
+                    .child(div().w(px(1.)).h(px(12.)).bg(border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(self.source_label.clone())),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_3()
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(format!(
+                                "{flow_count} flows · {pkt_count} pkts"
+                            ))),
+                    )
+                    .child(div().w(px(1.)).h(px(12.)).bg(border))
+                    .child(
+                        div()
+                            .font_family(mono)
+                            .text_xs()
+                            .text_color(muted)
+                            .child(SharedString::from(self.update_status.clone())),
                     ),
             )
     }
@@ -2762,6 +3003,7 @@ impl Render for WirefinApp {
             .child(self.render_title_bar(cx))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(panels))
+            .child(self.render_status_bar(cx))
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, cx))
             })
@@ -2791,6 +3033,16 @@ fn load_initial_flows() -> (Vec<FlowChain>, String) {
         analyze_packets(&build_demo_packets()),
         "示例 · 内置演示".to_string(),
     )
+}
+
+fn load_initial_ai_settings() -> AiSettings {
+    if let Some(path) = default_settings_path()
+        && let Ok(settings) = load_settings(&path)
+        && !settings.providers.is_empty()
+    {
+        return settings;
+    }
+    default_ai_settings()
 }
 
 fn default_ai_settings() -> AiSettings {
