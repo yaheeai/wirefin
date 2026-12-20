@@ -1842,11 +1842,12 @@ impl WirefinApp {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(2.))
+                                .gap(px(3.))
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .justify_between()
-                                        .gap_2()
+                                        .gap(px(6.))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -1858,14 +1859,75 @@ impl WirefinApp {
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
+                                                .truncate()
                                                 .font_family(mono.clone())
                                                 .text_xs()
                                                 .text_color(muted)
                                                 .child(SharedString::from(dur)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("pin-flow", fid.0))
+                                                .w(px(18.))
+                                                .h(px(18.))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(pal.surface_hover))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        this.toggle_pin(fid, cx);
+                                                    },
+                                                ))
+                                                .child({
+                                                    let pin_color =
+                                                        if pinned { pal.brand } else { muted };
+                                                    v_flex()
+                                                        .w(px(11.))
+                                                        .h(px(13.))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .w(px(7.))
+                                                                .h(px(1.5))
+                                                                .rounded(px(1.))
+                                                                .bg(pin_color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(4.5))
+                                                                .h(px(3.5))
+                                                                .when(pinned, |d| d.bg(pin_color))
+                                                                .when(!pinned, |d| {
+                                                                    d.border_1()
+                                                                        .border_color(pin_color)
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(9.))
+                                                                .h(px(1.5))
+                                                                .rounded(px(1.))
+                                                                .bg(pin_color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(1.5))
+                                                                .h(px(3.5))
+                                                                .rounded(px(0.75))
+                                                                .bg(pin_color),
+                                                        )
+                                                }),
                                         ),
                                 )
                                 .child(
                                     h_flex()
+                                        .items_center()
                                         .justify_between()
                                         .gap_2()
                                         .child(
@@ -1879,10 +1941,14 @@ impl WirefinApp {
                                         )
                                         .child(
                                             h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
                                                 .gap_1()
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .px(px(5.))
+                                                        .py(px(1.))
                                                         .rounded(px(4.))
                                                         .border_1()
                                                         .border_color(proto_bd)
@@ -1895,7 +1961,9 @@ impl WirefinApp {
                                                 .when_some(flag_text, |el, flag| {
                                                     el.child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .px(px(4.))
+                                                            .py(px(1.))
                                                             .rounded(px(3.))
                                                             .bg(hsla(0., 0.65, 0.45, 0.18))
                                                             .font_family(mono.clone())
@@ -1906,56 +1974,6 @@ impl WirefinApp {
                                                 }),
                                         ),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .id(("pin-flow", fid.0))
-                                .w(px(22.))
-                                .h(px(22.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(pal.surface_hover))
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.toggle_pin(fid, cx);
-                                }))
-                                .child({
-                                    let pin_color = if pinned { pal.brand } else { muted };
-                                    v_flex()
-                                        .w(px(12.))
-                                        .h(px(14.))
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            div().w(px(8.)).h(px(2.)).rounded(px(1.)).bg(pin_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(5.))
-                                                .h(px(4.))
-                                                .when(pinned, |d| d.bg(pin_color))
-                                                .when(!pinned, |d| {
-                                                    d.border_1().border_color(pin_color)
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(10.))
-                                                .h(px(2.))
-                                                .rounded(px(1.))
-                                                .bg(pin_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(1.5))
-                                                .h(px(4.))
-                                                .rounded(px(0.75))
-                                                .bg(pin_color),
-                                        )
-                                }),
                         ),
                 );
             }
@@ -2599,7 +2617,7 @@ impl WirefinApp {
                 };
                 let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
                 let delta_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
-                let heat_track_w: f32 = 84.0;
+                let heat_track_w: f32 = 78.0;
                 let heat_ratio = if pkt.delta_prev_ns == 0 {
                     0.0_f32
                 } else {
@@ -2651,6 +2669,7 @@ impl WirefinApp {
                         .h(px(30.))
                         .px_4()
                         .gap_3()
+                        .items_center()
                         .border_b_1()
                         .border_color(border)
                         .bg(row_bg)
@@ -2667,7 +2686,9 @@ impl WirefinApp {
                         }))
                         .child(
                             div()
-                                .w(px(42.))
+                                .w(px(54.))
+                                .flex_shrink_0()
+                                .truncate()
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(muted)
@@ -2675,7 +2696,9 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(72.))
+                                .w(px(86.))
+                                .flex_shrink_0()
+                                .truncate()
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(muted)
@@ -2684,6 +2707,7 @@ impl WirefinApp {
                         .child(
                             div()
                                 .w(px(28.))
+                                .flex_shrink_0()
                                 .flex()
                                 .justify_center()
                                 .text_xs()
@@ -2692,7 +2716,9 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(48.))
+                                .w(px(56.))
+                                .flex_shrink_0()
+                                .truncate()
                                 .font_family(mono.clone())
                                 .text_xs()
                                 .text_color(muted)
@@ -2712,6 +2738,8 @@ impl WirefinApp {
                             el.child(
                                 div()
                                     .id(("pair-jump", pid.0))
+                                    .flex_shrink_0()
+                                    .truncate()
                                     .px(px(6.))
                                     .py(px(2.))
                                     .rounded(px(4.))
@@ -2734,8 +2762,9 @@ impl WirefinApp {
                                 .items_center()
                                 .child(
                                     div()
-                                        .w(px(56.))
+                                        .w(px(62.))
                                         .flex_shrink_0()
+                                        .truncate()
                                         .font_family(mono.clone())
                                         .text_xs()
                                         .text_right()
@@ -2978,10 +3007,24 @@ impl WirefinApp {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(div().w(px(42.)).child("序号"))
-                    .child(div().w(px(72.)).child("时间"))
-                    .child(div().w(px(28.)).flex().justify_center().child("方向"))
-                    .child(div().w(px(48.)).text_right().child("长度"))
+                    .child(div().w(px(54.)).flex_shrink_0().truncate().child("序号"))
+                    .child(div().w(px(86.)).flex_shrink_0().truncate().child("时间"))
+                    .child(
+                        div()
+                            .w(px(28.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child("方向"),
+                    )
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_right()
+                            .child("长度"),
+                    )
                     .child(div().flex_1().min_w_0().child("报文摘要"))
                     .child(
                         div()
