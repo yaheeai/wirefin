@@ -139,8 +139,10 @@ pub(crate) struct WirefinApp {
 
 impl WirefinApp {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Host/端口，或 ip.addr == / tcp.port == 443"));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索 Host/端口，或 ip.addr == / tcp.port == 443")
+        });
         let ai_endpoint_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的 Endpoint 后点保存"));
         let ai_env_input =
@@ -2767,7 +2769,7 @@ impl WirefinApp {
         let in_color = hsla(152. / 360., 0.70, 0.50, 1.0);
         let pair_bg = hsla(210. / 360., 0.7, 0.5, 0.12);
         let bar_track_bg = hsla(0., 0., 0.5, 0.18);
-        let wf_col_w: f32 = 148.0;
+        let wf_col_w: f32 = 122.0;
         let max_delta_ms = (max_delta_ns as f64 / 1_000_000.0).max(10.0);
 
         let mut timeline = v_flex()
@@ -2982,7 +2984,7 @@ impl WirefinApp {
                 };
                 let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
                 let delta_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
-                let heat_track_w: f32 = 78.0;
+                let heat_track_w: f32 = 58.0;
                 let heat_ratio = if pkt.delta_prev_ns == 0 {
                     0.0_f32
                 } else {
@@ -3032,8 +3034,9 @@ impl WirefinApp {
                     h_flex()
                         .id(("pkt-row", pid.0))
                         .h(px(30.))
-                        .px_4()
-                        .gap_3()
+                        .pl_3()
+                        .pr_6()
+                        .gap_2()
                         .items_center()
                         .border_b_1()
                         .border_color(border)
@@ -3051,7 +3054,7 @@ impl WirefinApp {
                         }))
                         .child(
                             div()
-                                .w(px(54.))
+                                .w(px(48.))
                                 .flex_shrink_0()
                                 .truncate()
                                 .font_family(mono.clone())
@@ -3061,7 +3064,7 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(86.))
+                                .w(px(68.))
                                 .flex_shrink_0()
                                 .truncate()
                                 .font_family(mono.clone())
@@ -3071,7 +3074,7 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(28.))
+                                .w(px(24.))
                                 .flex_shrink_0()
                                 .flex()
                                 .justify_center()
@@ -3081,7 +3084,7 @@ impl WirefinApp {
                         )
                         .child(
                             div()
-                                .w(px(56.))
+                                .w(px(48.))
                                 .flex_shrink_0()
                                 .truncate()
                                 .font_family(mono.clone())
@@ -3127,7 +3130,7 @@ impl WirefinApp {
                                 .items_center()
                                 .child(
                                     div()
-                                        .w(px(62.))
+                                        .w(px(56.))
                                         .flex_shrink_0()
                                         .truncate()
                                         .font_family(mono.clone())
@@ -3388,8 +3391,9 @@ impl WirefinApp {
             .child(
                 h_flex()
                     .h(px(24.))
-                    .px_4()
-                    .gap_3()
+                    .pl_3()
+                    .pr_6()
+                    .gap_2()
                     .items_center()
                     .border_b_1()
                     .border_color(border)
@@ -3397,11 +3401,11 @@ impl WirefinApp {
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(div().w(px(54.)).flex_shrink_0().truncate().child("序号"))
-                    .child(div().w(px(86.)).flex_shrink_0().truncate().child("时间"))
+                    .child(div().w(px(48.)).flex_shrink_0().truncate().child("序号"))
+                    .child(div().w(px(68.)).flex_shrink_0().truncate().child("时间"))
                     .child(
                         div()
-                            .w(px(28.))
+                            .w(px(24.))
                             .flex_shrink_0()
                             .flex()
                             .justify_center()
@@ -3409,17 +3413,18 @@ impl WirefinApp {
                     )
                     .child(
                         div()
-                            .w(px(56.))
+                            .w(px(48.))
                             .flex_shrink_0()
                             .truncate()
                             .text_right()
                             .child("长度"),
                     )
-                    .child(div().flex_1().min_w_0().child("报文摘要"))
+                    .child(div().flex_1().min_w_0().truncate().child("报文摘要"))
                     .child(
                         div()
-                            .w(px(148.))
+                            .w(px(122.))
                             .flex_shrink_0()
+                            .truncate()
                             .text_right()
                             .child("间隔 Δt"),
                     ),
