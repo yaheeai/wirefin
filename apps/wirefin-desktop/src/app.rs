@@ -147,6 +147,7 @@ pub(crate) struct WirefinApp {
     export_dir: String,
     export_dir_input: Entity<InputState>,
     ai_settings_subtab: &'static str,
+    ai_editing_provider: Option<String>,
     iface_picker_open: bool,
     settings_open: bool,
     settings_tab: &'static str,
@@ -268,6 +269,7 @@ impl WirefinApp {
             export_dir: "pcapng".to_string(),
             export_dir_input,
             ai_settings_subtab: "providers",
+            ai_editing_provider: None,
             iface_picker_open: false,
             settings_open: false,
             settings_tab: "ai",
@@ -6085,114 +6087,127 @@ impl WirefinApp {
         let muted = pal.muted;
         let mono = cx.theme().mono_font_family.clone();
 
-        let nav_item =
-            |id: &'static str, label: &'static str, active: bool, cx: &mut Context<Self>| {
-                div()
-                    .id(SharedString::from(format!("settings-nav-{id}")))
-                    .h(px(36.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded(tokens::RADIUS_CONTROL)
-                    .cursor_pointer()
-                    .text_size(tokens::TEXT_BODY)
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .bg(if active { active_bg } else { sidebar })
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.settings_tab = id;
-                        cx.notify();
-                    }))
-                    .child(label)
-            };
+        let nav_item = |id: &'static str,
+                        icon: &'static str,
+                        label: &'static str,
+                        active: bool,
+                        cx: &mut Context<Self>| {
+            h_flex()
+                .id(SharedString::from(format!("settings-nav-{id}")))
+                .w_full()
+                .h(px(34.))
+                .px_3()
+                .gap(px(9.))
+                .items_center()
+                .rounded(tokens::RADIUS_CONTROL)
+                .cursor_pointer()
+                .text_size(tokens::TEXT_BODY)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { pal.fg } else { pal.muted })
+                .bg(if active { active_bg } else { sidebar })
+                .when(!active, |el| {
+                    el.hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
+                })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.settings_tab = id;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(if active { pal.primary } else { pal.muted })
+                        .child(icon),
+                )
+                .child(label)
+        };
 
         let mut content = v_flex()
             .id("settings-content-scroll")
             .flex_1()
+            .h_full()
             .min_w_0()
             .min_h_0()
+            .justify_start()
+            .items_stretch()
             .overflow_y_scroll()
-            .p_6()
-            .gap_4()
+            .px_8()
+            .py_6()
+            .gap_5()
             .text_size(tokens::TEXT_BODY);
 
         match self.settings_tab {
             "ai" => {
                 let is_prov = self.ai_settings_subtab == "providers";
-                content =
-                    content.child(
+                // Motty-style page header + underline sub-tabs
+                content = content
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.fg)
+                            .child(crate::i18n::tr("AI 模型配置")),
+                    )
+                    .child(
                         h_flex()
-                            .justify_between()
-                            .items_center()
+                            .w_full()
+                            .gap_5()
+                            .border_b_1()
+                            .border_color(border)
                             .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(tokens::TEXT_SECTION)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.fg)
-                                            .child(crate::i18n::tr("AI 模型配置")),
-                                    )
-
+                                div()
+                                    .id("ai-subtab-providers")
+                                    .pb(px(9.))
+                                    .cursor_pointer()
+                                    .text_size(tokens::TEXT_BODY)
+                                    .font_weight(if is_prov {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_prov { pal.fg } else { muted })
+                                    .border_b_2()
+                                    .border_color(if is_prov {
+                                        pal.fg
+                                    } else {
+                                        hsla(0., 0., 0., 0.)
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ai_settings_subtab = "providers";
+                                        cx.notify();
+                                    }))
+                                    .child(crate::i18n::tr("服务商与模型")),
                             )
                             .child(
-                                h_flex()
-                                    .p(px(2.))
-                                    .gap(px(2.))
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(sidebar)
-                                    .child(
-                                        div()
-                                            .id("ai-subtab-providers")
-                                            .h(px(24.))
-                                            .px(px(10.))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(4.))
-                                            .cursor_pointer()
-                                            .text_size(tokens::TEXT_BODY)
-                                            .font_weight(if is_prov {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .bg(if is_prov { active_bg } else { sidebar })
-                                            .text_color(if is_prov { pal.fg } else { muted })
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.ai_settings_subtab = "providers";
-                                                cx.notify();
-                                            }))
-                                            .child(crate::i18n::tr("HTTP 模型")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("ai-subtab-cli")
-                                            .h(px(24.))
-                                            .px(px(10.))
-                                            .flex()
-                                            .items_center()
-                                            .rounded(px(4.))
-                                            .cursor_pointer()
-                                            .text_size(tokens::TEXT_BODY)
-                                            .font_weight(if !is_prov {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .bg(if !is_prov { active_bg } else { sidebar })
-                                            .text_color(if !is_prov { pal.fg } else { muted })
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.ai_settings_subtab = "cli";
-                                                cx.notify();
-                                            }))
-                                            .child("Agent CLI"),
-                                    ),
+                                div()
+                                    .id("ai-subtab-cli")
+                                    .pb(px(9.))
+                                    .cursor_pointer()
+                                    .text_size(tokens::TEXT_BODY)
+                                    .font_weight(if !is_prov {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if !is_prov { pal.fg } else { muted })
+                                    .border_b_2()
+                                    .border_color(if !is_prov {
+                                        pal.fg
+                                    } else {
+                                        hsla(0., 0., 0., 0.)
+                                    })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.ai_settings_subtab = "cli";
+                                        cx.notify();
+                                    }))
+                                    .child("Agent CLI"),
                             ),
                     );
 
@@ -6201,17 +6216,465 @@ impl WirefinApp {
                         .ai_settings
                         .resolved_selected_provider_id()
                         .map(str::to_string);
-                    let mut master = v_flex().w(px(184.)).flex_shrink_0().gap_1();
-                    master = master.child(
+
+                    // Section 1: 默认回答模型 (Motty card)
+                    let default_model_label: String =
+                        if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
+                            let pname = self
+                                .ai_settings
+                                .providers
+                                .iter()
+                                .find(|p| &p.id == pid)
+                                .map(|p| p.display_name.as_str())
+                                .unwrap_or(pid.as_str());
+                            format!("{model}  ·  {pname}")
+                        } else if let Some(p) =
+                            self.ai_settings.providers.iter().find(|p| p.enabled)
+                        {
+                            let m = p
+                                .models
+                                .first()
+                                .map(String::as_str)
+                                .unwrap_or(crate::i18n::tr("未配置模型"));
+                            format!("{m}  ·  {}", p.display_name)
+                        } else {
+                            crate::i18n::tr("未选择默认模型").to_string()
+                        };
+
+                    content = content.child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(tokens::TEXT_CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(crate::i18n::tr("默认回答模型")),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py(px(14.))
+                                    .gap_4()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(card_bg)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::TEXT_BODY)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child(crate::i18n::tr("新对话默认使用的模型")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::TEXT_CAPTION)
+                                                    .text_color(muted)
+                                                    .child(crate::i18n::tr(
+                                                        "下方可同时启用多个服务商，点击模型右侧按钮可切换默认模型。",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .max_w(px(260.))
+                                            .px_3()
+                                            .py(px(6.))
+                                            .rounded(tokens::RADIUS_CONTROL)
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(sidebar)
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::TEXT_CAPTION)
+                                            .text_color(pal.fg)
+                                            .truncate()
+                                            .child(SharedString::from(default_model_label)),
+                                    ),
+                            ),
+                    );
+
+                    // Section 2: 服务商 (Motty single-column stacked card with inline edit & toggle)
+                    let prov_count = self.ai_settings.providers.len();
+                    let mut providers_card = v_flex()
+                        .w_full()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(card_bg)
+                        .overflow_hidden();
+
+                    for (pi, prov) in self.ai_settings.providers.iter().enumerate() {
+                        let pid = prov.id.clone();
+                        let pid_edit = prov.id.clone();
+                        let pid_toggle = prov.id.clone();
+                        let pid_del = prov.id.clone();
+                        let is_sel = resolved_id.as_deref() == Some(prov.id.as_str());
+                        let is_editing = self.ai_editing_provider.as_deref() == Some(prov.id.as_str());
+                        let prov_enabled = prov.enabled;
+                        let ep_display = prov.endpoint.format_endpoint();
+                        let key_display = prov
+                            .api_key_env
+                            .as_deref()
+                            .unwrap_or(crate::i18n::tr("无需 API Key"));
+                        let meta_line = format!(
+                            "{}  ·  {}  ·  {}",
+                            prov.protocol.label(),
+                            ep_display,
+                            key_display
+                        );
+
+                        providers_card = providers_card.child(
+                            h_flex()
+                                .id(SharedString::from(format!("prov-item-{}", prov.id)))
+                                .w_full()
+                                .px_4()
+                                .py(px(12.))
+                                .gap_3()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(border)
+                                .bg(if is_sel { active_bg } else { card_bg })
+                                .cursor_pointer()
+                                .when(!is_sel, |el| {
+                                    el.hover(move |s| s.bg(pal.surface_hover))
+                                })
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.ai_settings.inspect_provider(&pid);
+                                    this.settings_status = None;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(3.))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::TEXT_BODY)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if prov_enabled {
+                                                            pal.fg
+                                                        } else {
+                                                            muted
+                                                        })
+                                                        .child(SharedString::from(
+                                                            prov.display_name.clone(),
+                                                        )),
+                                                )
+                                                .when(is_sel, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(tokens::RADIUS_BADGE)
+                                                            .bg(pal.surface_selected)
+                                                            .text_size(px(11.))
+                                                            .text_color(pal.primary)
+                                                            .child(crate::i18n::tr("当前选中")),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::TEXT_CAPTION)
+                                                .text_color(muted)
+                                                .truncate()
+                                                .child(SharedString::from(meta_line)),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Button::new(("prov-edit", pi))
+                                                .outline()
+                                                .small()
+                                                .label(if is_editing {
+                                                    crate::i18n::tr("收起")
+                                                } else {
+                                                    crate::i18n::tr("配置")
+                                                })
+                                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.ai_settings.inspect_provider(&pid_edit);
+                                                    if this.ai_editing_provider.as_deref()
+                                                        == Some(pid_edit.as_str())
+                                                    {
+                                                        this.ai_editing_provider = None;
+                                                    } else {
+                                                        this.ai_editing_provider =
+                                                            Some(pid_edit.clone());
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .when(prov_count > 1, |el| {
+                                            el.child(
+                                                Button::new(("prov-del", pi))
+                                                    .ghost()
+                                                    .small()
+                                                    .label(crate::i18n::tr("删除"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.ai_settings
+                                                                .remove_provider(&pid_del);
+                                                            if this.ai_editing_provider.as_deref()
+                                                                == Some(pid_del.as_str())
+                                                            {
+                                                                this.ai_editing_provider = None;
+                                                            }
+                                                            this.settings_status = Some(
+                                                                crate::i18n::tr("已删除服务商（已保存）")
+                                                                    .to_string(),
+                                                            );
+                                                            this.persist_ai_settings();
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        })
+                                        // Motty-style pill toggle switch
+                                        .child(
+                                            div()
+                                                .id(("prov-switch", pi))
+                                                .w(px(36.))
+                                                .h(px(20.))
+                                                .px(px(2.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_start()
+                                                .when(prov_enabled, |el| el.justify_end())
+                                                .rounded(px(10.))
+                                                .bg(if prov_enabled {
+                                                    pal.green
+                                                } else {
+                                                    pal.border_strong
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(p) = this
+                                                            .ai_settings
+                                                            .providers
+                                                            .iter_mut()
+                                                            .find(|x| x.id == pid_toggle)
+                                                        {
+                                                            p.enabled = !p.enabled;
+                                                            this.settings_status = Some(
+                                                                if p.enabled {
+                                                                    crate::i18n::tr(
+                                                                        "已启用服务商（已保存）",
+                                                                    )
+                                                                } else {
+                                                                    crate::i18n::tr(
+                                                                        "已禁用服务商（已保存）",
+                                                                    )
+                                                                }
+                                                                .to_string(),
+                                                            );
+                                                        }
+                                                        this.persist_ai_settings();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(16.))
+                                                        .h(px(16.))
+                                                        .rounded(px(8.))
+                                                        .bg(hsla(0., 0., 1., 1.))
+                                                        .shadow_xs(),
+                                                ),
+                                        ),
+                                ),
+                        );
+
+                        // Inline collapsible editor drawer (Motty edit mode)
+                        if is_editing {
+                            let supported = prov.preset.supported_protocols();
+                            let mut proto_row = h_flex().flex_wrap().gap_1();
+                            for (pidx, &proto) in supported.iter().enumerate() {
+                                let pid_p = prov.id.clone();
+                                let active_proto = prov.protocol == proto;
+                                let mut btn = Button::new(("proto-opt", pidx))
+                                    .small()
+                                    .label(proto.label());
+                                btn = if active_proto {
+                                    btn.outline()
+                                } else {
+                                    btn.ghost()
+                                };
+                                proto_row = proto_row.child(btn.on_click(cx.listener(
+                                    move |this, _, _window, cx| {
+                                        if let Some(p) = this
+                                            .ai_settings
+                                            .providers
+                                            .iter_mut()
+                                            .find(|x| x.id == pid_p)
+                                        {
+                                            p.set_protocol(proto);
+                                            this.settings_status = Some(format!(
+                                                "已切换协议为 {}（已保存）",
+                                                proto.label()
+                                            ));
+                                        }
+                                        this.persist_ai_settings();
+                                        cx.notify();
+                                    },
+                                )));
+                            }
+
+                            let prov_id_save = prov.id.clone();
+                            providers_card = providers_card.child(
+                                v_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py_3()
+                                    .gap_3()
+                                    .bg(sidebar)
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(tokens::TEXT_CAPTION)
+                                                    .text_color(muted)
+                                                    .child(crate::i18n::tr("API 协议")),
+                                            )
+                                            .child(proto_row),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::TEXT_CAPTION)
+                                                    .text_color(muted)
+                                                    .child("Endpoint"),
+                                            )
+                                            .child(Input::new(&self.ai_endpoint_input)),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_end()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_size(tokens::TEXT_CAPTION)
+                                                            .text_color(muted)
+                                                            .child(crate::i18n::tr("凭证环境变量")),
+                                                    )
+                                                    .child(Input::new(&self.ai_env_input)),
+                                            )
+                                            .child(
+                                                Button::new("prov-save-fields")
+                                                    .outline()
+                                                    .label(crate::i18n::tr("保存修改"))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            let ep_val = this
+                                                                .ai_endpoint_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let env_val = this
+                                                                .ai_env_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            if let Some(p) = this
+                                                                .ai_settings
+                                                                .providers
+                                                                .iter_mut()
+                                                                .find(|x| x.id == prov_id_save)
+                                                            {
+                                                                if !ep_val.trim().is_empty() {
+                                                                    if let Some(parsed) =
+                                                                        EndpointSpec::parse_endpoint(
+                                                                            &ep_val,
+                                                                        )
+                                                                    {
+                                                                        p.endpoint = parsed;
+                                                                    } else {
+                                                                        this.settings_status = Some(
+                                                                            crate::i18n::tr(
+                                                                                "Endpoint 格式无效，请填写 host/path",
+                                                                            )
+                                                                            .to_string(),
+                                                                        );
+                                                                        cx.notify();
+                                                                        return;
+                                                                    }
+                                                                }
+                                                                if !env_val.trim().is_empty() {
+                                                                    p.api_key_env = Some(
+                                                                        env_val.trim().to_string(),
+                                                                    );
+                                                                }
+                                                                this.settings_status = Some(
+                                                                    crate::i18n::tr(
+                                                                        "已更新服务商配置（已保存）",
+                                                                    )
+                                                                    .to_string(),
+                                                                );
+                                                            }
+                                                            this.persist_ai_settings();
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            );
+                        }
+                    }
+
+                    // Providers card footer: right-aligned "+ 添加服务商"
+                    providers_card = providers_card.child(
                         h_flex()
-                            .justify_between()
-                            .mb_1()
-                            .child(div().text_size(tokens::TEXT_BODY).text_color(muted).child("Providers"))
+                            .w_full()
+                            .px_4()
+                            .py(px(10.))
+                            .justify_end()
                             .child(
                                 Button::new("prov-add-custom")
                                     .outline()
                                     .small()
-                                    .label(crate::i18n::tr("+ 新增"))
+                                    .label(crate::i18n::tr("+ 添加服务商"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         let n = this.ai_custom_counter;
                                         this.ai_custom_counter += 1;
@@ -6224,410 +6687,287 @@ impl WirefinApp {
                                         prov.display_name = format!("Custom #{n}");
                                         this.ai_settings.providers.push(prov);
                                         this.ai_settings.inspect_provider(&id);
-                                        this.settings_status =
-                                            Some(crate::tr_fmt!("已新增 Custom #{n}（已保存）", "Added Custom #{n} (saved)"));
+                                        this.ai_editing_provider = Some(id);
+                                        this.settings_status = Some(crate::tr_fmt!(
+                                            "已新增 Custom #{n}（已保存）",
+                                            "Added Custom #{n} (saved)"
+                                        ));
                                         this.persist_ai_settings();
                                         cx.notify();
                                     })),
                             ),
                     );
-                    for prov in &self.ai_settings.providers {
-                        let pid = prov.id.clone();
-                        let is_sel = resolved_id.as_deref() == Some(prov.id.as_str());
-                        let state_tag = if prov.enabled { "" } else { crate::i18n::tr("（禁用）") };
-                        master = master.child(
-                            div()
-                                .id(SharedString::from(format!("prov-item-{}", prov.id)))
-                                .px(px(10.))
-                                .py(px(7.))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(if is_sel {
-                                    hsla(210. / 360., 0.75, 0.55, 0.7)
-                                } else {
-                                    border
-                                })
-                                .bg(if is_sel { active_bg } else { card_bg })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.ai_settings.inspect_provider(&pid);
-                                    this.settings_status = None;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(tokens::TEXT_BODY)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if prov.enabled {
-                                            cx.theme().foreground
-                                        } else {
-                                            muted
-                                        })
-                                        .child(SharedString::from(format!(
-                                            "{}{}",
-                                            prov.display_name, state_tag
-                                        ))),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(tokens::TEXT_BODY)
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(prov.protocol.label()),
-                                ),
-                        );
-                    }
 
-                    let mut detail = v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .p_3()
-                        .gap_2()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(card_bg);
+                    content = content.child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(tokens::TEXT_CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(crate::i18n::tr("服务商")),
+                            )
+                            .child(providers_card),
+                    );
 
+                    // Section 3: 模型 (Motty stacked model list card for selected provider)
                     if let Some(sel_id) = resolved_id.as_deref()
                         && let Some(prov) =
                             self.ai_settings.providers.iter().find(|p| p.id == sel_id)
                     {
-                        let supported = prov.preset.supported_protocols();
-                        let mut proto_row = h_flex().flex_wrap().gap_1();
-                        for (idx, &proto) in supported.iter().enumerate() {
-                            let pid = prov.id.clone();
-                            let active_proto = prov.protocol == proto;
-                            let mut btn =
-                                Button::new(("proto-opt", idx)).small().label(proto.label());
-                            btn = if active_proto {
-                                btn.outline()
-                            } else {
-                                btn.ghost()
-                            };
-                            proto_row = proto_row.child(btn.on_click(cx.listener(
-                                move |this, _, _window, cx| {
-                                    if let Some(p) =
-                                        this.ai_settings.providers.iter_mut().find(|x| x.id == pid)
-                                    {
-                                        p.set_protocol(proto);
-                                        this.settings_status = Some(format!(
-                                            "已切换协议为 {}（已保存）",
-                                            proto.label()
-                                        ));
-                                    }
-                                    this.persist_ai_settings();
-                                    cx.notify();
-                                },
-                            )));
-                        }
-
-                        let endpoint_text = prov.endpoint.format_endpoint();
-                        let env_key = prov
-                            .api_key_env
-                            .as_deref()
-                            .unwrap_or(crate::i18n::tr("无需 API Key（本地）"));
-                        let prov_id_actions = prov.id.clone();
-                        let prov_id_del = prov.id.clone();
-                        let prov_id_save = prov.id.clone();
                         let prov_id_add_model = prov.id.clone();
-                        let prov_enabled = prov.enabled;
-
-                        let mut model_pills = h_flex().flex_wrap().gap_1();
-                        for (mi, model) in prov.models.iter().enumerate() {
-                            let is_default = self.ai_settings.default_reply_model.as_ref()
-                                == Some(&(prov.id.clone(), model.clone()));
-                            let pid_def = prov.id.clone();
-                            let m_def = model.clone();
-                            let pid_rm = prov.id.clone();
-                            let m_rm = model.clone();
-                            model_pills = model_pills.child(
-                                h_flex()
-                                    .gap_1()
-                                    .items_center()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(if is_default {
-                                        hsla(42. / 360., 0.85, 0.55, 0.9)
-                                    } else {
-                                        border
-                                    })
-                                    .bg(if is_default { active_bg } else { sidebar })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("model-def-{mi}")))
-                                            .cursor_pointer()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::TEXT_BODY)
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                this.ai_settings.default_reply_model =
-                                                    Some((pid_def.clone(), m_def.clone()));
-                                                this.settings_status = Some(format!(
-                                                    "默认回复模型已设为 {m_def}（已保存）"
-                                                ));
-                                                this.persist_ai_settings();
-                                                cx.notify();
-                                            }))
-                                            .child(SharedString::from(if is_default {
-                                                format!("★ {model}")
-                                            } else {
-                                                model.clone()
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("model-rm-{mi}")))
-                                            .cursor_pointer()
-                                            .text_size(tokens::TEXT_BODY)
-                                            .text_color(muted)
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                if let Some(p) = this
-                                                    .ai_settings
-                                                    .providers
-                                                    .iter_mut()
-                                                    .find(|x| x.id == pid_rm)
-                                                {
-                                                    p.models.retain(|m| m != &m_rm);
-                                                }
-                                                if this.ai_settings.default_reply_model.as_ref()
-                                                    == Some(&(pid_rm.clone(), m_rm.clone()))
-                                                {
-                                                    this.ai_settings.default_reply_model = None;
-                                                }
-                                                this.settings_status =
-                                                    Some(crate::tr_fmt!("已移除模型 {m_rm}（已保存）", "Removed model {m_rm} (saved)"));
-                                                this.persist_ai_settings();
-                                                cx.notify();
-                                            }))
-                                            .child("✕"),
-                                    ),
-                            );
-                        }
-
-                        detail = detail
+                        let model_count = prov.models.len();
+                        let mut models_card = v_flex()
+                            .w_full()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .overflow_hidden()
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py(px(12.))
+                                    .items_center()
                                     .justify_between()
+                                    .border_b_1()
+                                    .border_color(border)
                                     .child(
-                                        div()
-                                            .text_size(tokens::TEXT_SECTION)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(SharedString::from(prov.display_name.clone())),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
+                                        v_flex()
+                                            .gap(px(2.))
                                             .child(
-                                                Button::new("prov-toggle-enabled")
-                                                    .ghost()
-                                                    .small()
-                                                    .label(if prov_enabled {
-                                                        crate::i18n::tr("禁用")
-                                                    } else {
-                                                        crate::i18n::tr("启用")
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _window, cx| {
-                                                            if let Some(p) = this
-                                                                .ai_settings
-                                                                .providers
-                                                                .iter_mut()
-                                                                .find(|x| x.id == prov_id_actions)
-                                                            {
-                                                                p.enabled = !p.enabled;
-                                                                this.settings_status = Some(
-                                                                    if p.enabled {
-                                                                        crate::i18n::tr("已启用该 Provider")
-                                                                    } else {
-                                                                        crate::i18n::tr("已禁用该 Provider")
-                                                                    }
-                                                                    .to_string(),
-                                                                );
-                                                            }
-                                                            this.persist_ai_settings();
-                                                            cx.notify();
-                                                        },
-                                                    )),
+                                                div()
+                                                    .text_size(tokens::TEXT_BODY)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child(SharedString::from(crate::tr_fmt!(
+                                                        "{} 的模型",
+                                                        "{} Models",
+                                                        prov.display_name
+                                                    ))),
                                             )
                                             .child(
-                                                Button::new("prov-delete")
-                                                    .ghost()
-                                                    .small()
-                                                    .label(crate::i18n::tr("删除"))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _window, cx| {
-                                                            this.ai_settings
-                                                                .remove_provider(&prov_id_del);
-                                                            this.settings_status = Some(
-                                                                crate::i18n::tr("已删除 Provider（已保存）").to_string(),
-                                                            );
-                                                            this.persist_ai_settings();
-                                                            cx.notify();
-                                                        },
-                                                    )),
+                                                div()
+                                                    .text_size(tokens::TEXT_CAPTION)
+                                                    .text_color(muted)
+                                                    .child(SharedString::from(crate::tr_fmt!(
+                                                        "共 {model_count} 个模型",
+                                                        "{model_count} models"
+                                                    ))),
                                             ),
                                     ),
-                            )
-                            .child(div().text_size(tokens::TEXT_BODY).text_color(muted).child(crate::i18n::tr("API 协议")))
-                            .child(proto_row)
-                            .child(div().h(px(1.)).w_full().bg(border))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_3()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().flex_shrink_0().text_size(tokens::TEXT_BODY).text_color(muted).child("Endpoint"))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_right()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::TEXT_CAPTION)
-                                            .text_color(muted)
-                                            .truncate()
-                                            .child(SharedString::from(endpoint_text)),
-                                    ),
-                            )
-                            .child(Input::new(&self.ai_endpoint_input))
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_3()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().flex_shrink_0().text_size(tokens::TEXT_BODY).text_color(muted).child(crate::i18n::tr("凭证环境变量")))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_right()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::TEXT_CAPTION)
-                                            .text_color(muted)
-                                            .truncate()
-                                            .child(SharedString::from(env_key.to_string())),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().flex_1().child(Input::new(&self.ai_env_input).small()))
-                                    .child(
-                                        Button::new("prov-save-fields")
-                                            .outline()
-                                            .small()
-                                            .label(crate::i18n::tr("保存修改"))
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                let ep_val =
-                                                    this.ai_endpoint_input.read(cx).value().to_string();
-                                                let env_val =
-                                                    this.ai_env_input.read(cx).value().to_string();
-                                                if let Some(p) = this
-                                                    .ai_settings
-                                                    .providers
-                                                    .iter_mut()
-                                                    .find(|x| x.id == prov_id_save)
-                                                {
-                                                    if !ep_val.trim().is_empty() {
-                                                        if let Some(parsed) =
-                                                            EndpointSpec::parse_endpoint(&ep_val)
-                                                        {
-                                                            p.endpoint = parsed;
-                                                        } else {
-                                                            this.settings_status = Some(
-                                                                crate::i18n::tr("Endpoint 格式无效，请填写 host/path")
-                                                                    .to_string(),
-                                                            );
-                                                            cx.notify();
-                                                            return;
-                                                        }
-                                                    }
-                                                    if !env_val.trim().is_empty() {
-                                                        p.api_key_env =
-                                                            Some(env_val.trim().to_string());
-                                                    }
-                                                    this.settings_status = Some(
-                                                        crate::i18n::tr("已更新 Provider 配置（已保存）").to_string(),
-                                                    );
-                                                }
-                                                this.persist_ai_settings();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(div().h(px(1.)).w_full().bg(border))
-                            .child(
+                            );
+
+                        if prov.models.is_empty() {
+                            models_card = models_card.child(
                                 div()
-                                    .text_size(tokens::TEXT_BODY)
+                                    .px_4()
+                                    .py_4()
+                                    .border_b_1()
+                                    .border_color(border)
+                                    .text_size(tokens::TEXT_CAPTION)
                                     .text_color(muted)
-                                    .child(crate::i18n::tr("已配置模型（点击设默认 ★，点 ✕ 移除）")),
-                            )
-                            .child(model_pills)
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Input::new(&self.ai_model_input).small()),
-                                    )
-                                    .child(
-                                        Button::new("prov-add-model")
-                                            .outline()
-                                            .small()
-                                            .label(crate::i18n::tr("添加模型"))
-                                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                                let model_val = this
-                                                    .ai_model_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                if model_val.is_empty() {
-                                                    return;
-                                                }
-                                                if let Some(p) = this
-                                                    .ai_settings
-                                                    .providers
-                                                    .iter_mut()
-                                                    .find(|x| x.id == prov_id_add_model)
-                                                {
-                                                    if !p.models.contains(&model_val) {
-                                                        p.models.push(model_val.clone());
-                                                    }
-                                                    this.settings_status = Some(format!(
-                                                        "已添加模型 {model_val}（已保存）"
-                                                    ));
-                                                }
-                                                this.persist_ai_settings();
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .when_some(self.settings_status.clone(), |el, msg| {
-                                el.child(
+                                    .child(crate::i18n::tr("暂无已配置模型，请在下方输入模型 ID 添加。")),
+                            );
+                        } else {
+                            for (mi, model) in prov.models.iter().enumerate() {
+                                let is_default = self.ai_settings.default_reply_model.as_ref()
+                                    == Some(&(prov.id.clone(), model.clone()));
+                                let pid_def = prov.id.clone();
+                                let m_def = model.clone();
+                                let pid_rm = prov.id.clone();
+                                let m_rm = model.clone();
+
+                                models_card = models_card.child(
+                                    h_flex()
+                                        .w_full()
+                                        .px_4()
+                                        .py(px(10.))
+                                        .gap_3()
+                                        .items_center()
+                                        .justify_between()
+                                        .border_b_1()
+                                        .border_color(border)
+                                        .child(
+                                            h_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .font_family(mono.clone())
+                                                        .text_size(tokens::TEXT_BODY)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.fg)
+                                                        .truncate()
+                                                        .child(SharedString::from(model.clone())),
+                                                )
+                                                .when(is_default, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(tokens::RADIUS_BADGE)
+                                                            .bg(pal.green_bg)
+                                                            .text_size(px(11.))
+                                                            .text_color(pal.green)
+                                                            .child(crate::i18n::tr("默认")),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new(("model-def", mi))
+                                                        .small()
+                                                        .when(is_default, |b| b.outline())
+                                                        .when(!is_default, |b| b.ghost())
+                                                        .label(if is_default {
+                                                            crate::i18n::tr("✓ 已默认")
+                                                        } else {
+                                                            crate::i18n::tr("设为默认")
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _window, cx| {
+                                                                this.ai_settings
+                                                                    .default_reply_model = Some((
+                                                                    pid_def.clone(),
+                                                                    m_def.clone(),
+                                                                ));
+                                                                this.settings_status = Some(
+                                                                    format!(
+                                                                        "默认模型已设为 {m_def}（已保存）"
+                                                                    ),
+                                                                );
+                                                                this.persist_ai_settings();
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new(("model-rm", mi))
+                                                        .ghost()
+                                                        .small()
+                                                        .label(crate::i18n::tr("移除"))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _window, cx| {
+                                                                if let Some(p) = this
+                                                                    .ai_settings
+                                                                    .providers
+                                                                    .iter_mut()
+                                                                    .find(|x| x.id == pid_rm)
+                                                                {
+                                                                    p.models
+                                                                        .retain(|m| m != &m_rm);
+                                                                }
+                                                                if this
+                                                                    .ai_settings
+                                                                    .default_reply_model
+                                                                    .as_ref()
+                                                                    == Some(&(
+                                                                        pid_rm.clone(),
+                                                                        m_rm.clone(),
+                                                                    ))
+                                                                {
+                                                                    this.ai_settings
+                                                                        .default_reply_model = None;
+                                                                }
+                                                                this.settings_status = Some(
+                                                                    format!(
+                                                                        "已移除模型 {m_rm}（已保存）"
+                                                                    ),
+                                                                );
+                                                                this.persist_ai_settings();
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                );
+                            }
+                        }
+
+                        // Bottom Add-Model row (Motty style)
+                        models_card = models_card.child(
+                            h_flex()
+                                .w_full()
+                                .px_4()
+                                .py(px(10.))
+                                .gap_2()
+                                .items_center()
+                                .child(
                                     div()
-                                        .text_size(tokens::TEXT_BODY)
-                                        .text_color(hsla(142. / 360., 0.55, 0.52, 1.0))
-                                        .child(SharedString::from(msg)),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.ai_model_input)),
                                 )
-                            });
-                    } else {
-                        detail = detail.child(
-                            div()
-                                .text_size(tokens::TEXT_BODY)
-                                .text_color(muted)
-                                .child(crate::i18n::tr("暂无 Provider，点击左侧「+ 新增」创建。")),
+                                .child(
+                                    Button::new("prov-add-model")
+                                        .outline()
+                                        .label(crate::i18n::tr("添加模型"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let model_val = this
+                                                .ai_model_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_string();
+                                            if model_val.is_empty() {
+                                                return;
+                                            }
+                                            if let Some(p) = this
+                                                .ai_settings
+                                                .providers
+                                                .iter_mut()
+                                                .find(|x| x.id == prov_id_add_model)
+                                            {
+                                                if !p.models.contains(&model_val) {
+                                                    p.models.push(model_val.clone());
+                                                }
+                                                this.settings_status = Some(format!(
+                                                    "已添加模型 {model_val}（已保存）"
+                                                ));
+                                            }
+                                            this.ai_model_input.update(cx, |inp, cx| {
+                                                inp.set_value("", window, cx);
+                                            });
+                                            this.persist_ai_settings();
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+
+                        content = content.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(tokens::TEXT_CAPTION)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(muted)
+                                        .child(crate::i18n::tr("模型")),
+                                )
+                                .child(models_card),
                         );
                     }
 
-                    content =
-                        content.child(h_flex().gap_3().items_start().child(master).child(detail));
+                    if let Some(ref msg) = self.settings_status {
+                        content = content.child(
+                            div()
+                                .text_size(tokens::TEXT_CAPTION)
+                                .text_color(pal.green)
+                                .child(SharedString::from(msg.clone())),
+                        );
+                    }
                 } else {
                     content = content.child(
                         div()
@@ -7229,54 +7569,64 @@ impl WirefinApp {
                         h_flex()
                             .flex_1()
                             .min_h_0()
+                            .items_start()
                             .child(
                                 v_flex()
                                     .w(tokens::SETTINGS_SIDEBAR_W)
                                     .h_full()
                                     .p_3()
-                                    .gap_1()
+                                    .gap(px(4.))
                                     .rounded_bl(tokens::RADIUS_MODAL)
                                     .border_r_1()
                                     .border_color(pal.border)
                                     .bg(pal.shell)
                                     .child(nav_item(
-                                        "ai",
-                                        self.t("settings.tab.ai"),
-                                        self.settings_tab == "ai",
-                                        cx,
-                                    ))
-                                    .child(nav_item(
                                         "view",
+                                        "◐",
                                         self.t("settings.tab.view"),
                                         self.settings_tab == "view",
                                         cx,
                                     ))
                                     .child(nav_item(
-                                        "mcp",
-                                        self.t("settings.tab.mcp"),
-                                        self.settings_tab == "mcp",
-                                        cx,
-                                    ))
-                                    .child(nav_item(
-                                        "shortcuts",
-                                        self.t("settings.tab.shortcuts"),
-                                        self.settings_tab == "shortcuts",
-                                        cx,
-                                    ))
-                                    .child(nav_item(
                                         "language",
+                                        "文",
                                         self.t("settings.tab.language"),
                                         self.settings_tab == "language",
                                         cx,
                                     ))
                                     .child(nav_item(
+                                        "shortcuts",
+                                        "⌘",
+                                        self.t("settings.tab.shortcuts"),
+                                        self.settings_tab == "shortcuts",
+                                        cx,
+                                    ))
+                                    .child(div().h(px(1.)).w_full().my_2().bg(pal.border))
+                                    .child(nav_item(
+                                        "ai",
+                                        "✦",
+                                        self.t("settings.tab.ai"),
+                                        self.settings_tab == "ai",
+                                        cx,
+                                    ))
+                                    .child(nav_item(
+                                        "mcp",
+                                        "⚡",
+                                        self.t("settings.tab.mcp"),
+                                        self.settings_tab == "mcp",
+                                        cx,
+                                    ))
+                                    .child(div().h(px(1.)).w_full().my_2().bg(pal.border))
+                                    .child(nav_item(
                                         "export",
+                                        "↗",
                                         self.t("settings.tab.export"),
                                         self.settings_tab == "export",
                                         cx,
                                     ))
                                     .child(nav_item(
                                         "update",
+                                        "↻",
                                         self.t("settings.tab.update"),
                                         self.settings_tab == "update",
                                         cx,
