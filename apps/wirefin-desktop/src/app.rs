@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -21,7 +23,8 @@ use wirefin_ai::{
 };
 use wirefin_analyzer::{analyze_packets, build_demo_packets, read_capture, write_pcapng};
 use wirefin_capture::{
-    InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
+    CaptureConfig, DEFAULT_MAX_BATCH_SIZE, InterfaceInfo, PacketSource, PermissionState,
+    check_capture_permission, default_interfaces,
 };
 use wirefin_core::{
     AppProto, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange, LayerLevel,
@@ -92,6 +95,11 @@ pub(crate) struct WirefinApp {
     capture_perm: PermissionState,
     capture_ifaces: Vec<InterfaceInfo>,
     selected_iface: String,
+    capture_running: bool,
+    capture_stop: Arc<AtomicBool>,
+    capture_packets: Arc<Mutex<Vec<RawPacket>>>,
+    capture_error: Arc<Mutex<Option<String>>>,
+    capture_thread: Option<std::thread::JoinHandle<()>>,
     settings_open: bool,
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
@@ -148,6 +156,11 @@ impl WirefinApp {
             capture_perm,
             capture_ifaces,
             selected_iface,
+            capture_running: false,
+            capture_stop: Arc::new(AtomicBool::new(false)),
+            capture_packets: Arc::new(Mutex::new(Vec::new())),
+            capture_error: Arc::new(Mutex::new(None)),
+            capture_thread: None,
             settings_open: false,
             settings_tab: "providers",
             open_menu: None,
@@ -309,8 +322,111 @@ impl WirefinApp {
         cx.notify();
     }
 
+    fn start_live_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capture_running {
+            return;
+        }
+        self.capture_perm = check_capture_permission();
+        if !self.capture_perm.is_ready() {
+            self.update_status = self
+                .capture_perm
+                .hint()
+                .unwrap_or("需要 BPF/Npcap 权限才能实时抓包")
+                .to_string();
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(mut buf) = self.capture_packets.lock() {
+                buf.clear();
+            }
+            if let Ok(mut err) = self.capture_error.lock() {
+                *err = None;
+            }
+            self.capture_stop.store(false, Ordering::Relaxed);
+            let stop = Arc::clone(&self.capture_stop);
+            let packets = Arc::clone(&self.capture_packets);
+            let err_slot = Arc::clone(&self.capture_error);
+            let iface = self.selected_iface.clone();
+            let handle = std::thread::spawn(move || {
+                let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
+                    iface,
+                    ..Default::default()
+                });
+                if let Err(err) = src.start() {
+                    if let Ok(mut slot) = err_slot.lock() {
+                        *slot = Some(err.to_string());
+                    }
+                    return;
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    let batch = src.poll_batch(DEFAULT_MAX_BATCH_SIZE);
+                    if !batch.is_empty()
+                        && let Ok(mut buf) = packets.lock()
+                    {
+                        buf.extend(batch);
+                    }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                src.stop();
+            });
+            self.capture_thread = Some(handle);
+            self.capture_running = true;
+            self.update_status = format!("正在 {} 上实时抓包…", self.selected_iface);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.update_status = "当前平台暂未接入实时抓包后端".to_string();
+        }
+        cx.notify();
+    }
+
+    fn stop_live_capture(&mut self, cx: &mut Context<Self>) {
+        if !self.capture_running {
+            return;
+        }
+        self.capture_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.capture_thread.take() {
+            let _ = handle.join();
+        }
+        self.capture_running = false;
+        if let Ok(mut err) = self.capture_error.lock()
+            && let Some(msg) = err.take()
+        {
+            self.update_status = format!("抓包失败：{msg}");
+            cx.notify();
+            return;
+        }
+        self.flush_captured_packets();
+        cx.notify();
+    }
+
+    fn flush_captured_packets(&mut self) {
+        let snapshot = self
+            .capture_packets
+            .lock()
+            .map(|buf| buf.clone())
+            .unwrap_or_default();
+        if snapshot.is_empty() {
+            self.update_status = "实时抓包已停止（0 个报文）".to_string();
+            return;
+        }
+        let pkt_count = snapshot.len();
+        self.flows = analyze_packets(&snapshot);
+        self.source_label = format!("实时抓包 · {} ({pkt_count} pkts)", self.selected_iface);
+        self.collapsed_stages.clear();
+        self.toggled_layers.clear();
+        self.selection = SelectionState::new();
+        self.selection.selected_flow = self.flows.first().map(|f| f.id);
+        self.update_status = format!("已分析 {} 条实时会话（{pkt_count} pkts）", self.flows.len());
+    }
+
     fn capture_status_text(&self) -> String {
-        if self.capture_perm.is_ready() {
+        if self.capture_running {
+            let count = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
+            format!("抓包: {} 采集中 ({count} pkts)", self.selected_iface)
+        } else if self.capture_perm.is_ready() {
             format!("抓包: {} 就绪", self.selected_iface)
         } else {
             format!("抓包: {} 需权限", self.selected_iface)
@@ -411,12 +527,17 @@ impl WirefinApp {
         let safe_host: String = flow
             .service_name
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let file_name = format!("pcapng/flow-{}-{}.pcapng", flow.id.0, safe_host);
         let bytes = write_pcapng(&raw_packets);
-        let res = fs::create_dir_all("pcapng")
-            .and_then(|()| fs::write(&file_name, bytes));
+        let res = fs::create_dir_all("pcapng").and_then(|()| fs::write(&file_name, bytes));
         self.update_status = match res {
             Ok(()) => format!("已导出 {file_name} ({} pkts)", raw_packets.len()),
             Err(err) => format!("导出失败：{err}"),
@@ -891,7 +1012,37 @@ impl WirefinApp {
                             .text_xs()
                             .text_color(muted)
                             .child(SharedString::from(format!("{} 条会话", self.flows.len()))),
-                    ),
+                    )
+                    .child(
+                        Button::new("live-capture-toggle")
+                            .small()
+                            .when(self.capture_running, |b| b.outline())
+                            .when(!self.capture_running, |b| b.ghost())
+                            .label(if self.capture_running {
+                                "■ 停止"
+                            } else {
+                                "● 抓包"
+                            })
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                if this.capture_running {
+                                    this.stop_live_capture(cx);
+                                } else {
+                                    this.start_live_capture(cx);
+                                }
+                            })),
+                    )
+                    .when(self.capture_running, |el| {
+                        el.child(
+                            Button::new("live-capture-flush")
+                                .ghost()
+                                .small()
+                                .label("刷新")
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.flush_captured_packets();
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
             .child(
                 h_flex()
