@@ -122,10 +122,7 @@ impl WirefinApp {
         let (flows, source_label) = load_initial_flows();
         let capture_perm = check_capture_permission();
         let capture_ifaces = load_capture_interfaces();
-        let selected_iface = capture_ifaces
-            .first()
-            .map(|i| i.name.clone())
-            .unwrap_or_else(|| "en0".to_string());
+        let selected_iface = pick_default_interface(&capture_ifaces);
         let mut selection = SelectionState::new();
         selection.selected_flow = flows.first().map(|f| f.id);
 
@@ -397,6 +394,12 @@ impl WirefinApp {
                 }
                 src.stop();
             });
+            self.flows.clear();
+            self.pinned_flows.clear();
+            self.collapsed_stages.clear();
+            self.toggled_layers.clear();
+            self.selection = SelectionState::new();
+            self.source_label = format!("实时抓包 · {} (等待报文…)", self.selected_iface);
             self.capture_thread = Some(handle);
             self.capture_running = true;
             self.last_capture_flush = Instant::now();
@@ -3664,6 +3667,27 @@ fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
         let _ = text;
         Err("当前平台暂未实现剪贴板写入".to_string())
     }
+}
+
+fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
+    if let Some(en0) = ifaces.iter().find(|i| i.name == "en0") {
+        return en0.name.clone();
+    }
+    if let Some(eth) = ifaces.iter().find(|i| {
+        !i.is_loopback
+            && !i.name.starts_with("utun")
+            && !i.name.starts_with("awdl")
+            && !i.name.starts_with("llw")
+            && !i.name.starts_with("bridge")
+            && !i.name.starts_with("ap")
+            && !i.name.starts_with("anpi")
+    }) {
+        return eth.name.clone();
+    }
+    ifaces
+        .first()
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| "en0".to_string())
 }
 
 fn load_capture_interfaces() -> Vec<InterfaceInfo> {
