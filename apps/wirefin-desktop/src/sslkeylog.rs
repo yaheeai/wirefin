@@ -140,6 +140,50 @@ pub fn load_sslkeylog(path: &str) -> Result<SslKeyLog, String> {
     Ok(log)
 }
 
+
+/// Extracts the 32-byte `ClientHello.random` (lowercase 64-hex string) from a TLS record slice.
+pub fn extract_client_random_hex(tls_payload: &[u8]) -> Option<String> {
+    // TLS record header: type(1) + version(2) + length(2)
+    // Handshake header: msg_type(1) + len(3)
+    // ClientHello: legacy_version(2) + random(32)
+    if tls_payload.len() < 5 + 4 + 2 + 32 {
+        return None;
+    }
+    if tls_payload[0] != 0x16 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([tls_payload[3], tls_payload[4]]) as usize;
+    let body = tls_payload.get(5..5 + rec_len.min(tls_payload.len() - 5))?;
+    if body.len() < 4 + 2 + 32 || body[0] != 0x01 {
+        return None;
+    }
+    let random = &body[6..38];
+    let mut out = String::with_capacity(64);
+    for b in random {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Some(out)
+}
+
+/// Scans a list of `(l7_byte_range, raw_bytes)` tuples from a flow and returns the first
+/// matched `ClientHello.random` found.
+pub fn find_flow_client_random<'a>(
+    packets: impl IntoIterator<Item = &'a wirefin_core::DecodedPacket>,
+) -> Option<String> {
+    for pkt in packets {
+        let Some(l7) = pkt.layers.iter().find(|l| l.level == wirefin_core::LayerLevel::L7) else {
+            continue;
+        };
+        let range = l7.byte_range.start..l7.byte_range.end;
+        if let Some(slice) = pkt.raw_bytes.get(range)
+            && let Some(cr) = extract_client_random_hex(slice)
+        {
+            return Some(cr);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,5 +202,16 @@ INVALID LINE
         assert_eq!(log.tls12_count, 1);
         assert_eq!(log.tls13_count, 2);
         assert_eq!(log.unique_sessions(), 2);
+    }
+
+    #[test]
+    fn extracts_client_random_from_tls_client_hello() {
+        let mut raw = vec![0x16, 0x03, 0x01, 0x00, 0x26]; // TLS record header (38 bytes)
+        raw.extend_from_slice(&[0x01, 0x00, 0x00, 0x22]); // Handshake ClientHello (34 bytes)
+        raw.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        raw.extend((0u8..32).map(|i| i));
+        let cr = extract_client_random_hex(&raw).expect("should extract client_random");
+        assert_eq!(cr.len(), 64);
+        assert!(cr.starts_with("000102030405"));
     }
 }

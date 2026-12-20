@@ -33,7 +33,7 @@ use wirefin_core::{
 
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{ExpertSeverity, collect_expert_info};
-use crate::sslkeylog::{SslKeyLog, load_sslkeylog};
+use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog};
 use crate::stats::{compute_capture_stats, format_bytes};
 use crate::tcp_trend::compute_tcp_trend;
 use crate::view_model::{
@@ -283,7 +283,6 @@ impl WirefinApp {
         }
     }
 
-    #[allow(dead_code)]
     fn effective_sslkeylog(&self, flow_id: FlowId) -> Option<(&SslKeyLog, bool)> {
         if let Some(log) = self.flow_sslkeylogs.get(&flow_id) {
             Some((log, true))
@@ -1814,7 +1813,7 @@ impl WirefinApp {
                 .absolute()
                 .top(px(40.))
                 .left(px(196.))
-                .min_w(px(240.))
+                .min_w(px(140.))
                 .p(px(5.))
                 .rounded(px(10.))
                 .border_1()
@@ -1824,9 +1823,9 @@ impl WirefinApp {
                 .child(self.menu_item(
                     "tools-default-sslkeylog",
                     if self.sslkeylog.is_some() {
-                        "默认 TLS 密钥 (SSLKEYLOGFILE) ✓"
+                        "TLS密钥 ✓"
                     } else {
-                        "默认 TLS 密钥 (SSLKEYLOGFILE)…"
+                        "TLS密钥"
                     },
                     None,
                     |this, window, cx| {
@@ -1910,9 +1909,9 @@ impl WirefinApp {
                         if cur_flow_id
                             .is_some_and(|fid| self.flow_sslkeylogs.contains_key(&fid))
                         {
-                            "TLS 密钥 (当前流已覆盖)…"
+                            "TLS密钥 ✓"
                         } else {
-                            "加载 TLS 密钥 (SSLKEYLOGFILE)…"
+                            "TLS密钥"
                         },
                         None,
                         move |this, window, cx| {
@@ -8226,6 +8225,40 @@ impl WirefinApp {
         } else {
             "未加载密钥文件；支持标准 NSS SSLKEYLOGFILE 格式".to_string()
         };
+        let match_hint = if let Some(fid) = target_flow {
+            self.flows
+                .iter()
+                .find(|f| f.id == fid)
+                .and_then(|flow| {
+                    let cr = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
+                    let (eff_log, is_override) = self.effective_sslkeylog(fid)?;
+                    let scope = if is_override { "当前流密钥" } else { "默认密钥" };
+                    if let Some(entries) = eff_log.by_client_random.get(&cr) {
+                        let labels = entries
+                            .iter()
+                            .map(|e| e.label_raw.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        Some((
+                            format!(
+                                "✓ 已匹配 ClientHello ({}…) · {scope} · {labels}",
+                                &cr[..12]
+                            ),
+                            pal.green,
+                        ))
+                    } else {
+                        Some((
+                            format!(
+                                "未在{scope}中找到 ClientHello ({}…) 对应密钥",
+                                &cr[..12]
+                            ),
+                            pal.amber,
+                        ))
+                    }
+                })
+        } else {
+            None
+        };
         let status_color = if active_log.is_some() {
             pal.green
         } else if self.sslkeylog_status.contains("失败")
@@ -8357,11 +8390,20 @@ impl WirefinApp {
                             )
                             .child(
                                 div()
-                                    .font_family(mono)
+                                    .font_family(mono.clone())
                                     .text_xs()
                                     .text_color(status_color)
                                     .child(SharedString::from(status_line)),
                             )
+                            .when_some(match_hint, |this, (text, color)| {
+                                this.child(
+                                    div()
+                                        .font_family(mono)
+                                        .text_xs()
+                                        .text_color(color)
+                                        .child(SharedString::from(text)),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .gap_2()
