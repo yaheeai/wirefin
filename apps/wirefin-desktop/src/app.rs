@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -100,6 +100,8 @@ pub(crate) struct WirefinApp {
     capture_packets: Arc<Mutex<Vec<RawPacket>>>,
     capture_error: Arc<Mutex<Option<String>>>,
     capture_thread: Option<std::thread::JoinHandle<()>>,
+    last_capture_flush: Instant,
+    last_captured_len: usize,
     settings_open: bool,
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
@@ -161,6 +163,8 @@ impl WirefinApp {
             capture_packets: Arc::new(Mutex::new(Vec::new())),
             capture_error: Arc::new(Mutex::new(None)),
             capture_thread: None,
+            last_capture_flush: Instant::now(),
+            last_captured_len: 0,
             settings_open: false,
             settings_tab: "providers",
             open_menu: None,
@@ -395,6 +399,8 @@ impl WirefinApp {
             });
             self.capture_thread = Some(handle);
             self.capture_running = true;
+            self.last_capture_flush = Instant::now();
+            self.last_captured_len = 0;
             self.update_status = format!("正在 {} 上实时抓包…", self.selected_iface);
         }
         #[cfg(not(target_os = "macos"))]
@@ -435,13 +441,29 @@ impl WirefinApp {
             return;
         }
         let pkt_count = snapshot.len();
+        let prev_flow = self.selection.selected_flow;
+        let prev_pkt = self.selection.selected_packet;
         self.flows = analyze_packets(&snapshot);
+        self.last_captured_len = pkt_count;
         self.source_label = format!("实时抓包 · {} ({pkt_count} pkts)", self.selected_iface);
-        self.collapsed_stages.clear();
-        self.toggled_layers.clear();
-        self.selection = SelectionState::new();
-        self.selection.selected_flow = self.flows.first().map(|f| f.id);
+        if let Some(fid) = prev_flow
+            && self.flows.iter().any(|f| f.id == fid)
+        {
+            self.selection.selected_flow = Some(fid);
+            self.selection.selected_packet = prev_pkt;
+        } else {
+            self.selection = SelectionState::new();
+            self.selection.selected_flow = self.flows.first().map(|f| f.id);
+        }
         self.update_status = format!("已分析 {} 条实时会话（{pkt_count} pkts）", self.flows.len());
+    }
+
+    fn flush_captured_packets_live(&mut self) {
+        let cur_len = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
+        if cur_len == 0 || cur_len == self.last_captured_len {
+            return;
+        }
+        self.flush_captured_packets();
     }
 
     fn capture_status_text(&self) -> String {
@@ -3513,9 +3535,16 @@ impl Focusable for WirefinApp {
 }
 
 impl Render for WirefinApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_search_text(cx);
         self.poll_ai_pending();
+        if self.capture_running {
+            if self.last_capture_flush.elapsed() >= Duration::from_millis(250) {
+                self.flush_captured_packets_live();
+                self.last_capture_flush = Instant::now();
+            }
+            window.request_animation_frame();
+        }
         self.reconcile_selection();
 
         let background = cx.theme().background;
