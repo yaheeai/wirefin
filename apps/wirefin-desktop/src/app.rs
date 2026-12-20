@@ -126,6 +126,7 @@ pub(crate) struct WirefinApp {
     settings_tab: &'static str,
     open_menu: Option<&'static str>,
     timeflow_pkt_limit: usize,
+    flows_render_limit: usize,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -196,6 +197,7 @@ impl WirefinApp {
             settings_tab: "ai",
             open_menu: None,
             timeflow_pkt_limit: 200,
+            flows_render_limit: 120,
             flow_ctx_pos: None,
         }
     }
@@ -334,6 +336,7 @@ impl WirefinApp {
         }
         self.flows.clear();
         self.pinned_flows.clear();
+        self.flows_render_limit = 120;
         self.collapsed_stages.clear();
         self.toggled_layers.clear();
         self.filter.clear_all();
@@ -474,6 +477,7 @@ impl WirefinApp {
             });
             self.flows.clear();
             self.pinned_flows.clear();
+            self.flows_render_limit = 120;
             self.collapsed_stages.clear();
             self.toggled_layers.clear();
             self.filter.clear_all();
@@ -1754,7 +1758,9 @@ impl WirefinApp {
                         ),
                 );
         } else {
-            for flow in flows {
+            let flow_limit = self.flows_render_limit.max(60);
+            let total_visible_flows = flows.len();
+            for flow in flows.iter().copied().take(flow_limit) {
                 let fid = flow.id;
                 let selected = self.selection.selected_flow == Some(fid);
                 let pinned = self.pinned_flows.contains(&fid);
@@ -1913,11 +1919,7 @@ impl WirefinApp {
                                         .items_center()
                                         .justify_center()
                                         .child(
-                                            div()
-                                                .w(px(8.))
-                                                .h(px(2.))
-                                                .rounded(px(1.))
-                                                .bg(pin_color),
+                                            div().w(px(8.)).h(px(2.)).rounded(px(1.)).bg(pin_color),
                                         )
                                         .child(
                                             div()
@@ -1943,6 +1945,54 @@ impl WirefinApp {
                                                 .bg(pin_color),
                                         )
                                 }),
+                        ),
+                );
+            }
+            if total_visible_flows > flow_limit {
+                let hidden = total_visible_flows - flow_limit;
+                list = list.child(
+                    h_flex()
+                        .id("flows-more-row")
+                        .px_3()
+                        .py_2()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(border)
+                        .bg(pal.shell)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(SharedString::from(format!(
+                                    "已显示 {flow_limit} / {total_visible_flows}（余 {hidden}）"
+                                ))),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new("flows-load-more")
+                                        .outline()
+                                        .small()
+                                        .label("+120")
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.flows_render_limit =
+                                                this.flows_render_limit.saturating_add(120);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("flows-load-all")
+                                        .ghost()
+                                        .small()
+                                        .label("全部")
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.flows_render_limit = total_visible_flows;
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 );
             }
@@ -2177,10 +2227,28 @@ impl WirefinApp {
         let selected_pkt_id = self.selection.selected_packet;
         let selected_pair = selected_pkt_id.and_then(|pid| flow.find_packet(pid)?.pair_id);
 
-        // O(N) 预构建 pair_id -> 关联包映射，避免逐行 O(N²) 扫描导致高包量丢帧
+        let pkt_limit = self.timeflow_pkt_limit.max(50);
+        // 仅扫描已展开阶段且处于渲染窗口内的包，避免大抓包文件下每次重绘遍历全部包
         let mut peer_map: HashMap<u64, Vec<(PacketId, u64)>> = HashMap::new();
+        let mut max_delta_ns: u64 = 0;
         for stage in &flow.stages {
-            for pkt in &stage.packets {
+            if self.collapsed_stages.contains(&stage.id) {
+                continue;
+            }
+            let total_in_stage = stage.packets.len();
+            let slice = if total_in_stage > pkt_limit {
+                if self.capture_running {
+                    &stage.packets[total_in_stage - pkt_limit..]
+                } else {
+                    &stage.packets[..pkt_limit]
+                }
+            } else {
+                &stage.packets[..]
+            };
+            for pkt in slice {
+                if pkt.delta_prev_ns > max_delta_ns {
+                    max_delta_ns = pkt.delta_prev_ns;
+                }
                 if let Some(pair_id) = pkt.pair_id {
                     peer_map
                         .entry(pair_id)
@@ -2189,19 +2257,11 @@ impl WirefinApp {
                 }
             }
         }
-        let pkt_limit = self.timeflow_pkt_limit.max(50);
         let out_color = hsla(205. / 360., 0.86, 0.62, 1.0);
         let in_color = hsla(152. / 360., 0.70, 0.50, 1.0);
         let pair_bg = hsla(210. / 360., 0.7, 0.5, 0.12);
         let bar_track_bg = hsla(0., 0., 0.5, 0.18);
         let wf_col_w: f32 = 148.0;
-        let max_delta_ns = flow
-            .stages
-            .iter()
-            .flat_map(|s| s.packets.iter())
-            .map(|p| p.delta_prev_ns)
-            .max()
-            .unwrap_or(0);
         let max_delta_ms = (max_delta_ns as f64 / 1_000_000.0).max(10.0);
 
         let mut timeline = v_flex()
@@ -3027,8 +3087,23 @@ impl WirefinApp {
             );
         }
 
-        // Bottom-docked Hex + ASCII grid
-        let hex_rows = build_hex_rows(&pkt.raw_bytes);
+        // Bottom-docked Hex + ASCII grid（单帧最多渲染 64 行 / 1024B，避免超大帧或 TSO 帧导致掉帧）
+        let all_hex_rows = build_hex_rows(&pkt.raw_bytes);
+        const MAX_HEX_ROWS: usize = 64;
+        let total_hex_rows = all_hex_rows.len();
+        let hex_start_row = if total_hex_rows <= MAX_HEX_ROWS {
+            0
+        } else if let Some(r) = focus_range {
+            let center_row = r.start / 16;
+            center_row
+                .saturating_sub(MAX_HEX_ROWS / 2)
+                .min(total_hex_rows - MAX_HEX_ROWS)
+        } else {
+            0
+        };
+        let hex_end_row = (hex_start_row + MAX_HEX_ROWS).min(total_hex_rows);
+        let hex_truncated = total_hex_rows > MAX_HEX_ROWS;
+        let hex_rows = &all_hex_rows[hex_start_row..hex_end_row];
         let mut hex_grid = v_flex()
             .id("hex-scroll")
             .h(px(190.))
@@ -3103,6 +3178,21 @@ impl WirefinApp {
                     )
                     .child(byte_cells)
                     .child(ascii_cells),
+            );
+        }
+        if hex_truncated {
+            hex_grid = hex_grid.child(
+                div()
+                    .pt_1()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .text_color(muted)
+                    .child(SharedString::from(format!(
+                        "仅渲染 0x{:04x}–0x{:04x} / 共 {} 字节（大帧已窗口化防掉帧）",
+                        hex_start_row * 16,
+                        (hex_end_row * 16).min(pkt.raw_bytes.len()),
+                        pkt.raw_bytes.len()
+                    ))),
             );
         }
 
