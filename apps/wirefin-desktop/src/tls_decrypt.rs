@@ -1,16 +1,26 @@
-//! Pure-Rust TLS 1.3 & TLCP (GM/T 0024) symmetric record decryption using session secrets
-//! imported from NSS `SSLKEYLOGFILE`.
+//! Pure-Rust TLS 1.3, TLS 1.2, and TLCP (GM/T 0024) symmetric record decryption using session
+//! secrets imported from NSS `SSLKEYLOGFILE`, with per-direction cross-TCP-segment reassembly.
 //!
 //! Supported cipher suites:
-//! - TLS 1.3: `TLS_AES_128_GCM_SHA256` (0x1301), `TLS_AES_256_GCM_SHA384` (0x1302),
-//!   and RFC 8998 `TLS_SM4_GCM_SM3` (0x00C6)
-//! - TLCP (GM/T 0024): `ECC_SM4_GCM_SM3` (0xE053) and `ECC_SM4_CBC_SM3` (0xE013) via SM3-PRF
+//! - TLS 1.3:
+//!   - `TLS_AES_128_GCM_SHA256` (0x1301)
+//!   - `TLS_AES_256_GCM_SHA384` (0x1302)
+//!   - `TLS_CHACHA20_POLY1305_SHA256` (0x1303)
+//!   - `TLS_SM4_GCM_SM3` (0x00C6, RFC 8998)
+//! - TLS 1.2 (via `CLIENT_RANDOM` + SHA-256/SHA-384 PRF):
+//!   - `AES_128_GCM_SHA256` (0x009C / 0xC02B / 0xC02F)
+//!   - `AES_256_GCM_SHA384` (0x009D / 0xC02C / 0xC030)
+//!   - `CHACHA20_POLY1305_SHA256` (0xCCA8 / 0xCCA9, RFC 7905)
+//! - TLCP (GM/T 0024, via `CLIENT_RANDOM` + SM3-PRF):
+//!   - `ECC_SM4_GCM_SM3` (0xE053)
+//!   - `ECC_SM4_CBC_SM3` (0xE013)
 
 use std::collections::HashMap;
 
 use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm, KeyInit, Nonce};
+use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Sha256, Sha384};
@@ -24,10 +34,13 @@ use crate::sslkeylog::{KeyLogLabel, SslKeyLog, find_flow_client_random};
 /// Pure-Rust `SM4-GCM` constructed via `aes_gcm::AesGcm<Sm4, U12>`.
 pub type Sm4Gcm = AesGcm<Sm4, U12>;
 
+const MAX_REASM_BUF: usize = 128 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tls13Cipher {
     Aes128GcmSha256,
     Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
     Sm4GcmSm3,
 }
 
@@ -36,6 +49,7 @@ impl Tls13Cipher {
         match id {
             0x1301 => Some(Self::Aes128GcmSha256),
             0x1302 => Some(Self::Aes256GcmSha384),
+            0x1303 => Some(Self::ChaCha20Poly1305Sha256),
             0x00C6 => Some(Self::Sm4GcmSm3),
             _ => None,
         }
@@ -53,6 +67,7 @@ impl Tls13Cipher {
         match self {
             Self::Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
             Self::Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+            Self::ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
             Self::Sm4GcmSm3 => "TLS_SM4_GCM_SM3",
         }
     }
@@ -60,7 +75,47 @@ impl Tls13Cipher {
     pub fn key_len(self) -> usize {
         match self {
             Self::Aes128GcmSha256 | Self::Sm4GcmSm3 => 16,
-            Self::Aes256GcmSha384 => 32,
+            Self::Aes256GcmSha384 | Self::ChaCha20Poly1305Sha256 => 32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tls12Cipher {
+    Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
+}
+
+impl Tls12Cipher {
+    pub fn from_iana_id(id: u16) -> Option<Self> {
+        match id {
+            0x009C | 0xC02B | 0xC02F => Some(Self::Aes128GcmSha256),
+            0x009D | 0xC02C | 0xC030 => Some(Self::Aes256GcmSha384),
+            0xCCA8 | 0xCCA9 => Some(Self::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aes128GcmSha256 => "TLS1.2_AES_128_GCM_SHA256",
+            Self::Aes256GcmSha384 => "TLS1.2_AES_256_GCM_SHA384",
+            Self::ChaCha20Poly1305Sha256 => "TLS1.2_CHACHA20_POLY1305_SHA256",
+        }
+    }
+
+    pub fn key_len(self) -> usize {
+        match self {
+            Self::Aes128GcmSha256 => 16,
+            Self::Aes256GcmSha384 | Self::ChaCha20Poly1305Sha256 => 32,
+        }
+    }
+
+    pub fn iv_len(self) -> usize {
+        match self {
+            Self::Aes128GcmSha256 | Self::Aes256GcmSha384 => 4,
+            Self::ChaCha20Poly1305Sha256 => 12,
         }
     }
 }
@@ -124,7 +179,7 @@ pub fn hkdf_expand_label(
 
     let mut okm = vec![0u8; out_len];
     match cipher {
-        Tls13Cipher::Aes128GcmSha256 => {
+        Tls13Cipher::Aes128GcmSha256 | Tls13Cipher::ChaCha20Poly1305Sha256 => {
             let hk = Hkdf::<Sha256>::from_prk(secret).expect("valid HKDF-SHA256 secret len");
             hk.expand(&info, &mut okm).expect("valid HKDF expand length");
         }
@@ -142,7 +197,9 @@ pub fn hkdf_expand_label(
 
 pub fn derive_traffic_keys(cipher: Tls13Cipher, secret: &[u8]) -> Option<Tls13TrafficKeys> {
     let min_secret = match cipher {
-        Tls13Cipher::Aes128GcmSha256 | Tls13Cipher::Sm4GcmSm3 => 32,
+        Tls13Cipher::Aes128GcmSha256
+        | Tls13Cipher::ChaCha20Poly1305Sha256
+        | Tls13Cipher::Sm4GcmSm3 => 32,
         Tls13Cipher::Aes256GcmSha384 => 48,
     };
     if secret.len() < min_secret {
@@ -182,25 +239,144 @@ pub fn decrypt_tls13_record(
         aad: record_header,
     };
     let mut plain = match keys.cipher {
-        Tls13Cipher::Aes128GcmSha256 => {
-            let cipher = Aes128Gcm::new_from_slice(&keys.key).ok()?;
-            cipher.decrypt(nonce, payload).ok()?
-        }
-        Tls13Cipher::Aes256GcmSha384 => {
-            let cipher = Aes256Gcm::new_from_slice(&keys.key).ok()?;
-            cipher.decrypt(nonce, payload).ok()?
-        }
-        Tls13Cipher::Sm4GcmSm3 => {
-            let cipher = Sm4Gcm::new_from_slice(&keys.key).ok()?;
-            cipher.decrypt(nonce, payload).ok()?
-        }
+        Tls13Cipher::Aes128GcmSha256 => Aes128Gcm::new_from_slice(&keys.key)
+            .ok()?
+            .decrypt(nonce, payload)
+            .ok()?,
+        Tls13Cipher::Aes256GcmSha384 => Aes256Gcm::new_from_slice(&keys.key)
+            .ok()?
+            .decrypt(nonce, payload)
+            .ok()?,
+        Tls13Cipher::ChaCha20Poly1305Sha256 => ChaCha20Poly1305::new_from_slice(&keys.key)
+            .ok()?
+            .decrypt(nonce, payload)
+            .ok()?,
+        Tls13Cipher::Sm4GcmSm3 => Sm4Gcm::new_from_slice(&keys.key)
+            .ok()?
+            .decrypt(nonce, payload)
+            .ok()?,
     };
-    // Strip trailing zero padding (RFC 8446 §5.4) and pop inner content type byte.
     while let Some(&0) = plain.last() {
         plain.pop();
     }
     let inner_type = plain.pop()?;
     Some((inner_type, plain))
+}
+
+fn prf_hmac_sha256(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut label_seed = Vec::with_capacity(label.len() + seed.len());
+    label_seed.extend_from_slice(label);
+    label_seed.extend_from_slice(seed);
+
+    let mut out = Vec::with_capacity(out_len);
+    let mut a = label_seed.clone();
+    while out.len() < out_len {
+        let mut mac_a = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC-SHA256 key");
+        mac_a.update(&a);
+        a = mac_a.finalize().into_bytes().to_vec();
+
+        let mut mac_p = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC-SHA256 key");
+        mac_p.update(&a);
+        mac_p.update(&label_seed);
+        out.extend_from_slice(&mac_p.finalize().into_bytes());
+    }
+    out.truncate(out_len);
+    out
+}
+
+fn prf_hmac_sha384(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+    let mut label_seed = Vec::with_capacity(label.len() + seed.len());
+    label_seed.extend_from_slice(label);
+    label_seed.extend_from_slice(seed);
+
+    let mut out = Vec::with_capacity(out_len);
+    let mut a = label_seed.clone();
+    while out.len() < out_len {
+        let mut mac_a = <Hmac<Sha384> as Mac>::new_from_slice(secret).expect("HMAC-SHA384 key");
+        mac_a.update(&a);
+        a = mac_a.finalize().into_bytes().to_vec();
+
+        let mut mac_p = <Hmac<Sha384> as Mac>::new_from_slice(secret).expect("HMAC-SHA384 key");
+        mac_p.update(&a);
+        mac_p.update(&label_seed);
+        out.extend_from_slice(&mac_p.finalize().into_bytes());
+    }
+    out.truncate(out_len);
+    out
+}
+
+/// RFC 5246 TLS 1.2 PRF (SHA-256 or SHA-384 depending on negotiated cipher suite).
+pub fn tls12_prf(cipher: Tls12Cipher, secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+    match cipher {
+        Tls12Cipher::Aes128GcmSha256 | Tls12Cipher::ChaCha20Poly1305Sha256 => {
+            prf_hmac_sha256(secret, label, seed, out_len)
+        }
+        Tls12Cipher::Aes256GcmSha384 => prf_hmac_sha384(secret, label, seed, out_len),
+    }
+}
+
+/// Decrypts a single TLS 1.2 AEAD record body (`AES-128/256-GCM` or RFC 7905 `ChaCha20-Poly1305`).
+pub fn decrypt_tls12_aead_record(
+    cipher: Tls12Cipher,
+    key: &[u8],
+    iv: &[u8],
+    seq: u64,
+    content_type: u8,
+    version: [u8; 2],
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    match cipher {
+        Tls12Cipher::Aes128GcmSha256 | Tls12Cipher::Aes256GcmSha384 => {
+            if body.len() < 8 + 16 || iv.len() < 4 {
+                return None;
+            }
+            let mut nonce_bytes = [0u8; 12];
+            nonce_bytes[..4].copy_from_slice(&iv[..4]);
+            nonce_bytes[4..12].copy_from_slice(&body[..8]);
+            let ct = &body[8..];
+            let plain_len = ct.len() - 16;
+
+            let mut aad = [0u8; 13];
+            aad[..8].copy_from_slice(&seq.to_be_bytes());
+            aad[8] = content_type;
+            aad[9..11].copy_from_slice(&version);
+            aad[11..13].copy_from_slice(&(plain_len as u16).to_be_bytes());
+
+            let payload = Payload { msg: ct, aad: &aad };
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            match cipher {
+                Tls12Cipher::Aes128GcmSha256 => Aes128Gcm::new_from_slice(key)
+                    .ok()?
+                    .decrypt(nonce, payload)
+                    .ok(),
+                Tls12Cipher::Aes256GcmSha384 => Aes256Gcm::new_from_slice(key)
+                    .ok()?
+                    .decrypt(nonce, payload)
+                    .ok(),
+                Tls12Cipher::ChaCha20Poly1305Sha256 => unreachable!(),
+            }
+        }
+        Tls12Cipher::ChaCha20Poly1305Sha256 => {
+            if body.len() < 16 || iv.len() < 12 {
+                return None;
+            }
+            let mut iv_arr = [0u8; 12];
+            iv_arr.copy_from_slice(&iv[..12]);
+            let nonce_bytes = make_nonce(&iv_arr, seq);
+            let plain_len = body.len() - 16;
+
+            let mut aad = [0u8; 13];
+            aad[..8].copy_from_slice(&seq.to_be_bytes());
+            aad[8] = content_type;
+            aad[9..11].copy_from_slice(&version);
+            aad[11..13].copy_from_slice(&(plain_len as u16).to_be_bytes());
+
+            ChaCha20Poly1305::new_from_slice(key)
+                .ok()?
+                .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: body, aad: &aad })
+                .ok()
+        }
+    }
 }
 
 /// GM/T 0024 / RFC 5246 style `PRF(secret, label, seed)` using `HMAC-SM3`.
@@ -334,8 +510,6 @@ fn sm4_cbc_encrypt_blocks(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Ve
     out
 }
 
-/// Scans a packet's L7 TLS payload for a `ServerHello` handshake record and extracts its cipher suite ID
-/// and 32-byte server random.
 fn extract_server_hello_info(tls_payload: &[u8]) -> Option<(u16, [u8; 32])> {
     let mut off = 0usize;
     while off + 5 <= tls_payload.len() {
@@ -348,7 +522,6 @@ fn extract_server_hello_info(tls_payload: &[u8]) -> Option<(u16, [u8; 32])> {
         }
         let body = &tls_payload[start..end];
         if rec_type == 0x16 && body.len() >= 4 + 2 + 32 + 1 && body[0] == 0x02 {
-            // ServerHello: msg_type(1) + len(3) + legacy_version(2) + random(32) + session_id_len(1)
             let mut srv_rand = [0u8; 32];
             srv_rand.copy_from_slice(&body[6..38]);
             let sid_len = body[38] as usize;
@@ -380,17 +553,16 @@ fn find_flow_server_hello<'a>(
     None
 }
 
-/// Attempts to decrypt TLS 1.3 (including RFC 8998 `TLS_SM4_GCM_SM3`) or TLCP (`ECC_SM4_GCM_SM3` /
-/// `ECC_SM4_CBC_SM3`) Application Data records across a `FlowChain` using `keylog`.
+/// Attempts to decrypt TLS 1.3 (`AES-128/256-GCM`, `ChaCha20-Poly1305`, RFC 8998 `SM4-GCM-SM3`),
+/// TLS 1.2 (`AES-128/256-GCM`, `ChaCha20-Poly1305`), or TLCP (`ECC_SM4_GCM_SM3`, `ECC_SM4_CBC_SM3`)
+/// Application Data records across a `FlowChain` using `keylog`.
 pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDecryptResult> {
     let client_random =
         find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
     let entries = keylog.by_client_random.get(&client_random)?;
     let sh_info = find_flow_server_hello(flow.stages.iter().flat_map(|s| s.packets.iter()));
 
-    // Check TLCP (GM/T 0024) first when ServerHello negotiates 0xE013 / 0xE053 and CLIENT_RANDOM is present.
     if let Some((cs_id, srv_rand)) = sh_info
-        && let Some(tlcp_cipher) = TlcpCipher::from_id(cs_id)
         && let Some(master_secret) = entries
             .iter()
             .find(|e| e.label == KeyLogLabel::ClientRandom)
@@ -398,14 +570,26 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
         && let Ok(cli_rand) = hex::decode(&client_random)
         && cli_rand.len() == 32
     {
-        return decrypt_flow_tlcp(
-            flow,
-            client_random,
-            tlcp_cipher,
-            &master_secret,
-            &cli_rand,
-            &srv_rand,
-        );
+        if let Some(tlcp_cipher) = TlcpCipher::from_id(cs_id) {
+            return decrypt_flow_tlcp(
+                flow,
+                client_random,
+                tlcp_cipher,
+                &master_secret,
+                &cli_rand,
+                &srv_rand,
+            );
+        }
+        if let Some(tls12_cipher) = Tls12Cipher::from_iana_id(cs_id) {
+            return decrypt_flow_tls12(
+                flow,
+                client_random,
+                tls12_cipher,
+                &master_secret,
+                &cli_rand,
+                &srv_rand,
+            );
+        }
     }
 
     let client_secret = entries
@@ -437,7 +621,6 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
         .as_deref()
         .and_then(|s| derive_traffic_keys(cipher, s));
 
-    const MAX_REASM_BUF: usize = 128 * 1024;
     let mut client_seq: u64 = 0;
     let mut server_seq: u64 = 0;
     let mut cli_buf: Vec<u8> = Vec::new();
@@ -520,6 +703,101 @@ pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDec
     })
 }
 
+fn decrypt_flow_tls12(
+    flow: &FlowChain,
+    client_random: String,
+    cipher: Tls12Cipher,
+    master_secret: &[u8],
+    cli_rand: &[u8],
+    srv_rand: &[u8; 32],
+) -> Option<TlsDecryptResult> {
+    let mut seed = [0u8; 64];
+    seed[..32].copy_from_slice(srv_rand);
+    seed[32..].copy_from_slice(cli_rand);
+
+    let key_len = cipher.key_len();
+    let iv_len = cipher.iv_len();
+    let block = tls12_prf(cipher, master_secret, b"key expansion", &seed, 2 * key_len + 2 * iv_len);
+    let cli_key = &block[0..key_len];
+    let srv_key = &block[key_len..2 * key_len];
+    let iv_off = 2 * key_len;
+    let cli_iv = &block[iv_off..iv_off + iv_len];
+    let srv_iv = &block[iv_off + iv_len..iv_off + 2 * iv_len];
+
+    let mut client_seq: u64 = 0;
+    let mut server_seq: u64 = 0;
+    let mut cli_buf: Vec<u8> = Vec::new();
+    let mut srv_buf: Vec<u8> = Vec::new();
+    let mut decrypted_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut by_packet: HashMap<PacketId, Vec<u8>> = HashMap::new();
+
+    for st in &flow.stages {
+        for pkt in &st.packets {
+            let Some(l7) = pkt.layers.iter().find(|l| l.level == LayerLevel::L7) else {
+                continue;
+            };
+            let Some(slice) = pkt.raw_bytes.get(l7.byte_range.start..l7.byte_range.end) else {
+                continue;
+            };
+            if slice.is_empty() {
+                continue;
+            }
+            let (key, iv, seq_ref, buf_ref) = match pkt.direction {
+                Direction::Outbound => (cli_key, cli_iv, &mut client_seq, &mut cli_buf),
+                Direction::Inbound => (srv_key, srv_iv, &mut server_seq, &mut srv_buf),
+                _ => continue,
+            };
+            if buf_ref.len() + slice.len() > MAX_REASM_BUF {
+                buf_ref.clear();
+            }
+            buf_ref.extend_from_slice(slice);
+
+            let mut off = 0usize;
+            while off + 5 <= buf_ref.len() {
+                let rec_type = buf_ref[off];
+                let version = [buf_ref[off + 1], buf_ref[off + 2]];
+                let rec_len = u16::from_be_bytes([buf_ref[off + 3], buf_ref[off + 4]]) as usize;
+                let end = off + 5 + rec_len;
+                if end > buf_ref.len() {
+                    break;
+                }
+                if rec_type == 0x17 {
+                    let body = &buf_ref[off + 5..end];
+                    let cur_seq = *seq_ref;
+                    *seq_ref += 1;
+                    match decrypt_tls12_aead_record(cipher, key, iv, cur_seq, rec_type, version, body)
+                    {
+                        Some(plain) if !plain.is_empty() => {
+                            decrypted_count += 1;
+                            by_packet
+                                .entry(pkt.id)
+                                .or_default()
+                                .extend_from_slice(&plain);
+                        }
+                        Some(_) => {}
+                        None => {
+                            failed_count += 1;
+                        }
+                    }
+                }
+                off = end;
+            }
+            if off > 0 {
+                buf_ref.drain(..off);
+            }
+        }
+    }
+
+    Some(TlsDecryptResult {
+        client_random,
+        cipher_name: cipher.name(),
+        decrypted_count,
+        failed_count,
+        by_packet,
+    })
+}
+
 fn decrypt_flow_tlcp(
     flow: &FlowChain,
     client_random: String,
@@ -551,7 +829,6 @@ fn decrypt_flow_tlcp(
     let cli_iv = &block[iv_off..iv_off + iv_len];
     let srv_iv = &block[iv_off + iv_len..iv_off + 2 * iv_len];
 
-    const MAX_REASM_BUF: usize = 128 * 1024;
     let mut client_seq: u64 = 0;
     let mut server_seq: u64 = 0;
     let mut cli_buf: Vec<u8> = Vec::new();
@@ -685,6 +962,10 @@ mod tests {
                 .unwrap()
                 .encrypt(nonce, Payload { msg: &inner, aad: &header })
                 .unwrap(),
+            Tls13Cipher::ChaCha20Poly1305Sha256 => ChaCha20Poly1305::new_from_slice(&keys.key)
+                .unwrap()
+                .encrypt(nonce, Payload { msg: &inner, aad: &header })
+                .unwrap(),
             Tls13Cipher::Sm4GcmSm3 => Sm4Gcm::new_from_slice(&keys.key)
                 .unwrap()
                 .encrypt(nonce, Payload { msg: &inner, aad: &header })
@@ -698,11 +979,81 @@ mod tests {
     }
 
     #[test]
-    fn roundtrips_tls13_aes128_aes256_and_sm4_gcm_sm3() {
+    fn roundtrips_all_tls13_ciphers() {
         let http = b"GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n";
         roundtrip_tls13(Tls13Cipher::Aes128GcmSha256, &[0x42u8; 32], http);
         roundtrip_tls13(Tls13Cipher::Aes256GcmSha384, &[0x99u8; 48], http);
+        roundtrip_tls13(Tls13Cipher::ChaCha20Poly1305Sha256, &[0x33u8; 32], http);
         roundtrip_tls13(Tls13Cipher::Sm4GcmSm3, &[0x77u8; 32], http);
+    }
+
+    #[test]
+    fn roundtrips_all_tls12_aead_ciphers() {
+        let http = b"GET /v1/ping HTTP/1.1\r\nHost: tls12.local\r\n\r\n";
+        let master = [0x66u8; 48];
+        let seed = [0x12u8; 64];
+        let seq = 7u64;
+        let version = [0x03, 0x03];
+
+        for cipher in [
+            Tls12Cipher::Aes128GcmSha256,
+            Tls12Cipher::Aes256GcmSha384,
+            Tls12Cipher::ChaCha20Poly1305Sha256,
+        ] {
+            let block = tls12_prf(
+                cipher,
+                &master,
+                b"key expansion",
+                &seed,
+                cipher.key_len() + cipher.iv_len(),
+            );
+            let key = &block[..cipher.key_len()];
+            let iv = &block[cipher.key_len()..];
+
+            let mut aad = [0u8; 13];
+            aad[..8].copy_from_slice(&seq.to_be_bytes());
+            aad[8] = 0x17;
+            aad[9..11].copy_from_slice(&version);
+            aad[11..13].copy_from_slice(&(http.len() as u16).to_be_bytes());
+
+            let body = match cipher {
+                Tls12Cipher::Aes128GcmSha256 => {
+                    let exp = [0xABu8; 8];
+                    let mut n = [0u8; 12];
+                    n[..4].copy_from_slice(iv);
+                    n[4..].copy_from_slice(&exp);
+                    let ct = Aes128Gcm::new_from_slice(key)
+                        .unwrap()
+                        .encrypt(Nonce::from_slice(&n), Payload { msg: http, aad: &aad })
+                        .unwrap();
+                    [exp.as_slice(), ct.as_slice()].concat()
+                }
+                Tls12Cipher::Aes256GcmSha384 => {
+                    let exp = [0xCDu8; 8];
+                    let mut n = [0u8; 12];
+                    n[..4].copy_from_slice(iv);
+                    n[4..].copy_from_slice(&exp);
+                    let ct = Aes256Gcm::new_from_slice(key)
+                        .unwrap()
+                        .encrypt(Nonce::from_slice(&n), Payload { msg: http, aad: &aad })
+                        .unwrap();
+                    [exp.as_slice(), ct.as_slice()].concat()
+                }
+                Tls12Cipher::ChaCha20Poly1305Sha256 => {
+                    let mut iv_arr = [0u8; 12];
+                    iv_arr.copy_from_slice(iv);
+                    let n = make_nonce(&iv_arr, seq);
+                    ChaCha20Poly1305::new_from_slice(key)
+                        .unwrap()
+                        .encrypt(Nonce::from_slice(&n), Payload { msg: http, aad: &aad })
+                        .unwrap()
+                }
+            };
+
+            let plain = decrypt_tls12_aead_record(cipher, key, iv, seq, 0x17, version, &body)
+                .expect("decrypt tls12 aead");
+            assert_eq!(plain, http);
+        }
     }
 
     #[test]

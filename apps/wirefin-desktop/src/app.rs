@@ -8279,11 +8279,11 @@ impl WirefinApp {
         let (modal_title, modal_subtitle) = match target_flow {
             Some(fid) => (
                 format!("当前流 #{} 的 TLS 密钥（SSLKEYLOGFILE）", fid.0),
-                "仅覆盖当前会话密钥（支持 TLS 1.3 / RFC 8998 / TLCP SM3·SM4），清空后回退至默认密钥",
+                "仅覆盖当前会话密钥（支持 TLS 1.3 / 1.2 / RFC 8998 / TLCP SM3·SM4），清空后回退至默认密钥",
             ),
             None => (
                 "默认 TLS 密钥（全局回退）".to_string(),
-                "全局回退密钥（支持 TLS 1.3 AES-128/256-GCM、RFC 8998 SM4-GCM-SM3 及 TLCP SM4-GCM/CBC-SM3）",
+                "全局回退密钥（支持 TLS 1.3 / 1.2 AES-GCM·ChaCha20-Poly1305 及国密 SM3·SM4）",
             ),
         };
         let active_log = match target_flow {
