@@ -308,7 +308,7 @@ pub struct FieldSpan {
 - [x] **Expert Information（专家信息汇总）**：跨所有会话聚合 `RST`、断口、重传、高延迟（`Δt >= 100ms`）、TLS/DNS/HTTP 错误，提供可点击直达故障包的汇总面板。
 
 ### 第二档：中成本、大文件效率跃升
-- [ ] **Endpoints / Protocol Hierarchy（统计摘要）**：展示各协议包数/字节占比、Top 通信 IP/端口及异常率。
+- [x] **Endpoints / Protocol Hierarchy（统计摘要）**：展示各协议包数/字节占比、Top 通信 IP/端口及异常率。
 - [ ] **右键 `Copy as ...` 与按筛选导出**：补充 `Copy Payload Text`、`Copy Hex Stream`、`Copy Field Value` 及「导出当前筛选结果（.pcapng）」。
 - [ ] **单流 TCP 趋势图（RTT / Window / 吞吐）**：基于 `rel_ns`、`delta_prev_ns`、`wire_len` 与 TCP 字段绘制轻量抖动/阻塞曲线。
 

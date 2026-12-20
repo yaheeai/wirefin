@@ -1,6 +1,7 @@
 mod app;
 mod display_filter;
 mod expert_info;
+mod stats;
 mod view_model;
 
 use app::WirefinApp;

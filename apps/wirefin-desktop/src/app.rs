@@ -33,6 +33,7 @@ use wirefin_core::{
 
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{ExpertSeverity, collect_expert_info};
+use crate::stats::{compute_capture_stats, format_bytes};
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
     format_timestamp, next_sort_order, next_time_mode, sort_order_label, time_mode_label,
@@ -137,6 +138,8 @@ pub(crate) struct WirefinApp {
     follow_stream_hex: bool,
     expert_info_open: bool,
     expert_info_filter: Option<ExpertSeverity>,
+    stats_open: bool,
+    stats_show_endpoints: bool,
     flow_ctx_pos: Option<Point<Pixels>>,
 }
 
@@ -218,6 +221,8 @@ impl WirefinApp {
             follow_stream_hex: false,
             expert_info_open: false,
             expert_info_filter: None,
+            stats_open: false,
+            stats_show_endpoints: false,
             flow_ctx_pos: None,
         }
     }
@@ -6884,6 +6889,411 @@ impl WirefinApp {
             )
     }
 
+    fn render_stats_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let stats = compute_capture_stats(&self.flows);
+        let show_ep = self.stats_show_endpoints;
+        let err_pct = if stats.total_flows > 0 {
+            (stats.error_flows as f32 / stats.total_flows as f32) * 100.0
+        } else {
+            0.0
+        };
+
+        let make_tab = |id: &'static str,
+                        label: &'static str,
+                        is_ep: bool,
+                        cx: &mut Context<Self>| {
+            let selected = show_ep == is_ep;
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if selected { pal.primary } else { pal.border })
+                .bg(if selected {
+                    pal.surface_selected
+                } else {
+                    pal.surface
+                })
+                .text_xs()
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { pal.fg } else { pal.muted })
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.surface_hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.stats_show_endpoints = is_ep;
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+
+        let mut body = v_flex()
+            .id("stats-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_3()
+            .gap_1();
+
+        if stats.total_flows == 0 {
+            body = body.child(
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.fg)
+                            .child("暂无统计数据"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(pal.muted)
+                            .child("请先打开 .pcapng 文件或开始实时抓包。"),
+                    ),
+            );
+        } else if !show_ep {
+            // Protocol Hierarchy tab
+            body = body.child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(pal.muted)
+                    .child(div().w(px(90.)).flex_shrink_0().child("协议"))
+                    .child(div().flex_1().min_w_0().child("字节占比"))
+                    .child(div().w(px(64.)).flex_shrink_0().text_right().child("会话"))
+                    .child(div().w(px(72.)).flex_shrink_0().text_right().child("报文"))
+                    .child(div().w(px(86.)).flex_shrink_0().text_right().child("字节"))
+                    .child(div().w(px(68.)).flex_shrink_0().text_right().child("异常率")),
+            );
+            for (idx, proto) in stats.protocols.iter().enumerate() {
+                let p_err_pct = if proto.flow_count > 0 {
+                    (proto.error_flow_count as f32 / proto.flow_count as f32) * 100.0
+                } else {
+                    0.0
+                };
+                let bar_w = (proto.byte_pct.clamp(1.0, 100.0) / 100.0) * 200.0;
+                body = body.child(
+                    h_flex()
+                        .id(("stats-proto", idx))
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .child(
+                            div()
+                                .w(px(90.))
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.fg)
+                                .truncate()
+                                .child(SharedString::from(proto.label.clone())),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(200.))
+                                        .h(px(6.))
+                                        .flex_shrink_0()
+                                        .rounded(px(3.))
+                                        .bg(hsla(0., 0., 0.5, 0.18))
+                                        .child(
+                                            div()
+                                                .w(px(bar_w))
+                                                .h(px(6.))
+                                                .rounded(px(3.))
+                                                .bg(pal.blue),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(format!(
+                                            "{:.1}%",
+                                            proto.byte_pct
+                                        ))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format!("{}", proto.flow_count))),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(pal.muted)
+                                .child(SharedString::from(format!("{}", proto.packet_count))),
+                        )
+                        .child(
+                            div()
+                                .w(px(86.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format_bytes(proto.byte_count))),
+                        )
+                        .child(
+                            div()
+                                .w(px(68.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(if proto.error_flow_count > 0 {
+                                    pal.red
+                                } else {
+                                    pal.muted
+                                })
+                                .child(SharedString::from(format!("{p_err_pct:.0}%"))),
+                        ),
+                );
+            }
+        } else {
+            // Top Endpoints tab (click to apply `ip.addr == <ip>` filter)
+            body = body.child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(pal.muted)
+                    .child(div().flex_1().min_w_0().child("服务端端点（点击按 IP 过滤）"))
+                    .child(div().w(px(64.)).flex_shrink_0().text_right().child("会话"))
+                    .child(div().w(px(72.)).flex_shrink_0().text_right().child("报文"))
+                    .child(div().w(px(90.)).flex_shrink_0().text_right().child("字节"))
+                    .child(div().w(px(64.)).flex_shrink_0().text_right().child("异常")),
+            );
+            for (idx, ep) in stats.top_endpoints.iter().enumerate() {
+                let ip_filter = format!("ip.addr == {}", ep.ip);
+                body = body.child(
+                    h_flex()
+                        .id(("stats-ep", idx))
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.surface)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover).border_color(pal.primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.filter.search_text = ip_filter.clone();
+                                this.search_input.update(cx, |input, cx| {
+                                    input.set_value(ip_filter.clone(), window, cx);
+                                });
+                                this.stats_open = false;
+                                this.reconcile_selection();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(pal.fg)
+                                .truncate()
+                                .child(SharedString::from(ep.endpoint.clone())),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format!("{}", ep.flow_count))),
+                        )
+                        .child(
+                            div()
+                                .w(px(72.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(pal.muted)
+                                .child(SharedString::from(format!("{}", ep.packet_count))),
+                        )
+                        .child(
+                            div()
+                                .w(px(90.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(pal.fg)
+                                .child(SharedString::from(format_bytes(ep.byte_count))),
+                        )
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_right()
+                                .text_color(if ep.error_flow_count > 0 {
+                                    pal.red
+                                } else {
+                                    pal.muted
+                                })
+                                .child(SharedString::from(format!("{}", ep.error_flow_count))),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("stats-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(hsla(0., 0., 0., 0.55))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.stats_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("stats-card")
+                    .occlude()
+                    .w(px(780.))
+                    .h(px(540.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.shell)
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_3()
+                            .justify_between()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child("Endpoints / Protocol Hierarchy · 统计摘要"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_xs()
+                                            .text_color(pal.muted)
+                                            .child(SharedString::from(format!(
+                                                "{} 会话 · {} 报文 · {} · 异常会话 {} ({err_pct:.1}%)",
+                                                stats.total_flows,
+                                                stats.total_packets,
+                                                format_bytes(stats.total_bytes),
+                                                stats.error_flows
+                                            ))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("stats-close")
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(pal.muted)
+                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.stats_open = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .bg(pal.workspace)
+                            .child(make_tab("stats-tab-proto", "协议层级 (Protocol Hierarchy)", false, cx))
+                            .child(make_tab("stats-tab-ep", "Top 通信端点 (Endpoints)", true, cx)),
+                    )
+                    .child(body),
+            )
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let border = pal.border;
@@ -7014,6 +7424,28 @@ impl WirefinApp {
                                     .child(SharedString::from(label)),
                             )
                     })
+                    .child(div().w(px(1.)).h(px(12.)).bg(border))
+                    .child(
+                        h_flex()
+                            .id("status-stats-btn")
+                            .gap_1()
+                            .items_center()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.surface_hover))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.stats_open = true;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("统计"),
+                            ),
+                    )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         div()
@@ -7389,6 +7821,9 @@ impl Render for WirefinApp {
             })
             .when(self.expert_info_open, |this| {
                 this.child(self.render_expert_info_modal(cx))
+            })
+            .when(self.stats_open, |this| {
+                this.child(self.render_stats_modal(cx))
             })
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_toggle_ai))
