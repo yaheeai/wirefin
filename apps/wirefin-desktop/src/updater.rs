@@ -11,8 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::i18n::{UiLang, current_lang};
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateReleaseInfo {
     pub version: String,
@@ -520,37 +518,6 @@ pub fn download_update_blocking(
     fs::create_dir_all(&cache_dir)
         .map_err(|e| format!("Failed to create update cache dir {}: {e}", cache_dir.display()))?;
 
-    if release.download_url == "mock://demo" {
-        let total = release.size_bytes.unwrap_or(33_554_432);
-        let steps = 24u64;
-        for step in 1..=steps {
-            if cancel.load(AtomicOrdering::Relaxed) {
-                return Err("Download cancelled".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(65));
-            let downloaded = (total * step) / steps;
-            set_shared_phase(
-                shared_phase,
-                UpdatePhase::Downloading {
-                    release: release.clone(),
-                    downloaded_bytes: downloaded,
-                    total_bytes: Some(total),
-                },
-            );
-        }
-        let marker_path = cache_dir.join(format!(
-            "wirefin-preview-{}.txt",
-            normalize_version(&release.version)
-        ));
-        let marker_body = format!(
-            "Wirefin preview update package v{}\nThis is a simulated demo download.\n",
-            normalize_version(&release.version)
-        );
-        fs::write(&marker_path, marker_body)
-            .map_err(|e| format!("Failed to write preview marker: {e}"))?;
-        return Ok((marker_path, true));
-    }
-
     let filename = sanitize_asset_filename(release);
     let final_path = cache_dir.join(&filename);
     let part_path = cache_dir.join(format!("{filename}.part"));
@@ -782,16 +749,7 @@ pub fn download_update_blocking(
     Ok((final_path, verified))
 }
 
-pub fn install_and_restart(release: &UpdateReleaseInfo, package_path: &Path) -> Result<(), String> {
-    if release.download_url == "mock://demo" {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
-        Command::new(exe)
-            .spawn()
-            .map_err(|e| format!("Failed to relaunch Wirefin: {e}"))?;
-        return Ok(());
-    }
-
+pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
     let lower = package_path
         .to_string_lossy()
         .to_ascii_lowercase();
@@ -862,37 +820,6 @@ pub fn install_and_restart(release: &UpdateReleaseInfo, package_path: &Path) -> 
             "Unsupported update package format: {}",
             package_path.display()
         ))
-    }
-}
-
-pub fn demo_release_info(current_version: &str) -> UpdateReleaseInfo {
-    let ([major, minor, _patch], _) = split_semver(current_version);
-    let next_ver = format!("{major}.{}.0", minor + 1);
-    let release_notes = match current_lang() {
-        UiLang::ZhCn => [
-            "• 新增应用内自动更新检测、后台下载与一键重启安装体验",
-            "• 优化 TLS 1.3 / TLCP 解密记录展示与报文诊断延迟色标",
-            "• 改进大规模抓包会话列表滚动帧率与内存占用",
-            "• 修复部分网卡切换后 BPF 过滤规则未及时生效的问题",
-        ]
-        .join("\n"),
-        UiLang::EnUs => [
-            "• Added in-app auto-update checking, background downloads, and one-click restart install",
-            "• Improved TLS 1.3 / TLCP decrypted record rendering and latency diagnostic badges",
-            "• Boosted scroll frame rate and reduced memory usage for large capture sessions",
-            "• Fixed BPF filter rule refresh when switching capture interfaces",
-        ]
-        .join("\n"),
-    };
-
-    UpdateReleaseInfo {
-        version: next_ver.clone(),
-        published_at: Some("2026-12-22".to_string()),
-        release_notes,
-        download_url: "mock://demo".to_string(),
-        asset_name: Some(format!("Wirefin-{next_ver}-macos-arm64.dmg")),
-        size_bytes: Some(33_554_432),
-        sha256: None,
     }
 }
 
@@ -978,7 +905,15 @@ mod tests {
 
     #[test]
     fn phase_actionable_and_progress_ratio() {
-        let info = demo_release_info("0.1.0");
+        let info = UpdateReleaseInfo {
+            version: "0.2.0".to_string(),
+            published_at: Some("2026-12-22".to_string()),
+            release_notes: "- Release notes".to_string(),
+            download_url: "https://example.com/wirefin-0.2.0.dmg".to_string(),
+            asset_name: Some("wirefin-0.2.0.dmg".to_string()),
+            size_bytes: Some(200),
+            sha256: None,
+        };
         assert!(!UpdatePhase::Idle.has_actionable_update());
         assert!(!UpdatePhase::Checking.has_actionable_update());
         assert!(UpdatePhase::Checking.is_busy());

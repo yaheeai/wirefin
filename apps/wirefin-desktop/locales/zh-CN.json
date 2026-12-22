@@ -136,6 +136,5 @@
   "update.settings.feed_label": "更新源地址（JSON Manifest 或 GitHub/Gitea Releases API）",
   "update.settings.feed_placeholder": "https://example.com/wirefin/latest.json",
   "update.settings.check_now": "检查更新",
-  "update.settings.open_dialog": "打开更新弹窗",
-  "update.settings.preview_update": "模拟新版本"
+  "update.settings.open_dialog": "打开更新弹窗"
 }

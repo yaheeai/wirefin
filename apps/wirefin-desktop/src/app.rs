@@ -69,8 +69,8 @@ use crate::ui_tokens::{
     apply_wirefin_theme, layer_badge_colors, proto_badge_colors, tokens, ui_palette,
 };
 use crate::updater::{
-    UpdatePhase, UpdateReleaseInfo, check_for_update_blocking, demo_release_info,
-    download_update_blocking, effective_feed_url, install_and_restart,
+    UpdatePhase, UpdateReleaseInfo, check_for_update_blocking, download_update_blocking,
+    effective_feed_url, install_and_restart,
 };
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
@@ -241,18 +241,9 @@ impl WirefinApp {
             }
             s
         });
-        let demo_update_enabled = std::env::var("WIREFIN_DEMO_UPDATE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
-        let initial_update_phase = if demo_update_enabled {
-            UpdatePhase::Available(demo_release_info(APP_VERSION))
-        } else {
-            UpdatePhase::Idle
-        };
+        let initial_update_phase = UpdatePhase::Idle;
         let update_shared = Arc::new(Mutex::new(initial_update_phase.clone()));
-        if !demo_update_enabled
-            && let Some(feed_url) = effective_feed_url(&initial_settings.update_feed_url)
-        {
+        if let Some(feed_url) = effective_feed_url(&initial_settings.update_feed_url) {
             let shared = Arc::clone(&update_shared);
             let current_ver = APP_VERSION.to_string();
             std::thread::spawn(move || {
@@ -591,7 +582,7 @@ impl WirefinApp {
             ..
         } = self.update_phase.clone()
         {
-            match install_and_restart(&release, &package_path) {
+            match install_and_restart(&package_path) {
                 Ok(()) => cx.quit(),
                 Err(err) => {
                     let next = UpdatePhase::Error {
@@ -607,21 +598,6 @@ impl WirefinApp {
                 }
             }
         }
-    }
-
-    fn trigger_demo_update(&mut self, cx: &mut Context<Self>) {
-        let release = demo_release_info(APP_VERSION);
-        let ver = release.version.clone();
-        let next = UpdatePhase::Available(release);
-        self.update_phase = next.clone();
-        if let Ok(mut guard) = self.update_shared.lock() {
-            *guard = next;
-        }
-        self.update_status = crate::tr_fmt!(
-            "发现模拟新版本 v{ver}",
-            "Simulated update v{ver} ready"
-        );
-        cx.notify();
     }
 
     fn send_ai_question(&mut self, question: String, digest_text: String, cx: &mut Context<Self>) {
@@ -7879,15 +7855,6 @@ impl WirefinApp {
                                             .flex_shrink_0()
                                             .gap(tokens::SPACE_1_5)
                                             .items_center()
-                                            .child(
-                                                Button::new("update-preview-btn")
-                                                    .ghost()
-                                                    .small()
-                                                    .label(self.t("update.settings.preview_update"))
-                                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                                        this.trigger_demo_update(cx);
-                                                    })),
-                                            )
                                             .child(
                                                 Button::new("update-check-btn")
                                                     .outline()

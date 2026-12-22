@@ -136,6 +136,5 @@
   "update.settings.feed_label": "Update Feed URL (JSON Manifest or GitHub/Gitea Releases API)",
   "update.settings.feed_placeholder": "https://example.com/wirefin/latest.json",
   "update.settings.check_now": "Check for Updates",
-  "update.settings.open_dialog": "Open Update Dialog",
-  "update.settings.preview_update": "Preview Update"
+  "update.settings.open_dialog": "Open Update Dialog"
 }
