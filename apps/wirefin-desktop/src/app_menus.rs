@@ -1,0 +1,264 @@
+//! Cross-platform application menu architecture.
+//!
+//! - On **macOS**, installs the native Apple top menu bar via `cx.set_menus(...)`
+//!   (`Wirefin / File / Capture / View / Tools / Help`), keeping the window
+//!   TitleBar clean and native.
+//! - On **Windows / Linux**, populates `gpui_kit::component::GlobalState` with the
+//!   exact same menu model (`File / Capture / View / Tools / Help`) so the
+//!   in-window `AppMenuBar` renders anchored, keyboard-navigable menus with zero
+//!   hardcoded pixel offsets.
+
+use gpui_kit::component::GlobalState;
+#[cfg(target_os = "macos")]
+use gpui_kit::SystemMenuType;
+use gpui_kit::{App, KeyBinding, Menu, MenuItem, actions};
+
+use crate::i18n::{self, UiLang};
+
+actions!(
+    wirefin,
+    [
+        QuitApp,
+        OpenCaptureFile,
+        CloseCapture,
+        ExportCurrentFlow,
+        ExportFilteredFlows,
+        ToggleLiveCapture,
+        OpenInterfacePicker,
+        ToggleTheme,
+        ToggleAi,
+        TogglePinSelected,
+        ToggleAllStages,
+        CycleTimeMode,
+        OpenFollowStream,
+        OpenExpertInfo,
+        OpenStats,
+        OpenTcpTrend,
+        OpenTlsKeylog,
+        OpenMcpSettings,
+        OpenSettings,
+        OpenShortcuts,
+        OpenCheckUpdate,
+        OpenAbout,
+        CloseOverlay,
+        FocusSearch
+    ]
+);
+
+/// Root keyboard context for Wirefin window actions.
+pub const ROOT_CONTEXT: &str = "Wirefin";
+/// Single-key shortcuts are suppressed while any text `Input` has focus.
+pub const SHORTCUT_CONTEXT: &str = "Wirefin && !Input";
+
+/// Registers all global & menu key bindings. Must be called BEFORE `sync_app_menus`
+/// so macOS native menu items display their exact right-aligned key equivalents.
+///
+/// Important: GPUI's macOS `create_menu_item` attaches the *earliest* matching
+/// keybinding to `NSMenuItem.keyEquivalent`. Every action that appears in the
+/// application menu bar MUST therefore have a `cmd-` / `ctrl-` modified binding
+/// registered *before* any unmodified single-key accelerator (`t`, `a`, `/`),
+/// otherwise AppKit would hijack bare letter typing inside text inputs.
+pub fn bind_app_keys(cx: &mut App) {
+    cx.bind_keys([
+        // 1. Platform-standard command chords FIRST (displayed in macOS native menu bar)
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-q", QuitApp, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-q", QuitApp, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-,", OpenSettings, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-,", OpenSettings, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-o", OpenCaptureFile, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-o", OpenCaptureFile, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-e", ExportCurrentFlow, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-e", ExportCurrentFlow, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-i", OpenInterfacePicker, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-a", ToggleAi, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-a", ToggleAi, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-t", ToggleTheme, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-t", ToggleTheme, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", FocusSearch, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-f", FocusSearch, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-/", OpenShortcuts, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-/", OpenShortcuts, Some(ROOT_CONTEXT)),
+        // 2. Single-key workspace accelerators AFTER menu chords (suppressed inside text inputs)
+        KeyBinding::new("t", ToggleTheme, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new("a", ToggleAi, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new("p", TogglePinSelected, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new("/", FocusSearch, Some(SHORTCUT_CONTEXT)),
+        KeyBinding::new("escape", CloseOverlay, Some(SHORTCUT_CONTEXT)),
+    ]);
+}
+
+/// Snapshot of runtime flags that affect menu item labels, checkmarks, or enabled states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppMenuState {
+    pub lang: UiLang,
+    pub capture_running: bool,
+    pub has_flows: bool,
+    pub has_selected_flow: bool,
+    pub has_sslkeylog: bool,
+    pub ai_open: bool,
+}
+
+impl AppMenuState {
+    pub fn initial(lang: UiLang) -> Self {
+        Self {
+            lang,
+            capture_running: false,
+            has_flows: false,
+            has_selected_flow: false,
+            has_sslkeylog: false,
+            ai_open: false,
+        }
+    }
+}
+
+fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> Vec<Menu> {
+    let t = |key: &'static str| i18n::t(state.lang, key);
+
+    let mut file_items = vec![
+        MenuItem::action(t("menu.file.open_pcap"), OpenCaptureFile),
+        MenuItem::separator(),
+        MenuItem::action(t("menu.file.export_flow"), ExportCurrentFlow)
+            .disabled(!state.has_selected_flow),
+        MenuItem::action(t("menu.file.export_filtered"), ExportFilteredFlows)
+            .disabled(!state.has_flows),
+    ];
+
+    if include_non_mac_app_items {
+        file_items.push(MenuItem::separator());
+        file_items.push(MenuItem::action(t("menu.app.settings"), OpenSettings));
+        file_items.push(MenuItem::separator());
+        file_items.push(MenuItem::action(t("menu.app.quit"), QuitApp));
+    }
+
+    let file_menu = Menu::new(t("menu.file")).items(file_items);
+
+    let capture_menu = Menu::new(t("menu.capture")).items([
+        MenuItem::action(
+            if state.capture_running {
+                t("menu.file.stop_capture")
+            } else {
+                t("menu.file.start_capture")
+            },
+            ToggleLiveCapture,
+        ),
+        MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
+        MenuItem::separator(),
+        MenuItem::action(t("menu.capture.clear"), CloseCapture)
+            .disabled(!state.has_flows && !state.capture_running),
+    ]);
+
+    let view_menu = Menu::new(t("menu.view")).items([
+        MenuItem::action(t("menu.view.ai_sidebar"), ToggleAi).checked(state.ai_open),
+        MenuItem::action(t("menu.view.toggle_theme"), ToggleTheme),
+        MenuItem::separator(),
+        MenuItem::action(t("menu.view.toggle_stages"), ToggleAllStages)
+            .disabled(!state.has_selected_flow),
+        MenuItem::action(t("menu.view.cycle_time"), CycleTimeMode).disabled(!state.has_flows),
+        MenuItem::action(t("menu.view.focus_filter"), FocusSearch).disabled(!state.has_flows),
+    ]);
+
+    let tools_menu = Menu::new(t("menu.tools")).items([
+        MenuItem::action(t("menu.tools.follow_stream"), OpenFollowStream)
+            .disabled(!state.has_selected_flow),
+        MenuItem::action(t("menu.tools.expert_info"), OpenExpertInfo).disabled(!state.has_flows),
+        MenuItem::action(t("menu.tools.stats"), OpenStats).disabled(!state.has_flows),
+        MenuItem::action(t("menu.tools.tcp_trend"), OpenTcpTrend)
+            .disabled(!state.has_selected_flow),
+        MenuItem::separator(),
+        MenuItem::action(
+            if state.has_sslkeylog {
+                t("menu.tools.tls_key_loaded")
+            } else {
+                t("menu.tools.tls_key")
+            },
+            OpenTlsKeylog,
+        )
+        .checked(state.has_sslkeylog),
+        MenuItem::action(t("menu.tools.mcp"), OpenMcpSettings),
+    ]);
+
+    let help_menu = Menu::new(t("menu.help")).items([
+        MenuItem::action(t("menu.help.shortcuts"), OpenShortcuts),
+        MenuItem::action(t("menu.help.check_update"), OpenCheckUpdate),
+        MenuItem::separator(),
+        MenuItem::action(t("menu.help.about"), OpenAbout),
+    ]);
+
+    vec![file_menu, capture_menu, view_menu, tools_menu, help_menu]
+}
+
+/// Installs or refreshes both the macOS native top menu bar and the cross-platform
+/// `GlobalState` menu registry (used by `AppMenuBar` on Windows & Linux).
+pub fn sync_app_menus(state: AppMenuState, cx: &mut App) {
+    // 1. Cross-platform in-window menu bar model (File / Capture / View / Tools / Help)
+    let window_menus = build_shared_menus(state, true);
+    GlobalState::global_mut(cx)
+        .set_app_menus(window_menus.into_iter().map(Menu::owned).collect());
+
+    // 2. macOS Apple native top menu bar (starts with the Wirefin Application Menu)
+    #[cfg(target_os = "macos")]
+    {
+        let t = |key: &'static str| i18n::t(state.lang, key);
+        let app_menu = Menu::new("Wirefin").items([
+            MenuItem::action(t("menu.app.about"), OpenAbout),
+            MenuItem::action(t("menu.help.check_update"), OpenCheckUpdate),
+            MenuItem::separator(),
+            MenuItem::action(t("menu.app.settings"), OpenSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu(t("menu.app.services"), SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action(t("menu.app.quit"), QuitApp),
+        ]);
+        let mut native_menus = vec![app_menu];
+        native_menus.extend(build_shared_menus(state, false));
+        cx.set_menus(native_menus);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let native_menus = build_shared_menus(state, true);
+        cx.set_menus(native_menus);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_menus_cover_five_top_level_groups() {
+        let menus = build_shared_menus(AppMenuState::initial(UiLang::EnUs), true);
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, vec!["File", "Capture", "View", "Tools", "Help"]);
+    }
+
+    #[test]
+    fn shared_menus_localize_to_chinese() {
+        let menus = build_shared_menus(AppMenuState::initial(UiLang::ZhCn), false);
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, vec!["文件", "捕获", "视图", "工具", "帮助"]);
+    }
+}
