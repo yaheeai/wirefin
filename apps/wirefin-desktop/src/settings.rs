@@ -5,6 +5,7 @@ use gpui_kit::component::ThemeMode;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::LanguagePreference;
+use crate::layout_tree::{FloatingRect, LayoutNode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -76,6 +77,12 @@ pub struct AppSettings {
     pub update_feed_url: String,
     #[serde(default)]
     pub decryption: DecryptionSettings,
+    #[serde(default)]
+    pub workspace_layout: Option<LayoutNode>,
+    #[serde(default)]
+    pub ai_floating: bool,
+    #[serde(default)]
+    pub ai_float_rect: FloatingRect,
 }
 
 impl AppSettings {
@@ -160,6 +167,9 @@ mod tests {
                     enabled: true,
                 }],
             },
+            workspace_layout: Some(LayoutNode::default_workspace()),
+            ai_floating: true,
+            ai_float_rect: FloatingRect::default(),
         };
         let raw = serde_json::to_string(&s).unwrap();
         let parsed: AppSettings = serde_json::from_str(&raw).unwrap();

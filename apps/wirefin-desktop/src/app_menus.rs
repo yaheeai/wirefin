@@ -27,6 +27,8 @@ actions!(
         OpenInterfacePicker,
         ToggleTheme,
         ToggleAi,
+        ToggleAiFloating,
+        ResetLayout,
         TogglePinSelected,
         ToggleAllStages,
         CycleTimeMode,
@@ -120,6 +122,7 @@ pub struct AppMenuState {
     pub has_selected_flow: bool,
     pub has_sslkeylog: bool,
     pub ai_open: bool,
+    pub ai_floating: bool,
 }
 
 impl AppMenuState {
@@ -132,6 +135,7 @@ impl AppMenuState {
             has_selected_flow: false,
             has_sslkeylog: false,
             ai_open: false,
+            ai_floating: false,
         }
     }
 
@@ -180,6 +184,12 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
         MenuItem::action(t("menu.view.ai_sidebar"), ToggleAi)
             .checked(state.ai_open)
             .disabled(!state.workspace_active()),
+        MenuItem::action(t("menu.view.ai_floating"), ToggleAiFloating)
+            .checked(state.ai_floating)
+            .disabled(!state.workspace_active()),
+        MenuItem::action(t("menu.view.reset_layout"), ResetLayout)
+            .disabled(!state.workspace_active()),
+        MenuItem::separator(),
         MenuItem::action(t("menu.view.toggle_theme"), ToggleTheme),
         MenuItem::separator(),
         MenuItem::action(t("menu.view.toggle_stages"), ToggleAllStages)

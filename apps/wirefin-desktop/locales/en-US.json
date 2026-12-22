@@ -16,7 +16,9 @@
   "menu.file.export_flow": "Export Current Flow (.pcapng)…",
   "menu.file.export_filtered": "Export Filtered Flows (.pcapng)…",
   "menu.file.export_dir": "Export Path Settings…",
-  "menu.view.ai_sidebar": "AI Assistant Sidebar",
+  "menu.view.ai_sidebar": "AI Assistant",
+  "menu.view.ai_floating": "Float AI Window",
+  "menu.view.reset_layout": "Reset Workspace Layout",
   "menu.view.toggle_theme": "Toggle Dark / Light Theme",
   "menu.view.toggle_stages": "Collapse / Expand All Stages",
   "menu.view.cycle_time": "Cycle Timeline Format",
@@ -167,5 +169,14 @@
   "ai.composer.drag_tip": "Drag flow or packet",
   "ai.composer.clear_attachments": "Clear",
   "ai.digest.empty": "No flows or packets attached. Drag flows/packets here, add via context menu, or type #ID in the prompt.",
-  "ai.hint.no_context": "AI does not attach flows by default. Drag a flow or packet here, right-click a flow to add it to AI context, or type #ID (e.g. #9) in the input first."
+  "ai.hint.no_context": "AI does not attach flows by default. Drag a flow or packet here, right-click a flow to add it to AI context, or type #ID (e.g. #9) in the input first.",
+  "ai.window.float": "Pop out as Floating Window",
+  "ai.window.dock": "Dock Back to Workspace",
+  "layout.drop.left": "Split Left",
+  "layout.drop.right": "Split Right",
+  "layout.drop.top": "Split Top",
+  "layout.drop.bottom": "Split Bottom",
+  "layout.drop.swap": "Swap Pane",
+  "layout.reset_done": "Workspace layout reset",
+  "filter.autocomplete.hint": "↑↓ Select · Tab/Enter Accept · Esc Dismiss"
 }

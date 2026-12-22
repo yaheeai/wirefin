@@ -3,6 +3,7 @@ mod app_menus;
 mod display_filter;
 mod expert_info;
 mod i18n;
+mod layout_tree;
 mod settings;
 mod sm2_decrypt;
 mod sslkeylog;

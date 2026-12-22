@@ -16,7 +16,9 @@
   "menu.file.export_flow": "导出当前流 (.pcapng)…",
   "menu.file.export_filtered": "导出筛选结果 (.pcapng)…",
   "menu.file.export_dir": "导出路径设置…",
-  "menu.view.ai_sidebar": "AI 助手侧栏",
+  "menu.view.ai_sidebar": "AI 助手",
+  "menu.view.ai_floating": "AI 悬浮窗口",
+  "menu.view.reset_layout": "重置窗口布局",
   "menu.view.toggle_theme": "切换深色 / 浅色主题",
   "menu.view.toggle_stages": "折叠 / 展开全部阶段",
   "menu.view.cycle_time": "切换时间轴格式",
@@ -167,5 +169,14 @@
   "ai.composer.drag_tip": "可拖入流或报文",
   "ai.composer.clear_attachments": "清空上下文",
   "ai.digest.empty": "当前未引入任何会话或报文。可拖入左侧会话/请求报文，右键添加到上下文，或在输入框中输入 #编号。",
-  "ai.hint.no_context": "AI 默认不自动引入会话。请先从左侧拖入会话或请求报文、右键流「添加到 AI 上下文」，或在输入框中输入 #编号（如 #9）后再使用快捷诊断。"
+  "ai.hint.no_context": "AI 默认不自动引入会话。请先从左侧拖入会话或请求报文、右键流「添加到 AI 上下文」，或在输入框中输入 #编号（如 #9）后再使用快捷诊断。",
+  "ai.window.float": "切换为悬浮窗口",
+  "ai.window.dock": "停靠回主布局",
+  "layout.drop.left": "左侧分屏",
+  "layout.drop.right": "右侧分屏",
+  "layout.drop.top": "上方分屏",
+  "layout.drop.bottom": "下方分屏",
+  "layout.drop.swap": "交换位置",
+  "layout.reset_done": "已重置窗口布局",
+  "filter.autocomplete.hint": "↑↓ 选择 · Tab/Enter 补全 · Esc 关闭"
 }

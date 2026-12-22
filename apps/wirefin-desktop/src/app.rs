@@ -11,13 +11,13 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, ThemeMode, TitleBar, h_flex, h_resizable,
-    resizable_panel, v_flex,
+    resizable_panel, v_flex, v_resizable,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, ScrollHandle, SharedString, Window, div,
-    point, px,
+    AnyElement, App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    Render, ScrollHandle, SharedString, Window, deferred, div, point, px, relative,
 };
 use wirefin_ai::{
     AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig, ProviderPreset,
@@ -38,8 +38,8 @@ use crate::app_menus::{
     AppMenuState, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
     ExportFilteredFlows, FocusSearch, OpenAbout, OpenCaptureFile, OpenCheckUpdate, OpenExpertInfo,
     OpenFollowStream, OpenInterfacePicker, OpenMcpSettings, OpenSettings, OpenShortcuts, OpenStats,
-    OpenTcpTrend, OpenTlsKeylog, ROOT_CONTEXT, ToggleAi, ToggleAllStages, ToggleLiveCapture,
-    TogglePinSelected, ToggleTheme, sync_app_menus,
+    OpenTcpTrend, OpenTlsKeylog, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating,
+    ToggleAllStages, ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{
@@ -47,6 +47,7 @@ use crate::expert_info::{
     highest_packet_severity, latency_share_pct,
 };
 use crate::i18n::{self, LanguagePreference, UiLang};
+use crate::layout_tree::{DropZone, FloatingRect, LayoutNode, PaneKind, SplitAxis};
 use crate::settings::{AppSettings, Sm2KeyBinding, ThemePreference};
 use crate::sm2_decrypt::{Sm2PrivateKey, load_sm2_private_key_file};
 use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog, parse_sslkeylog_text};
@@ -194,6 +195,57 @@ impl Render for AiDragPreview {
     }
 }
 
+/// Drag payload for arbitrary shell-like pane rearrangement across the workspace split tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaneDragPayload(PaneKind);
+
+/// Translucent floating preview ghost rendered under the cursor while dragging a workspace pane.
+struct PaneDragPreview(PaneKind);
+
+impl Render for PaneDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        h_flex()
+            .px(tokens::SPACE_2)
+            .py(tokens::SPACE_1)
+            .gap(tokens::SPACE_1_5)
+            .items_center()
+            .rounded(tokens::RADIUS_MD)
+            .border_1()
+            .border_color(pal.primary)
+            .bg(pal.surface)
+            .shadow_md()
+            .child(wf_icon_colored(
+                IconName::LayoutDashboard,
+                tokens::ICON_XS,
+                pal.primary,
+            ))
+            .child(
+                div()
+                    .text_size(tokens::FONT_COMPACT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.fg)
+                    .child(self.0.display_label()),
+            )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatDragMode {
+    Move,
+    ResizeE,
+    ResizeW,
+    ResizeS,
+    ResizeSe,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FloatDragState {
+    mode: FloatDragMode,
+    start_mouse: Point<Pixels>,
+    start_rect: FloatingRect,
+}
+
 /// Extracts `#<id>` flow references mentioned in an AI prompt (e.g. `#12`, `对比 #3 和 #7`).
 fn extract_mentioned_flow_ids(text: &str) -> Vec<FlowId> {
     let mut out = Vec::new();
@@ -323,6 +375,14 @@ pub(crate) struct WirefinApp {
     sslkeylog_status: String,
     flow_ctx_pos: Option<Point<Pixels>>,
     last_menu_state: Option<AppMenuState>,
+    df_sug_index: usize,
+    df_sug_dismissed: bool,
+    layout_tree: LayoutNode,
+    layout_version: u64,
+    dragging_pane: Option<PaneKind>,
+    ai_floating: bool,
+    ai_float_rect: FloatingRect,
+    ai_float_drag: Option<FloatDragState>,
     #[cfg(not(target_os = "macos"))]
     app_menu_bar: Entity<AppMenuBar>,
 }
@@ -345,6 +405,17 @@ impl WirefinApp {
             InputState::new(window, cx)
                 .placeholder(crate::i18n::tr("搜索 Host/端口，或 ip.addr == / tcp.port == 443"))
         });
+        cx.observe(&search_input, |this, inp, cx| {
+            let next = inp.read(cx).value().to_string();
+            if this.filter.search_text != next {
+                this.filter.search_text = next;
+                this.df_sug_dismissed = false;
+                this.df_sug_index = 0;
+                this.reconcile_selection();
+                cx.notify();
+            }
+        })
+        .detach();
         let ai_endpoint_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入新的 Endpoint 后点保存")));
         let ai_env_input =
@@ -452,6 +523,14 @@ impl WirefinApp {
         #[cfg(not(target_os = "macos"))]
         let app_menu_bar = AppMenuBar::new(cx);
 
+        let mut initial_layout = initial_settings
+            .workspace_layout
+            .clone()
+            .unwrap_or_else(LayoutNode::default_workspace);
+        initial_layout.ensure_all_panes();
+        let initial_ai_floating = initial_settings.ai_floating;
+        let initial_ai_float_rect = initial_settings.ai_float_rect;
+
         Self {
             focus_handle: cx.focus_handle(),
             search_input,
@@ -533,6 +612,14 @@ impl WirefinApp {
             sslkeylog_status: String::new(),
             flow_ctx_pos: None,
             last_menu_state: None,
+            df_sug_index: 0,
+            df_sug_dismissed: false,
+            layout_tree: initial_layout,
+            layout_version: 0,
+            dragging_pane: None,
+            ai_floating: initial_ai_floating,
+            ai_float_rect: initial_ai_float_rect,
+            ai_float_drag: None,
             #[cfg(not(target_os = "macos"))]
             app_menu_bar,
         }
@@ -1651,6 +1738,7 @@ impl WirefinApp {
             has_selected_flow: self.current_flow().is_some_and(|f| f.packet_count() > 0),
             has_sslkeylog: self.has_any_decryption_keys(),
             ai_open: self.ai_open,
+            ai_floating: self.ai_floating,
         }
     }
 
@@ -2065,6 +2153,71 @@ impl WirefinApp {
 
     fn on_toggle_ai(&mut self, _: &ToggleAi, _window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_ai(cx);
+    }
+
+    fn toggle_ai_floating(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.ai_open {
+            self.ai_open = true;
+            self.ai_floating = true;
+        } else {
+            self.ai_floating = !self.ai_floating;
+        }
+        if self.ai_floating {
+            let vp = window.viewport_size();
+            self.ai_float_rect = self
+                .ai_float_rect
+                .resolve_clamped(f32::from(vp.width), f32::from(vp.height));
+        }
+        self.layout_version = self.layout_version.wrapping_add(1);
+        self.persist_layout_settings();
+        cx.notify();
+    }
+
+    fn on_toggle_ai_floating(
+        &mut self,
+        _: &ToggleAiFloating,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_ai_floating(window, cx);
+    }
+
+    fn reset_workspace_layout(&mut self, cx: &mut Context<Self>) {
+        self.layout_tree = LayoutNode::default_workspace();
+        self.ai_floating = false;
+        self.ai_float_rect = FloatingRect::default();
+        self.ai_float_drag = None;
+        self.dragging_pane = None;
+        self.layout_version = self.layout_version.wrapping_add(1);
+        self.persist_layout_settings();
+        self.update_status = self.t("layout.reset_done").to_string();
+        cx.notify();
+    }
+
+    fn on_reset_layout(&mut self, _: &ResetLayout, _window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_workspace_layout(cx);
+    }
+
+    fn apply_pane_drop(
+        &mut self,
+        src: PaneKind,
+        dst: PaneKind,
+        zone: DropZone,
+        cx: &mut Context<Self>,
+    ) {
+        self.dragging_pane = None;
+        if self.layout_tree.move_pane(src, dst, zone) {
+            self.layout_version = self.layout_version.wrapping_add(1);
+            self.persist_layout_settings();
+        }
+        cx.notify();
+    }
+
+    fn persist_layout_settings(&mut self) {
+        self.app_settings.workspace_layout = Some(self.layout_tree.clone());
+        self.app_settings.ai_floating = self.ai_floating;
+        self.app_settings.ai_float_rect = self.ai_float_rect;
+        let _ = self.app_settings.save();
     }
 
     fn on_toggle_pin_selected(
@@ -4062,7 +4215,25 @@ impl WirefinApp {
                     .border_color(border)
                     .child(
                         h_flex()
-                            .gap_2()
+                            .id("pane-drag-flows")
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .cursor_grab()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    this.dragging_pane = Some(PaneKind::Flows);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_drag(PaneDragPayload(PaneKind::Flows), |payload, _, _, cx| {
+                                cx.new(|_| PaneDragPreview(payload.0))
+                            })
+                            .child(wf_icon_colored(
+                                IconName::GripVertical,
+                                tokens::ICON_XS,
+                                muted,
+                            ))
                             .child(
                                 div()
                                     .text_size(tokens::FONT_COMPACT)
@@ -4289,12 +4460,24 @@ impl WirefinApp {
         let mono = cx.theme().mono_font_family.clone();
         let df_status = crate::display_filter::parse_display_filter(&self.filter.search_text);
         let has_text = !self.filter.search_text.trim().is_empty();
-        let show_suggestions = search_focused || has_text;
-        let suggestions = if show_suggestions {
+        let suggestions: Vec<_> = if search_focused && has_text && !self.df_sug_dismissed {
             crate::display_filter::suggest_completions(&self.filter.search_text)
+                .into_iter()
+                .take(10)
+                .collect()
         } else {
             Vec::new()
         };
+        let show_dropdown = !suggestions.is_empty();
+        let selected_idx = if suggestions.is_empty() {
+            0
+        } else {
+            self.df_sug_index.min(suggestions.len() - 1)
+        };
+        let kb_suggestions: Vec<String> = suggestions
+            .iter()
+            .map(|s| s.insert_text.clone())
+            .collect();
 
         let border_col = match &df_status {
             DisplayFilterStatus::Expr(_) => pal.green,
@@ -4303,157 +4486,274 @@ impl WirefinApp {
             _ => pal.border,
         };
 
-        v_flex()
+        let mut dropdown_rows = v_flex()
+            .id("df-autocomplete-list")
             .w_full()
-            .px_3()
-            .py(px(6.))
-            .gap(px(6.))
-            .bg(pal.shell)
-            .border_b_1()
-            .border_color(pal.border)
-            .child(
+            .max_h(px(236.))
+            .overflow_y_scroll()
+            .gap(px(1.));
+
+        for (idx, sug) in suggestions.iter().enumerate() {
+            let insert = sug.insert_text.clone();
+            let label = sug.label.clone();
+            let desc = crate::i18n::tr(sug.desc);
+            let is_active = idx == selected_idx;
+            let kind_color = match sug.kind {
+                "field" => pal.primary,
+                "proto" => pal.brand,
+                "op" => pal.amber,
+                "value" => pal.green,
+                _ => pal.fg,
+            };
+            let kind_tag = match sug.kind {
+                "field" => "FIELD",
+                "proto" => "PROTO",
+                "op" => "OP",
+                "value" => "VAL",
+                _ => "LOGIC",
+            };
+            let row_bg = if is_active {
+                pal.primary
+            } else {
+                pal.transparent
+            };
+            let label_fg = if is_active {
+                pal.primary_fg
+            } else {
+                kind_color
+            };
+            let desc_fg = if is_active {
+                pal.primary_fg
+            } else {
+                pal.muted
+            };
+            let tag_fg = if is_active {
+                pal.primary_fg
+            } else {
+                pal.faint
+            };
+
+            dropdown_rows = dropdown_rows.child(
                 h_flex()
-                    .w_full()
+                    .id(("df-sug", idx))
+                    .h(tokens::MENU_ITEM_H)
+                    .px(tokens::MENU_ITEM_PX)
+                    .gap(tokens::SPACE_2)
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(tokens::FONT_CAPTION)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.muted)
-                            .child(crate::i18n::tr("显示过滤")),
+                    .justify_between()
+                    .rounded(tokens::RADIUS_MD)
+                    .bg(row_bg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.primary).text_color(pal.primary_fg))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let next_val = insert.clone();
+                            this.filter.search_text = next_val.clone();
+                            this.df_sug_index = 0;
+                            this.df_sug_dismissed = false;
+                            this.search_input.update(cx, |input, cx| {
+                                input.set_value(next_val, window, cx);
+                            });
+                            let handle = this.search_input.read(cx).focus_handle(cx);
+                            handle.focus(window, cx);
+                            this.reconcile_selection();
+                            cx.notify();
+                        }),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .rounded(tokens::RADIUS_MD)
-                            .border_1()
-                            .border_color(border_col)
-                            .bg(pal.surface)
+                            .gap(tokens::SPACE_2)
+                            .items_center()
                             .child(
-                                wf_input(&self.search_input)
-                                    .appearance(false)
-                                    .bordered(false),
-                            ),
-                    )
-                    .when_some(
-                        match &df_status {
-                            DisplayFilterStatus::Expr(_) => Some((
-                                crate::i18n::tr("规则生效").to_string(),
-                                pal.green,
-                                pal.green_bg,
-                            )),
-                            DisplayFilterStatus::Invalid(err) => {
-                                Some((err.clone(), pal.red, pal.red_bg))
-                            }
-                            _ => None,
-                        },
-                        |el, (msg, fg_col, bg_col)| {
-                            el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .max_w(px(280.))
-                                    .px_2()
-                                    .py(px(4.))
-                                    .rounded(tokens::RADIUS_SM)
-                                    .bg(bg_col)
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .text_color(fg_col)
-                                    .truncate()
-                                    .child(msg),
-                            )
-                        },
-                    )
-                    .when(has_text, |el| {
-                        el.child(
-                            Button::new("df-clear-btn")
-                                .ghost()
-                                .small()
-                                .label(crate::i18n::tr("清空"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.filter.search_text.clear();
-                                    this.search_input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
-                                    this.reconcile_selection();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
-            .when(!suggestions.is_empty(), |el| {
-                let mut row = h_flex()
-                    .w_full()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(tokens::FONT_CAPTION)
-                            .text_color(pal.muted)
-                            .child(crate::i18n::tr("补全建议：")),
-                    );
-
-                for (idx, sug) in suggestions.into_iter().take(10).enumerate() {
-                    let insert = sug.insert_text.clone();
-                    let label = sug.label.clone();
-                    let desc = crate::i18n::tr(sug.desc);
-                    let kind_color = match sug.kind {
-                        "field" => pal.primary,
-                        "proto" => pal.brand,
-                        "op" => pal.amber,
-                        "value" => pal.green,
-                        _ => pal.fg,
-                    };
-                    row = row.child(
-                        h_flex()
-                            .id(("df-sug", idx))
-                            .px(px(7.))
-                            .py(px(3.))
-                            .gap(px(5.))
-                            .items_center()
-                            .rounded(tokens::RADIUS_MD)
-                            .border_1()
-                            .border_color(pal.border)
-                            .bg(pal.surface)
-                            .cursor_pointer()
-                            .hover(move |s| s.border_color(kind_color).bg(pal.surface_hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let next_val = insert.clone();
-                                    this.filter.search_text = next_val.clone();
-                                    this.search_input.update(cx, |input, cx| {
-                                        input.set_value(next_val, window, cx);
-                                    });
-                                    let handle = this.search_input.read(cx).focus_handle(cx);
-                                    handle.focus(window, cx);
-                                    this.reconcile_selection();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(kind_color)
+                                    .text_color(label_fg)
                                     .child(SharedString::from(label)),
                             )
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(tokens::FONT_CAPTION)
-                                    .text_color(pal.muted)
+                                    .text_color(desc_fg)
                                     .child(desc),
                             ),
-                    );
-                }
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_MICRO)
+                            .text_color(tag_fg)
+                            .child(kind_tag),
+                    ),
+            );
+        }
 
-                el.child(row)
+        h_flex()
+            .w_full()
+            .px(tokens::SPACE_3)
+            .py(tokens::SPACE_1_5)
+            .items_center()
+            .gap(tokens::SPACE_2)
+            .bg(pal.shell)
+            .border_b_1()
+            .border_color(pal.border)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(tokens::FONT_CAPTION)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.muted)
+                    .child(crate::i18n::tr("显示过滤")),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(tokens::RADIUS_MD)
+                    .border_1()
+                    .border_color(border_col)
+                    .bg(pal.surface)
+                    .capture_key_down(cx.listener(
+                        move |this, ev: &KeyDownEvent, window, cx| {
+                            if !show_dropdown || kb_suggestions.is_empty() {
+                                return;
+                            }
+                            let key = ev.keystroke.key.as_str();
+                            match key {
+                                "down" => {
+                                    this.df_sug_index =
+                                        (this.df_sug_index + 1) % kb_suggestions.len();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                "up" => {
+                                    this.df_sug_index = if this.df_sug_index == 0 {
+                                        kb_suggestions.len() - 1
+                                    } else {
+                                        this.df_sug_index - 1
+                                    };
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                "tab" | "enter" => {
+                                    let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
+                                    let next_val = kb_suggestions[pick].clone();
+                                    this.filter.search_text = next_val.clone();
+                                    this.df_sug_index = 0;
+                                    this.df_sug_dismissed = false;
+                                    this.search_input.update(cx, |input, cx| {
+                                        input.set_value(next_val, window, cx);
+                                    });
+                                    this.reconcile_selection();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                "escape" => {
+                                    this.df_sug_dismissed = true;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                                _ => {}
+                            }
+                        },
+                    ))
+                    .child(
+                        wf_input(&self.search_input)
+                            .appearance(false)
+                            .bordered(false),
+                    )
+                    .when(show_dropdown, |el| {
+                        el.child(
+                            deferred(
+                                v_flex()
+                                    .id("df-autocomplete-popover")
+                                    .occlude()
+                                    .absolute()
+                                    .top_full()
+                                    .left_0()
+                                    .mt(tokens::MENU_OFFSET)
+                                    .w(px(440.))
+                                    .max_w(px(540.))
+                                    .p(tokens::MENU_PADDING)
+                                    .gap(tokens::SPACE_1)
+                                    .rounded(tokens::RADIUS_POPOVER)
+                                    .border_1()
+                                    .border_color(pal.border_strong)
+                                    .bg(pal.surface)
+                                    .shadow_md()
+                                    .child(dropdown_rows)
+                                    .child(
+                                        h_flex()
+                                            .px(tokens::MENU_ITEM_PX)
+                                            .pt(tokens::SPACE_1)
+                                            .pb(tokens::SPACE_0_5)
+                                            .border_t_1()
+                                            .border_color(pal.border)
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.faint)
+                                            .child(self.t("filter.autocomplete.hint")),
+                                    ),
+                            )
+                            .with_priority(20),
+                        )
+                    }),
+            )
+            .when_some(
+                match &df_status {
+                    DisplayFilterStatus::Expr(_) => Some((
+                        crate::i18n::tr("规则生效").to_string(),
+                        pal.green,
+                        pal.green_bg,
+                    )),
+                    DisplayFilterStatus::Invalid(err) => {
+                        Some((err.clone(), pal.red, pal.red_bg))
+                    }
+                    _ => None,
+                },
+                |el, (msg, fg_col, bg_col)| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(280.))
+                            .px(tokens::SPACE_2)
+                            .py(tokens::SPACE_1)
+                            .rounded(tokens::RADIUS_SM)
+                            .bg(bg_col)
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(fg_col)
+                            .truncate()
+                            .child(msg),
+                    )
+                },
+            )
+            .when(has_text, |el| {
+                el.child(
+                    Button::new("df-clear-btn")
+                        .ghost()
+                        .small()
+                        .label(crate::i18n::tr("清空"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.filter.search_text.clear();
+                            this.df_sug_dismissed = false;
+                            this.df_sug_index = 0;
+                            this.search_input.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                            });
+                            this.reconcile_selection();
+                            cx.notify();
+                        })),
+                )
             })
     }
 
@@ -4472,7 +4772,26 @@ impl WirefinApp {
             return v_flex()
                 .size_full()
                 .bg(bg)
-                .child(Self::panel_header("TIMEFLOW", crate::i18n::tr("阶段时序"), cx))
+                .child(
+                    div()
+                        .id("pane-drag-timeflow-empty")
+                        .cursor_grab()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _window, cx| {
+                                this.dragging_pane = Some(PaneKind::Timeflow);
+                                cx.notify();
+                            }),
+                        )
+                        .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, _, _, cx| {
+                            cx.new(|_| PaneDragPreview(payload.0))
+                        })
+                        .child(Self::panel_header(
+                            "TIMEFLOW",
+                            crate::i18n::tr("阶段时序"),
+                            cx,
+                        )),
+                )
                 .child(
                     v_flex()
                         .flex_1()
@@ -5098,10 +5417,27 @@ impl WirefinApp {
                     .border_color(border)
                     .child(
                         h_flex()
+                            .id("pane-drag-timeflow")
                             .flex_1()
                             .min_w_0()
                             .gap_2()
                             .items_center()
+                            .cursor_grab()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    this.dragging_pane = Some(PaneKind::Timeflow);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, _, _, cx| {
+                                cx.new(|_| PaneDragPreview(payload.0))
+                            })
+                            .child(wf_icon_colored(
+                                IconName::GripVertical,
+                                tokens::ICON_XS,
+                                muted,
+                            ))
                             .when(show_distinct_service, |el| {
                                 el.child(
                                     div()
@@ -6233,11 +6569,33 @@ impl WirefinApp {
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_COMPACT)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(SharedString::from(header_title)),
+                        h_flex()
+                            .id("pane-drag-packet")
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .cursor_grab()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    this.dragging_pane = Some(PaneKind::Packet);
+                                    cx.notify();
+                                }),
+                            )
+                            .on_drag(PaneDragPayload(PaneKind::Packet), |payload, _, _, cx| {
+                                cx.new(|_| PaneDragPreview(payload.0))
+                            })
+                            .child(wf_icon_colored(
+                                IconName::GripVertical,
+                                tokens::ICON_XS,
+                                muted,
+                            ))
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(SharedString::from(header_title)),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -6351,7 +6709,7 @@ impl WirefinApp {
         }))
     }
 
-    fn render_ai(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_ai(&self, is_floating: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
@@ -6865,6 +7223,11 @@ impl WirefinApp {
             // Clean 36px pane header matching FLOWS / TIMEFLOW / Packet Inspector (100% Lucide icons)
             .child(
                 h_flex()
+                    .id(if is_floating {
+                        "ai-float-header"
+                    } else {
+                        "ai-docked-header"
+                    })
                     .h(px(36.))
                     .px(tokens::SPACE_3)
                     .flex_shrink_0()
@@ -6873,10 +7236,54 @@ impl WirefinApp {
                     .border_b_1()
                     .border_color(pal.border)
                     .bg(pal.shell)
+                    .when(is_floating, |el| {
+                        el.rounded_tl(tokens::RADIUS_MODAL_INNER)
+                            .rounded_tr(tokens::RADIUS_MODAL_INNER)
+                            .cursor_grab()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    let vp = window.viewport_size();
+                                    let rect = this.ai_float_rect.resolve_clamped(
+                                        f32::from(vp.width),
+                                        f32::from(vp.height),
+                                    );
+                                    this.ai_float_rect = rect;
+                                    this.ai_float_drag = Some(FloatDragState {
+                                        mode: FloatDragMode::Move,
+                                        start_mouse: ev.position,
+                                        start_rect: rect,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                    })
                     .child(
                         h_flex()
+                            .id("pane-drag-ai")
                             .gap(tokens::SPACE_1_5)
                             .items_center()
+                            .when(!is_floating, |el| {
+                                el.cursor_grab()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _window, cx| {
+                                            this.dragging_pane = Some(PaneKind::Ai);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_drag(
+                                        PaneDragPayload(PaneKind::Ai),
+                                        |payload, _, _, cx| {
+                                            cx.new(|_| PaneDragPreview(payload.0))
+                                        },
+                                    )
+                                    .child(wf_icon_colored(
+                                        IconName::GripVertical,
+                                        tokens::ICON_XS,
+                                        pal.muted,
+                                    ))
+                            })
                             .child(wf_icon_colored(
                                 IconName::Sparkles,
                                 tokens::ICON_SM,
@@ -6894,6 +7301,24 @@ impl WirefinApp {
                         h_flex()
                             .gap(tokens::SPACE_0_5)
                             .items_center()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                toolbar_icon_btn(
+                                    "ai-toggle-float",
+                                    if is_floating {
+                                        IconName::PanelRight
+                                    } else {
+                                        IconName::PictureInPicture2
+                                    },
+                                    is_floating,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_ai_floating(window, cx);
+                                })),
+                            )
                             .child(
                                 toolbar_icon_btn("ai-new-chat", IconName::Plus, false, pal)
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -6912,6 +7337,7 @@ impl WirefinApp {
                                 toolbar_icon_btn("ai-close-panel", IconName::Close, false, pal)
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ai_open = false;
+                                        this.ai_float_drag = None;
                                         cx.notify();
                                     })),
                             ),
@@ -7163,6 +7589,309 @@ impl WirefinApp {
                                     ),
                             ),
                     ),
+            )
+    }
+
+    fn render_pane_content(&self, pane: PaneKind, cx: &mut Context<Self>) -> AnyElement {
+        match pane {
+            PaneKind::Flows => self.render_flows(cx).into_any_element(),
+            PaneKind::Timeflow => self.render_timeflow(cx).into_any_element(),
+            PaneKind::Packet => self.render_packet(cx).into_any_element(),
+            PaneKind::Ai => self.render_ai(false, cx).into_any_element(),
+        }
+    }
+
+    fn wrap_dockable_pane(
+        &self,
+        kind: PaneKind,
+        content: AnyElement,
+        active_drag: Option<PaneKind>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let show_zones = active_drag.is_some_and(|src| src != kind);
+
+        let make_zone = |id: &'static str,
+                         zone: DropZone,
+                         label: &'static str,
+                         cx: &mut Context<Self>| {
+            div()
+                .id((id, kind as usize))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(tokens::RADIUS_MD)
+                .border_1()
+                .border_color(pal.primary_bd)
+                .bg(pal.transparent)
+                .drag_over::<PaneDragPayload>(move |s, _, _, _| {
+                    s.border_2().border_color(pal.primary).bg(pal.primary_bg)
+                })
+                .on_drop(cx.listener(move |this, payload: &PaneDragPayload, _window, cx| {
+                    this.apply_pane_drop(payload.0, kind, zone, cx);
+                }))
+                .child(
+                    div()
+                        .px(tokens::SPACE_2)
+                        .py(tokens::SPACE_0_5)
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.primary_bd)
+                        .bg(pal.surface)
+                        .text_size(tokens::FONT_CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.primary)
+                        .child(label),
+                )
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(content)
+            .when(show_zones, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset(tokens::SPACE_1)
+                        .child(
+                            make_zone("drop-top", DropZone::Top, self.t("layout.drop.top"), cx)
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(relative(0.24)),
+                        )
+                        .child(
+                            make_zone(
+                                "drop-bottom",
+                                DropZone::Bottom,
+                                self.t("layout.drop.bottom"),
+                                cx,
+                            )
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .h(relative(0.24)),
+                        )
+                        .child(
+                            make_zone(
+                                "drop-left",
+                                DropZone::Left,
+                                self.t("layout.drop.left"),
+                                cx,
+                            )
+                            .absolute()
+                            .top(relative(0.26))
+                            .bottom(relative(0.26))
+                            .left_0()
+                            .w(relative(0.28)),
+                        )
+                        .child(
+                            make_zone(
+                                "drop-right",
+                                DropZone::Right,
+                                self.t("layout.drop.right"),
+                                cx,
+                            )
+                            .absolute()
+                            .top(relative(0.26))
+                            .bottom(relative(0.26))
+                            .right_0()
+                            .w(relative(0.28)),
+                        )
+                        .child(
+                            make_zone(
+                                "drop-swap",
+                                DropZone::Swap,
+                                self.t("layout.drop.swap"),
+                                cx,
+                            )
+                            .absolute()
+                            .top(relative(0.26))
+                            .bottom(relative(0.26))
+                            .left(relative(0.30))
+                            .right(relative(0.30)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_layout_node(
+        &self,
+        node: &LayoutNode,
+        path_id: u64,
+        active_drag: Option<PaneKind>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            LayoutNode::Leaf { pane } => {
+                let body = self.render_pane_content(*pane, cx);
+                self.wrap_dockable_pane(*pane, body, active_drag, cx)
+            }
+            LayoutNode::Split { axis, children } => {
+                let group_key = (self.layout_version << 16) ^ path_id;
+                let mut group = match axis {
+                    SplitAxis::Horizontal => h_resizable(("wf-split-h", group_key)),
+                    SplitAxis::Vertical => v_resizable(("wf-split-v", group_key)),
+                };
+                for (idx, child) in children.iter().enumerate() {
+                    let child_id = path_id.wrapping_mul(31).wrapping_add(idx as u64 + 1);
+                    let child_el = self.render_layout_node(child, child_id, active_drag, cx);
+                    let panel = match (*axis, child) {
+                        (SplitAxis::Horizontal, LayoutNode::Leaf { pane: PaneKind::Flows }) => {
+                            resizable_panel()
+                                .size(tokens::FLOWS_DEFAULT_W)
+                                .size_range(tokens::FLOWS_MIN_W..tokens::FLOWS_MAX_W)
+                                .child(child_el)
+                        }
+                        (SplitAxis::Horizontal, LayoutNode::Leaf { pane: PaneKind::Packet }) => {
+                            resizable_panel()
+                                .size(tokens::PACKET_DEFAULT_W)
+                                .size_range(tokens::PACKET_MIN_W..tokens::PACKET_MAX_W)
+                                .child(child_el)
+                        }
+                        (SplitAxis::Horizontal, LayoutNode::Leaf { pane: PaneKind::Ai }) => {
+                            resizable_panel()
+                                .size(tokens::AI_DEFAULT_W)
+                                .size_range(tokens::AI_MIN_W..tokens::AI_MAX_W)
+                                .child(child_el)
+                        }
+                        (SplitAxis::Vertical, _) => resizable_panel()
+                            .size_range(px(140.)..px(2400.))
+                            .child(child_el),
+                        _ => resizable_panel()
+                            .size_range(px(220.)..px(3200.))
+                            .child(child_el),
+                    };
+                    group = group.child(panel);
+                }
+                group.into_any_element()
+            }
+        }
+    }
+
+    fn begin_ai_float_drag(
+        &mut self,
+        mode: FloatDragMode,
+        ev: &MouseDownEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let vp = window.viewport_size();
+        let cur = self
+            .ai_float_rect
+            .resolve_clamped(f32::from(vp.width), f32::from(vp.height));
+        self.ai_float_rect = cur;
+        self.ai_float_drag = Some(FloatDragState {
+            mode,
+            start_mouse: ev.position,
+            start_rect: cur,
+        });
+        cx.notify();
+    }
+
+    fn render_floating_ai(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let vp = window.viewport_size();
+        let rect = self
+            .ai_float_rect
+            .resolve_clamped(f32::from(vp.width), f32::from(vp.height));
+
+        div()
+            .id("ai-floating-window")
+            .occlude()
+            .absolute()
+            .left(px(rect.x))
+            .top(px(rect.y))
+            .w(px(rect.width))
+            .h(px(rect.height))
+            .rounded(tokens::RADIUS_MODAL)
+            .border_1()
+            .border_color(pal.border_strong)
+            .bg(pal.workspace)
+            .shadow_lg()
+            .overflow_hidden()
+            .child(self.render_ai(true, cx))
+            // Right edge resize handle
+            .child(
+                div()
+                    .id("ai-float-resize-e")
+                    .absolute()
+                    .top(px(36.))
+                    .bottom(px(14.))
+                    .right_0()
+                    .w(px(6.))
+                    .cursor_ew_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev, window, cx| {
+                            this.begin_ai_float_drag(FloatDragMode::ResizeE, ev, window, cx);
+                        }),
+                    ),
+            )
+            // Left edge resize handle
+            .child(
+                div()
+                    .id("ai-float-resize-w")
+                    .absolute()
+                    .top(px(36.))
+                    .bottom(px(14.))
+                    .left_0()
+                    .w(px(6.))
+                    .cursor_ew_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev, window, cx| {
+                            this.begin_ai_float_drag(FloatDragMode::ResizeW, ev, window, cx);
+                        }),
+                    ),
+            )
+            // Bottom edge resize handle
+            .child(
+                div()
+                    .id("ai-float-resize-s")
+                    .absolute()
+                    .left(px(12.))
+                    .right(px(14.))
+                    .bottom_0()
+                    .h(px(6.))
+                    .cursor_ns_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev, window, cx| {
+                            this.begin_ai_float_drag(FloatDragMode::ResizeS, ev, window, cx);
+                        }),
+                    ),
+            )
+            // Bottom-right corner resize handle
+            .child(
+                div()
+                    .id("ai-float-resize-se")
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .w(px(16.))
+                    .h(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_nwse_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev, window, cx| {
+                            this.begin_ai_float_drag(FloatDragMode::ResizeSe, ev, window, cx);
+                        }),
+                    )
+                    .child(wf_icon_colored(
+                        IconName::MoveDiagonal2,
+                        tokens::ICON_XS,
+                        pal.faint,
+                    )),
             )
     }
 
@@ -11852,37 +12581,21 @@ impl Render for WirefinApp {
         let background = pal.workspace;
         let foreground = pal.fg;
         let packet_open = self.current_packet().is_some();
+        let active_pane_drag = if cx.has_active_drag() {
+            self.dragging_pane
+        } else {
+            None
+        };
 
-        // Canonical 4-pane order: FLOWS -> TIMEFLOW -> Packet Inspector -> AI Assistant
-        let mut panels = h_resizable("wirefin-panels")
-            .child(
-                resizable_panel()
-                    .size(tokens::FLOWS_DEFAULT_W)
-                    .size_range(tokens::FLOWS_MIN_W..tokens::FLOWS_MAX_W)
-                    .fixed()
-                    .child(self.render_flows(cx)),
-            )
-            .child(resizable_panel().child(self.render_timeflow(cx)));
-
-        if packet_open {
-            panels = panels.child(
-                resizable_panel()
-                    .size(tokens::PACKET_DEFAULT_W)
-                    .size_range(tokens::PACKET_MIN_W..tokens::PACKET_MAX_W)
-                    .fixed()
-                    .child(self.render_packet(cx)),
-            );
-        }
-
-        if self.ai_open {
-            panels = panels.child(
-                resizable_panel()
-                    .size(tokens::AI_DEFAULT_W)
-                    .size_range(tokens::AI_MIN_W..tokens::AI_MAX_W)
-                    .fixed()
-                    .child(self.render_ai(cx)),
-            );
-        }
+        let workspace_el = self
+            .layout_tree
+            .prune(|pane| match pane {
+                PaneKind::Flows | PaneKind::Timeflow => true,
+                PaneKind::Packet => packet_open,
+                PaneKind::Ai => self.ai_open && !self.ai_floating,
+            })
+            .map(|tree| self.render_layout_node(&tree, 1, active_pane_drag, cx))
+            .unwrap_or_else(|| div().size_full().into_any_element());
 
         let is_empty_start = self.flows.is_empty() && !self.capture_running;
         let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
@@ -11895,6 +12608,57 @@ impl Render for WirefinApp {
             .size_full()
             .bg(background)
             .text_color(foreground)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.ai_float_drag else {
+                    return;
+                };
+                let vp = window.viewport_size();
+                let vw = f32::from(vp.width);
+                let vh = f32::from(vp.height);
+                let dx = f32::from(ev.position.x - drag.start_mouse.x);
+                let dy = f32::from(ev.position.y - drag.start_mouse.y);
+                let mut next = drag.start_rect;
+                match drag.mode {
+                    FloatDragMode::Move => {
+                        next.x = drag.start_rect.x + dx;
+                        next.y = drag.start_rect.y + dy;
+                    }
+                    FloatDragMode::ResizeE => {
+                        next.width = drag.start_rect.width + dx;
+                    }
+                    FloatDragMode::ResizeS => {
+                        next.height = drag.start_rect.height + dy;
+                    }
+                    FloatDragMode::ResizeSe => {
+                        next.width = drag.start_rect.width + dx;
+                        next.height = drag.start_rect.height + dy;
+                    }
+                    FloatDragMode::ResizeW => {
+                        let max_dx = drag.start_rect.width - FloatingRect::MIN_W;
+                        let clamped_dx = dx.min(max_dx);
+                        next.x = drag.start_rect.x + clamped_dx;
+                        next.width = drag.start_rect.width - clamped_dx;
+                    }
+                }
+                this.ai_float_rect = next.resolve_clamped(vw, vh);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    let mut changed = false;
+                    if this.ai_float_drag.take().is_some() {
+                        this.persist_layout_settings();
+                        changed = true;
+                    }
+                    if this.dragging_pane.take().is_some() {
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 if let Some(first) = paths.paths().first() {
                     let path_str = first.to_string_lossy().to_string();
@@ -11912,10 +12676,13 @@ impl Render for WirefinApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(panels)
+                    .child(workspace_el)
                     .into_any_element()
             })
             .child(self.render_status_bar(cx))
+            .when(!is_empty_start && self.ai_open && self.ai_floating, |this| {
+                this.child(self.render_floating_ai(window, cx))
+            })
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, window, cx))
             })
@@ -11959,6 +12726,8 @@ impl Render for WirefinApp {
             // automatically grays out menu items that have no meaning in current state.
             .when(menu_state.workspace_active(), |el| {
                 el.on_action(cx.listener(Self::on_toggle_ai))
+                    .on_action(cx.listener(Self::on_toggle_ai_floating))
+                    .on_action(cx.listener(Self::on_reset_layout))
                     .on_action(cx.listener(Self::on_focus_search))
                     .on_action(cx.listener(Self::on_close_capture))
             })
