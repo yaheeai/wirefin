@@ -55,6 +55,32 @@ pub enum DropZone {
     Swap,
 }
 
+/// Maps normalized pointer coordinates `(rx, ry)` inside a target pane (`0.0..=1.0`)
+/// to a single unambiguous docking zone (VS Code / Zed / iTerm2 edge-band heuristic).
+pub fn compute_drop_zone(rx: f32, ry: f32) -> DropZone {
+    let rx = rx.clamp(0.0, 1.0);
+    let ry = ry.clamp(0.0, 1.0);
+    const EDGE_BAND: f32 = 0.28;
+    let dl = rx;
+    let dr = 1.0 - rx;
+    let dt = ry;
+    let db = 1.0 - ry;
+    let min_d = dl.min(dr).min(dt).min(db);
+    if min_d <= EDGE_BAND {
+        if (min_d - dt).abs() < f32::EPSILON {
+            DropZone::Top
+        } else if (min_d - db).abs() < f32::EPSILON {
+            DropZone::Bottom
+        } else if (min_d - dl).abs() < f32::EPSILON {
+            DropZone::Left
+        } else {
+            DropZone::Right
+        }
+    } else {
+        DropZone::Swap
+    }
+}
+
 /// Recursive workspace layout tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -492,5 +518,14 @@ mod tests {
         assert!(offscreen.width <= 1040.0 - FloatingRect::MARGIN * 2.0 + 0.01);
         assert!(offscreen.x >= FloatingRect::MARGIN);
         assert!(offscreen.y >= FloatingRect::TOP_SAFE);
+    }
+
+    #[test]
+    fn compute_drop_zone_maps_edges_and_center_cleanly() {
+        assert_eq!(compute_drop_zone(0.5, 0.1), DropZone::Top);
+        assert_eq!(compute_drop_zone(0.5, 0.9), DropZone::Bottom);
+        assert_eq!(compute_drop_zone(0.1, 0.5), DropZone::Left);
+        assert_eq!(compute_drop_zone(0.9, 0.5), DropZone::Right);
+        assert_eq!(compute_drop_zone(0.5, 0.5), DropZone::Swap);
     }
 }

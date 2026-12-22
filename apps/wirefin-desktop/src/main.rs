@@ -15,7 +15,7 @@ mod ui_tokens;
 mod updater;
 mod view_model;
 
-use app::WirefinApp;
+use app::WirefinShell;
 use app_menus::{AppMenuState, QuitApp, bind_app_keys, sync_app_menus};
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::prelude::*;
@@ -59,7 +59,7 @@ fn main() {
             }
 
             gpui_kit::open_window(options, cx, move |window, cx| {
-                let view = cx.new(|cx| WirefinApp::new(initial_settings.clone(), window, cx));
+                let view = cx.new(|cx| WirefinShell::new(initial_settings.clone(), window, cx));
                 view.read(cx).focus_handle(cx).focus(window, cx);
                 cx.new(|cx| Root::new(view, window, cx))
             })

@@ -150,6 +150,7 @@ pub struct UiPalette {
     pub bar_track: Hsla,
     pub pair_bg: Hsla,
     pub hex_focus: Hsla,
+    pub drag_scrim: Hsla,
     pub transparent: Hsla,
 }
 
@@ -194,6 +195,7 @@ pub fn ui_palette(dark: bool) -> UiPalette {
             bar_track: hsla(0., 0., 0.50, 0.18),
             pair_bg: hsla(210. / 360., 0.70, 0.50, 0.12),
             hex_focus: hsla(211. / 360., 0.80, 0.56, 0.30),
+            drag_scrim: hsla(240. / 360., 0.08, 0.09, 0.62),
             transparent: hsla(0., 0., 0., 0.0),
         }
     } else {
@@ -235,6 +237,7 @@ pub fn ui_palette(dark: bool) -> UiPalette {
             bar_track: hsla(0., 0., 0.50, 0.16),
             pair_bg: hsla(210. / 360., 0.72, 0.50, 0.10),
             hex_focus: hsla(211. / 360., 0.82, 0.52, 0.22),
+            drag_scrim: hsla(0., 0., 1.0, 0.64),
             transparent: hsla(0., 0., 0., 0.0),
         }
     }

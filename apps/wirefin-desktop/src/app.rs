@@ -16,9 +16,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    Render, ScrollHandle, SharedString, Window, deferred, div, point, px, relative,
+    AnyElement, AnyView, App, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, Render, ScrollHandle, SharedString, StyleRefinement, WeakEntity,
+    Window, deferred, div, point, px, relative,
 };
 use serde::{Deserialize, Serialize};
 use wirefin_ai::{
@@ -50,7 +51,7 @@ use crate::expert_info::{
     highest_packet_severity, latency_share_pct,
 };
 use crate::i18n::{self, LanguagePreference, UiLang};
-use crate::layout_tree::{DropZone, FloatingRect, LayoutNode, PaneKind, SplitAxis};
+use crate::layout_tree::{DropZone, FloatingRect, LayoutNode, PaneKind, SplitAxis, compute_drop_zone};
 use crate::settings::{AppSettings, Sm2KeyBinding, ThemePreference};
 use crate::sm2_decrypt::{Sm2PrivateKey, load_sm2_private_key_file};
 use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog, parse_sslkeylog_text};
@@ -320,6 +321,222 @@ struct FloatDragState {
     start_rect: FloatingRect,
 }
 
+/// Isolated GPU-fast overlay entity that owns live floating-AI move/resize gestures.
+///
+/// Rendered as a sibling of `WirefinApp.cached(...)` inside `WirefinShell` so pointer
+/// motion at 60–120 Hz never invalidates or re-renders the heavy packet workspace.
+struct FloatDragOverlay {
+    app: WeakEntity<WirefinApp>,
+    active: Option<(FloatDragState, FloatingRect, SharedString)>,
+}
+
+impl FloatDragOverlay {
+    fn new(app: WeakEntity<WirefinApp>) -> Self {
+        Self { app, active: None }
+    }
+
+    fn begin_drag(&mut self, drag: FloatDragState, title: SharedString, cx: &mut Context<Self>) {
+        self.active = Some((drag, drag.start_rect, title));
+        cx.notify();
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.active.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for FloatDragOverlay {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some((drag, rect, title)) = self.active.clone() else {
+            return div().size_0().into_any_element();
+        };
+        let pal = ui_palette(cx.theme().mode.is_dark());
+        let mono = cx.theme().mono_font_family.clone();
+        let dim_label = format!("{} × {}", rect.width.round() as i32, rect.height.round() as i32);
+
+        let mut shield = div()
+            .id("ai-float-drag-shield")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let Some((drag, ref mut live_rect, _)) = this.active else {
+                    return;
+                };
+                let vp = window.viewport_size();
+                let vw = f32::from(vp.width);
+                let vh = f32::from(vp.height);
+                let dx = f32::from(ev.position.x - drag.start_mouse.x);
+                let dy = f32::from(ev.position.y - drag.start_mouse.y);
+                let mut next = drag.start_rect;
+                match drag.mode {
+                    FloatDragMode::Move => {
+                        next.x = drag.start_rect.x + dx;
+                        next.y = drag.start_rect.y + dy;
+                    }
+                    FloatDragMode::ResizeE => {
+                        next.width = drag.start_rect.width + dx;
+                    }
+                    FloatDragMode::ResizeS => {
+                        next.height = drag.start_rect.height + dy;
+                    }
+                    FloatDragMode::ResizeSe => {
+                        next.width = drag.start_rect.width + dx;
+                        next.height = drag.start_rect.height + dy;
+                    }
+                    FloatDragMode::ResizeW => {
+                        let max_dx = drag.start_rect.width - FloatingRect::MIN_W;
+                        let clamped_dx = dx.min(max_dx);
+                        next.x = drag.start_rect.x + clamped_dx;
+                        next.width = drag.start_rect.width - clamped_dx;
+                    }
+                }
+                let clamped = next.resolve_clamped(vw, vh);
+                if (clamped.x - live_rect.x).abs() >= 0.5
+                    || (clamped.y - live_rect.y).abs() >= 0.5
+                    || (clamped.width - live_rect.width).abs() >= 0.5
+                    || (clamped.height - live_rect.height).abs() >= 0.5
+                {
+                    *live_rect = clamped;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    if let Some((_, final_rect, _)) = this.active.take() {
+                        let _ = this.app.update(cx, |app, cx| {
+                            app.finish_ai_float_drag(final_rect, cx);
+                        });
+                        cx.notify();
+                    }
+                }),
+            );
+
+        shield = match drag.mode {
+            FloatDragMode::Move => shield.cursor_grabbing(),
+            FloatDragMode::ResizeE | FloatDragMode::ResizeW => shield.cursor_ew_resize(),
+            FloatDragMode::ResizeS => shield.cursor_ns_resize(),
+            FloatDragMode::ResizeSe => shield.cursor_nwse_resize(),
+        };
+
+        shield
+            .child(
+                v_flex()
+                    .absolute()
+                    .left(px(rect.x))
+                    .top(px(rect.y))
+                    .w(px(rect.width))
+                    .h(px(rect.height))
+                    .rounded(tokens::RADIUS_MODAL)
+                    .border_2()
+                    .border_color(pal.primary)
+                    .bg(pal.workspace)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .h(px(36.))
+                            .px(tokens::SPACE_3)
+                            .flex_shrink_0()
+                            .justify_between()
+                            .items_center()
+                            .rounded_tl(tokens::RADIUS_MODAL_INNER)
+                            .rounded_tr(tokens::RADIUS_MODAL_INNER)
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .bg(pal.shell)
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .child(wf_icon_colored(
+                                        IconName::Sparkles,
+                                        tokens::ICON_SM,
+                                        pal.violet,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_BODY)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px(tokens::SPACE_1_5)
+                                    .py(tokens::SPACE_0_5)
+                                    .rounded(tokens::RADIUS_SM)
+                                    .bg(pal.primary_bg)
+                                    .font_family(mono)
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(pal.primary)
+                                    .child(SharedString::from(dim_label)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .items_center()
+                            .justify_center()
+                            .bg(pal.primary_bg)
+                            .child(wf_icon_colored(
+                                IconName::Sparkles,
+                                tokens::ICON_LG,
+                                pal.primary,
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+/// Top-level window wrapper that isolates GPU-cached `WirefinApp` from high-frequency
+/// floating-window drag overlays.
+pub(crate) struct WirefinShell {
+    app: Entity<WirefinApp>,
+    float_overlay: Entity<FloatDragOverlay>,
+}
+
+impl WirefinShell {
+    pub(crate) fn new(
+        initial_settings: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let float_overlay = cx.new(|_| FloatDragOverlay::new(WeakEntity::new_invalid()));
+        let overlay_for_app = float_overlay.clone();
+        let app = cx.new(|cx| WirefinApp::new(initial_settings, overlay_for_app, window, cx));
+        let weak_app = app.downgrade();
+        float_overlay.update(cx, |ov, _| {
+            ov.app = weak_app;
+        });
+        Self { app, float_overlay }
+    }
+}
+
+impl Focusable for WirefinShell {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.app.read(cx).focus_handle(cx)
+    }
+}
+
+impl Render for WirefinShell {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .size_full()
+            .child(
+                AnyView::from(self.app.clone())
+                    .cached(StyleRefinement::default().size_full()),
+            )
+            .child(self.float_overlay.clone())
+    }
+}
+
 /// Extracts `#<id>` flow references mentioned in an AI prompt (e.g. `#12`, `对比 #3 和 #7`).
 fn extract_mentioned_flow_ids(text: &str) -> Vec<FlowId> {
     let mut out = Vec::new();
@@ -460,16 +677,20 @@ pub(crate) struct WirefinApp {
     layout_tree: LayoutNode,
     layout_version: u64,
     dragging_pane: Option<PaneKind>,
+    pane_drop_target: Option<(PaneKind, DropZone)>,
+    cached_expert_counts: (usize, usize, usize),
     ai_floating: bool,
     ai_float_rect: FloatingRect,
-    ai_float_drag: Option<FloatDragState>,
+    ai_float_dragging: bool,
+    float_overlay: Entity<FloatDragOverlay>,
     #[cfg(not(target_os = "macos"))]
     app_menu_bar: Entity<AppMenuBar>,
 }
 
 impl WirefinApp {
-    pub(crate) fn new(
+    fn new(
         initial_settings: AppSettings,
+        float_overlay: Entity<FloatDragOverlay>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -715,12 +936,20 @@ impl WirefinApp {
             layout_tree: initial_layout,
             layout_version: 0,
             dragging_pane: None,
+            pane_drop_target: None,
+            cached_expert_counts: (0, 0, 0),
             ai_floating: initial_ai_floating,
             ai_float_rect: initial_ai_float_rect,
-            ai_float_drag: None,
+            ai_float_dragging: false,
+            float_overlay,
             #[cfg(not(target_os = "macos"))]
             app_menu_bar,
         }
+    }
+
+    fn refresh_expert_counts(&mut self) {
+        let exp = collect_expert_info(&self.flows);
+        self.cached_expert_counts = (exp.error_count, exp.warn_count, exp.total_count());
     }
 
     fn has_any_decryption_keys(&self) -> bool {
@@ -1660,6 +1889,7 @@ impl WirefinApp {
             self.stop_live_capture(cx);
         }
         self.flows.clear();
+        self.refresh_expert_counts();
         self.pinned_flows.clear();
         self.flows_render_limit = 120;
         self.collapsed_stages.clear();
@@ -1685,6 +1915,7 @@ impl WirefinApp {
         {
             Ok(capture) => {
                 self.flows = analyze_packets(&capture.packets);
+                self.refresh_expert_counts();
                 let mut dsb_log: Option<SslKeyLog> = None;
                 for secret_text in &capture.tls_keylog_secrets {
                     let parsed = parse_sslkeylog_text(secret_text, path);
@@ -1829,6 +2060,7 @@ impl WirefinApp {
                 src.stop();
             });
             self.flows.clear();
+            self.refresh_expert_counts();
             self.pinned_flows.clear();
             self.flows_render_limit = 120;
             self.collapsed_stages.clear();
@@ -1841,6 +2073,30 @@ impl WirefinApp {
             self.last_capture_flush = Instant::now();
             self.last_captured_len = 0;
             self.update_status = crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", self.selected_iface);
+            // Periodic 400ms UI flush task (replaces 120fps animation-frame busy spin)
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            if !app.capture_running {
+                                return false;
+                            }
+                            if app.flush_captured_packets_live() {
+                                app.last_capture_flush = Instant::now();
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1883,6 +2139,7 @@ impl WirefinApp {
         let prev_flow = self.selection.selected_flow;
         let prev_pkt = self.selection.selected_packet;
         self.flows = analyze_packets(&snapshot);
+        self.refresh_expert_counts();
         self.last_captured_len = pkt_count;
         self.source_label = crate::tr_fmt!("实时抓包 · {} ({pkt_count} pkts)", "Live capture · {} ({pkt_count} pkts)", self.selected_iface);
         if let Some(fid) = prev_flow
@@ -1897,12 +2154,13 @@ impl WirefinApp {
         self.update_status = crate::tr_fmt!("已分析 {} 条实时会话（{pkt_count} pkts）", "Analyzed {} live flows ({pkt_count} pkts)", self.flows.len());
     }
 
-    fn flush_captured_packets_live(&mut self) {
+    fn flush_captured_packets_live(&mut self) -> bool {
         let cur_len = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
         if cur_len == 0 || cur_len == self.last_captured_len {
-            return;
+            return false;
         }
         self.flush_captured_packets();
+        true
     }
 
     fn capture_status_text(&self) -> String {
@@ -2395,8 +2653,10 @@ impl WirefinApp {
         self.layout_tree = LayoutNode::default_workspace();
         self.ai_floating = false;
         self.ai_float_rect = FloatingRect::default();
-        self.ai_float_drag = None;
+        self.ai_float_dragging = false;
+        self.float_overlay.update(cx, |ov, cx| ov.cancel(cx));
         self.dragging_pane = None;
+        self.pane_drop_target = None;
         self.layout_version = self.layout_version.wrapping_add(1);
         self.persist_layout_settings();
         self.update_status = self.t("layout.reset_done").to_string();
@@ -2415,6 +2675,7 @@ impl WirefinApp {
         cx: &mut Context<Self>,
     ) {
         self.dragging_pane = None;
+        self.pane_drop_target = None;
         if self.layout_tree.move_pane(src, dst, zone) {
             self.layout_version = self.layout_version.wrapping_add(1);
             self.persist_layout_settings();
@@ -7467,18 +7728,7 @@ impl WirefinApp {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                                    let vp = window.viewport_size();
-                                    let rect = this.ai_float_rect.resolve_clamped(
-                                        f32::from(vp.width),
-                                        f32::from(vp.height),
-                                    );
-                                    this.ai_float_rect = rect;
-                                    this.ai_float_drag = Some(FloatDragState {
-                                        mode: FloatDragMode::Move,
-                                        start_mouse: ev.position,
-                                        start_rect: rect,
-                                    });
-                                    cx.notify();
+                                    this.begin_ai_float_drag(FloatDragMode::Move, ev, window, cx);
                                 }),
                             )
                     })
@@ -7600,7 +7850,8 @@ impl WirefinApp {
                                         this.ai_open = false;
                                         this.ai_history_open = false;
                                         this.ai_model_picker_open = false;
-                                        this.ai_float_drag = None;
+                                        this.ai_float_dragging = false;
+                                        this.float_overlay.update(cx, |ov, cx| ov.cancel(cx));
                                         cx.notify();
                                     }))
                             })
@@ -8377,112 +8628,116 @@ impl WirefinApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
-        let show_zones = active_drag.is_some_and(|src| src != kind);
-
-        let make_zone = |id: &'static str,
-                         zone: DropZone,
-                         label: &'static str,
-                         cx: &mut Context<Self>| {
-            div()
-                .id((id, kind as usize))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(tokens::RADIUS_MD)
-                .border_1()
-                .border_color(pal.primary_bd)
-                .bg(pal.transparent)
-                .drag_over::<PaneDragPayload>(move |s, _, _, _| {
-                    s.border_2().border_color(pal.primary).bg(pal.primary_bg)
-                })
-                .on_drop(cx.listener(move |this, payload: &PaneDragPayload, _window, cx| {
-                    this.apply_pane_drop(payload.0, kind, zone, cx);
-                }))
-                .child(
-                    div()
-                        .px(tokens::SPACE_2)
-                        .py(tokens::SPACE_0_5)
-                        .rounded(tokens::RADIUS_SM)
-                        .border_1()
-                        .border_color(pal.primary_bd)
-                        .bg(pal.surface)
-                        .text_size(tokens::FONT_CAPTION)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.primary)
-                        .child(label),
-                )
+        let is_valid_target = active_drag.is_some_and(|src| src != kind);
+        let active_zone = if is_valid_target {
+            self.pane_drop_target
+                .and_then(|(target_kind, zone)| (target_kind == kind).then_some(zone))
+        } else {
+            None
         };
 
         div()
+            .id(("dock-pane-wrap", kind as usize))
             .relative()
             .size_full()
             .overflow_hidden()
+            .on_drag_move(cx.listener(
+                move |this, ev: &DragMoveEvent<PaneDragPayload>, _window, cx| {
+                    let src = ev.drag(cx).0;
+                    if src == kind {
+                        return;
+                    }
+                    if ev.bounds.contains(&ev.event.position) {
+                        let w = f32::from(ev.bounds.size.width).max(1.0);
+                        let h = f32::from(ev.bounds.size.height).max(1.0);
+                        let rx = f32::from(ev.event.position.x - ev.bounds.origin.x) / w;
+                        let ry = f32::from(ev.event.position.y - ev.bounds.origin.y) / h;
+                        let next = Some((kind, compute_drop_zone(rx, ry)));
+                        if this.pane_drop_target != next {
+                            this.pane_drop_target = next;
+                            cx.notify();
+                        }
+                    } else if this
+                        .pane_drop_target
+                        .is_some_and(|(target_kind, _)| target_kind == kind)
+                    {
+                        this.pane_drop_target = None;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop(cx.listener(move |this, payload: &PaneDragPayload, _window, cx| {
+                let zone = this
+                    .pane_drop_target
+                    .and_then(|(target_kind, z)| (target_kind == kind).then_some(z))
+                    .unwrap_or(DropZone::Swap);
+                this.apply_pane_drop(payload.0, kind, zone, cx);
+            }))
             .child(content)
-            .when(show_zones, |el| {
+            // VS Code / Zed-style single frosted 50% split preview (shown ONLY on the hovered pane)
+            .when_some(active_zone, |el, zone| {
+                let (zone_icon, zone_label) = match zone {
+                    DropZone::Left => (IconName::MoveLeft, self.t("layout.drop.left")),
+                    DropZone::Right => (IconName::MoveRight, self.t("layout.drop.right")),
+                    DropZone::Top => (IconName::MoveUp, self.t("layout.drop.top")),
+                    DropZone::Bottom => (IconName::MoveDown, self.t("layout.drop.bottom")),
+                    DropZone::Swap => (IconName::LayoutDashboard, self.t("layout.drop.swap")),
+                };
+                let badge = h_flex()
+                    .px(tokens::SPACE_3)
+                    .py(tokens::SPACE_1_5)
+                    .gap(tokens::SPACE_1_5)
+                    .items_center()
+                    .rounded(tokens::RADIUS_MD)
+                    .bg(pal.primary)
+                    .text_color(pal.primary_fg)
+                    .shadow_md()
+                    .child(wf_icon_colored(zone_icon, tokens::ICON_SM, pal.primary_fg))
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(zone_label),
+                    );
+                let base_region = div()
+                    .absolute()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(tokens::RADIUS_LG)
+                    .border_2()
+                    .border_color(pal.primary)
+                    .bg(pal.primary_bg)
+                    .child(badge);
+                let region = match zone {
+                    DropZone::Left => base_region
+                        .top(tokens::SPACE_1_5)
+                        .bottom(tokens::SPACE_1_5)
+                        .left(tokens::SPACE_1_5)
+                        .w(relative(0.49)),
+                    DropZone::Right => base_region
+                        .top(tokens::SPACE_1_5)
+                        .bottom(tokens::SPACE_1_5)
+                        .right(tokens::SPACE_1_5)
+                        .w(relative(0.49)),
+                    DropZone::Top => base_region
+                        .top(tokens::SPACE_1_5)
+                        .left(tokens::SPACE_1_5)
+                        .right(tokens::SPACE_1_5)
+                        .h(relative(0.49)),
+                    DropZone::Bottom => base_region
+                        .bottom(tokens::SPACE_1_5)
+                        .left(tokens::SPACE_1_5)
+                        .right(tokens::SPACE_1_5)
+                        .h(relative(0.49)),
+                    DropZone::Swap => base_region.inset(tokens::SPACE_1_5),
+                };
                 el.child(
                     div()
                         .absolute()
-                        .inset(tokens::SPACE_1)
-                        .child(
-                            make_zone("drop-top", DropZone::Top, self.t("layout.drop.top"), cx)
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(relative(0.24)),
-                        )
-                        .child(
-                            make_zone(
-                                "drop-bottom",
-                                DropZone::Bottom,
-                                self.t("layout.drop.bottom"),
-                                cx,
-                            )
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(relative(0.24)),
-                        )
-                        .child(
-                            make_zone(
-                                "drop-left",
-                                DropZone::Left,
-                                self.t("layout.drop.left"),
-                                cx,
-                            )
-                            .absolute()
-                            .top(relative(0.26))
-                            .bottom(relative(0.26))
-                            .left_0()
-                            .w(relative(0.28)),
-                        )
-                        .child(
-                            make_zone(
-                                "drop-right",
-                                DropZone::Right,
-                                self.t("layout.drop.right"),
-                                cx,
-                            )
-                            .absolute()
-                            .top(relative(0.26))
-                            .bottom(relative(0.26))
-                            .right_0()
-                            .w(relative(0.28)),
-                        )
-                        .child(
-                            make_zone(
-                                "drop-swap",
-                                DropZone::Swap,
-                                self.t("layout.drop.swap"),
-                                cx,
-                            )
-                            .absolute()
-                            .top(relative(0.26))
-                            .bottom(relative(0.26))
-                            .left(relative(0.30))
-                            .right(relative(0.30)),
-                        ),
+                        .inset_0()
+                        .bg(pal.drag_scrim)
+                        .child(region),
                 )
             })
             .into_any_element()
@@ -8555,11 +8810,22 @@ impl WirefinApp {
             .ai_float_rect
             .resolve_clamped(f32::from(vp.width), f32::from(vp.height));
         self.ai_float_rect = cur;
-        self.ai_float_drag = Some(FloatDragState {
+        self.ai_float_dragging = true;
+        let title = SharedString::from(self.t("ai.panel.title"));
+        let drag = FloatDragState {
             mode,
             start_mouse: ev.position,
             start_rect: cur,
-        });
+        };
+        self.float_overlay
+            .update(cx, |ov, cx| ov.begin_drag(drag, title, cx));
+        cx.notify();
+    }
+
+    fn finish_ai_float_drag(&mut self, final_rect: FloatingRect, cx: &mut Context<Self>) {
+        self.ai_float_rect = final_rect;
+        self.ai_float_dragging = false;
+        self.persist_layout_settings();
         cx.notify();
     }
 
@@ -13109,16 +13375,16 @@ impl WirefinApp {
                     )
                     .child(div().w(px(1.)).h(px(12.)).bg(border))
                     .child({
-                        let exp = collect_expert_info(&self.flows);
-                        let dot_col = if exp.error_count > 0 {
+                        let (err_count, warn_count, total_count) = self.cached_expert_counts;
+                        let dot_col = if err_count > 0 {
                             pal.red
-                        } else if exp.warn_count > 0 {
+                        } else if warn_count > 0 {
                             pal.amber
                         } else {
                             pal.green
                         };
-                        let label = if exp.total_count() > 0 {
-                            format!("{}{}", self.t("status.expert_prefix"), exp.total_count())
+                        let label = if total_count > 0 {
+                            format!("{}{}", self.t("status.expert_prefix"), total_count)
                         } else {
                             format!("{}0", self.t("status.expert_prefix"))
                         };
@@ -13140,7 +13406,7 @@ impl WirefinApp {
                                 div()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_CAPTION)
-                                    .text_color(if exp.error_count > 0 { pal.red } else { muted })
+                                    .text_color(if err_count > 0 { pal.red } else { muted })
                                     .child(SharedString::from(label)),
                             )
                     })
@@ -13472,13 +13738,6 @@ impl Render for WirefinApp {
         if self.ai_in_flight || self.update_phase.is_busy() {
             window.request_animation_frame();
         }
-        if self.capture_running {
-            if self.last_capture_flush.elapsed() >= Duration::from_millis(400) {
-                self.flush_captured_packets_live();
-                self.last_capture_flush = Instant::now();
-            }
-            window.request_animation_frame();
-        }
         self.reconcile_selection();
         let menu_state = self.current_menu_state();
         self.sync_native_menus_if_needed(cx);
@@ -13490,6 +13749,7 @@ impl Render for WirefinApp {
         let active_pane_drag = if cx.has_active_drag() {
             self.dragging_pane
         } else {
+            self.pane_drop_target = None;
             None
         };
 
@@ -13514,53 +13774,12 @@ impl Render for WirefinApp {
             .size_full()
             .bg(background)
             .text_color(foreground)
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                let Some(drag) = this.ai_float_drag else {
-                    return;
-                };
-                let vp = window.viewport_size();
-                let vw = f32::from(vp.width);
-                let vh = f32::from(vp.height);
-                let dx = f32::from(ev.position.x - drag.start_mouse.x);
-                let dy = f32::from(ev.position.y - drag.start_mouse.y);
-                let mut next = drag.start_rect;
-                match drag.mode {
-                    FloatDragMode::Move => {
-                        next.x = drag.start_rect.x + dx;
-                        next.y = drag.start_rect.y + dy;
-                    }
-                    FloatDragMode::ResizeE => {
-                        next.width = drag.start_rect.width + dx;
-                    }
-                    FloatDragMode::ResizeS => {
-                        next.height = drag.start_rect.height + dy;
-                    }
-                    FloatDragMode::ResizeSe => {
-                        next.width = drag.start_rect.width + dx;
-                        next.height = drag.start_rect.height + dy;
-                    }
-                    FloatDragMode::ResizeW => {
-                        let max_dx = drag.start_rect.width - FloatingRect::MIN_W;
-                        let clamped_dx = dx.min(max_dx);
-                        next.x = drag.start_rect.x + clamped_dx;
-                        next.width = drag.start_rect.width - clamped_dx;
-                    }
-                }
-                this.ai_float_rect = next.resolve_clamped(vw, vh);
-                cx.notify();
-            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                    let mut changed = false;
-                    if this.ai_float_drag.take().is_some() {
-                        this.persist_layout_settings();
-                        changed = true;
-                    }
-                    if this.dragging_pane.take().is_some() {
-                        changed = true;
-                    }
-                    if changed {
+                    let had_drag =
+                        this.dragging_pane.take().is_some() || this.pane_drop_target.take().is_some();
+                    if had_drag {
                         cx.notify();
                     }
                 }),
@@ -13586,9 +13805,10 @@ impl Render for WirefinApp {
                     .into_any_element()
             })
             .child(self.render_status_bar(cx))
-            .when(!is_empty_start && self.ai_open && self.ai_floating, |this| {
-                this.child(self.render_floating_ai(window, cx))
-            })
+            .when(
+                !is_empty_start && self.ai_open && self.ai_floating && !self.ai_float_dragging,
+                |this| this.child(self.render_floating_ai(window, cx)),
+            )
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, window, cx))
             })
