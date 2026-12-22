@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
@@ -98,6 +98,132 @@ struct AiChatMessage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiAttachment {
+    Flow(FlowId),
+    Packet { flow_id: FlowId, packet_id: PacketId },
+}
+
+#[derive(Debug, Clone)]
+enum AiDragPayload {
+    Flow {
+        flow_id: FlowId,
+        label: String,
+        proto: &'static str,
+    },
+    Packet {
+        flow_id: FlowId,
+        packet_id: PacketId,
+        frame_no: u64,
+        summary: String,
+    },
+}
+
+struct AiDragPreview {
+    payload: AiDragPayload,
+    dark: bool,
+}
+
+impl Render for AiDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = ui_palette(self.dark);
+        let mono = cx.theme().mono_font_family.clone();
+        match &self.payload {
+            AiDragPayload::Flow {
+                flow_id,
+                label,
+                proto,
+            } => h_flex()
+                .px(tokens::SPACE_2)
+                .py(tokens::SPACE_1)
+                .gap(tokens::SPACE_1_5)
+                .items_center()
+                .rounded(tokens::RADIUS_MD)
+                .border_1()
+                .border_color(pal.primary_bd)
+                .bg(pal.surface)
+                .shadow_md()
+                .child(wf_icon_colored(IconName::Layers, tokens::ICON_XS, pal.primary))
+                .child(
+                    div()
+                        .font_family(mono)
+                        .text_size(tokens::FONT_COMPACT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.primary)
+                        .child(SharedString::from(format!("#{}", flow_id.0))),
+                )
+                .child(
+                    div()
+                        .max_w(px(180.))
+                        .truncate()
+                        .text_size(tokens::FONT_COMPACT)
+                        .text_color(pal.fg)
+                        .child(SharedString::from(label.clone())),
+                )
+                .child(pill_badge(*proto, pal.muted, pal.shell, pal.border)),
+            AiDragPayload::Packet {
+                frame_no, summary, ..
+            } => h_flex()
+                .px(tokens::SPACE_2)
+                .py(tokens::SPACE_1)
+                .gap(tokens::SPACE_1_5)
+                .items_center()
+                .rounded(tokens::RADIUS_MD)
+                .border_1()
+                .border_color(pal.violet_bd)
+                .bg(pal.surface)
+                .shadow_md()
+                .child(wf_icon_colored(IconName::FileText, tokens::ICON_XS, pal.violet))
+                .child(
+                    div()
+                        .font_family(mono)
+                        .text_size(tokens::FONT_COMPACT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.violet)
+                        .child(SharedString::from(format!("Frame #{frame_no}"))),
+                )
+                .child(
+                    div()
+                        .max_w(px(200.))
+                        .truncate()
+                        .text_size(tokens::FONT_COMPACT)
+                        .text_color(pal.fg)
+                        .child(SharedString::from(summary.clone())),
+                ),
+        }
+    }
+}
+
+/// Extracts `#<id>` flow references mentioned in an AI prompt (e.g. `#12`, `对比 #3 和 #7`).
+fn extract_mentioned_flow_ids(text: &str) -> Vec<FlowId> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && (end == bytes.len() || !bytes[end].is_ascii_alphanumeric())
+                && let Ok(num) = text[start..end].parse::<u64>()
+                && num > 0
+            {
+                let fid = FlowId(num);
+                if !out.contains(&fid) {
+                    out.push(fid);
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AnalysisScope {
     All,
     Filtered,
@@ -130,7 +256,8 @@ pub(crate) struct WirefinApp {
     ai_open: bool,
     ai_scope: AiContextScope,
     ai_settings: AiSettings,
-    ai_prompt_input: Entity<InputState>,
+    ai_prompt_input: Entity<TextareaState>,
+    ai_attachments: Vec<AiAttachment>,
     ai_use_cli: bool,
     ai_digest_expanded: bool,
     ai_messages: Vec<AiChatMessage>,
@@ -222,8 +349,12 @@ impl WirefinApp {
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入新的 Endpoint 后点保存")));
         let ai_env_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("例如 OPENAI_API_KEY（留空清除）")));
-        let ai_prompt_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入排障问题，或点上方快捷诊断…")));
+        let initial_lang_for_ai = initial_settings.language.resolve();
+        let ai_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 8)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.composer.placeholder"))
+        });
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）")));
         let bpf_filter_input = cx.new(|cx| {
@@ -333,6 +464,7 @@ impl WirefinApp {
             ai_scope: AiContextScope::Current,
             ai_settings: load_initial_ai_settings(),
             ai_prompt_input,
+            ai_attachments: Vec::new(),
             ai_use_cli: false,
             ai_digest_expanded: false,
             ai_messages: Vec::new(),
@@ -933,6 +1065,148 @@ impl WirefinApp {
         }
     }
 
+    fn attach_ai_item(&mut self, item: AiAttachment, cx: &mut Context<Self>) {
+        if !self.ai_attachments.contains(&item) {
+            self.ai_attachments.push(item);
+        }
+        self.ai_open = true;
+        cx.notify();
+    }
+
+    fn remove_ai_attachment(&mut self, item: AiAttachment, cx: &mut Context<Self>) {
+        self.ai_attachments.retain(|x| *x != item);
+        cx.notify();
+    }
+
+    fn build_packet_digest(
+        &self,
+        flow: &FlowChain,
+        pkt: &DecodedPacket,
+        redactor: &SecretRedactor,
+    ) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "[Packet Frame #{} in Flow #{} ({} {} ↔ {} · {})]\n",
+            pkt.frame_no,
+            flow.id.0,
+            flow.app_proto.label(),
+            flow.key.client,
+            flow.key.server,
+            flow.service_name,
+        ));
+        out.push_str(&format!(
+            "  dir={} rel=+{} delta=+{} len={}B summary={}\n",
+            pkt.direction.glyph(),
+            format_duration_ns(pkt.rel_ns),
+            format_duration_ns(pkt.delta_prev_ns),
+            pkt.wire_len,
+            redactor.redact_text(&pkt.summary),
+        ));
+        let findings = diagnose_packet(pkt, flow.duration_ns());
+        for f in findings {
+            out.push_str(&format!("  diagnostic: {} ({})\n", f.title, f.detail));
+        }
+        for layer in &pkt.layers {
+            if matches!(layer.level, LayerLevel::L7 | LayerLevel::L4) {
+                let fields: Vec<String> = layer
+                    .fields
+                    .iter()
+                    .take(8)
+                    .map(|f| format!("{}={}", f.name, redactor.redact_text(&f.value)))
+                    .collect();
+                if !fields.is_empty() {
+                    out.push_str(&format!(
+                        "  {} {}: {}\n",
+                        layer.level.label(),
+                        layer.title,
+                        fields.join(", ")
+                    ));
+                }
+            }
+        }
+        let payload_text = self
+            .decrypt_flow_effective(flow)
+            .and_then(|dec| dec.by_packet.get(&pkt.id).cloned())
+            .map(|plain| format_decrypted_text(&plain, 1200))
+            .or_else(|| extract_full_l7_text(pkt, 1200))
+            .or_else(|| pkt.payload_preview.clone());
+        if let Some(p) = payload_text
+            && !p.trim().is_empty()
+        {
+            out.push_str("  payload:\n");
+            for line in redactor.redact_text(&p).lines().take(24) {
+                out.push_str("    ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// Assembles the redacted context sent to AI, prioritizing dragged/attached items and
+    /// `#<id>` flow mentions in `question`, falling back to `self.ai_scope` when empty.
+    fn build_ai_context_digest(&self, question: &str) -> String {
+        let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
+        let mentioned = extract_mentioned_flow_ids(question);
+
+        if !self.ai_attachments.is_empty() || !mentioned.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            let mut included_flows: BTreeSet<FlowId> = BTreeSet::new();
+
+            for att in &self.ai_attachments {
+                match *att {
+                    AiAttachment::Flow(fid) => {
+                        if included_flows.insert(fid)
+                            && let Some(flow) = self.flows.iter().find(|f| f.id == fid)
+                        {
+                            parts.push(build_flow_digest(flow, &redactor));
+                        }
+                    }
+                    AiAttachment::Packet { flow_id, packet_id } => {
+                        if let Some(flow) = self.flows.iter().find(|f| f.id == flow_id)
+                            && let Some(pkt) = flow.find_packet(packet_id)
+                        {
+                            parts.push(self.build_packet_digest(flow, pkt, &redactor));
+                        }
+                    }
+                }
+            }
+
+            for fid in mentioned {
+                if included_flows.insert(fid)
+                    && let Some(flow) = self.flows.iter().find(|f| f.id == fid)
+                {
+                    parts.push(build_flow_digest(flow, &redactor));
+                }
+            }
+
+            if !parts.is_empty() {
+                return parts.join("\n");
+            }
+        }
+
+        match self.ai_scope {
+            AiContextScope::Current => self
+                .current_flow()
+                .map(|f| build_flow_digest(f, &redactor))
+                .unwrap_or_default(),
+            AiContextScope::Attached => self
+                .flows
+                .iter()
+                .filter(|f| self.pinned_flows.contains(&f.id))
+                .map(|f| build_flow_digest(f, &redactor))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            AiContextScope::AllFlows => self
+                .flows
+                .iter()
+                .take(12)
+                .map(|f| build_flow_digest(f, &redactor))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
     fn send_ai_question(&mut self, question: String, digest_text: String, cx: &mut Context<Self>) {
         if self.ai_in_flight {
             return;
@@ -1092,6 +1366,7 @@ impl WirefinApp {
         }
         self.last_captured_len = 0;
         self.embedded_keylog = None;
+        self.ai_attachments.clear();
         self.source_label = crate::i18n::tr("就绪").to_string();
         self.open_menu = None;
         cx.notify();
@@ -1123,6 +1398,7 @@ impl WirefinApp {
                     );
                 }
                 self.embedded_keylog = dsb_log;
+                self.ai_attachments.clear();
                 self.source_label = crate::tr_fmt!("本地抓包 · {path}", "Local capture · {path}");
                 self.collapsed_stages.clear();
                 self.toggled_layers.clear();
@@ -2566,7 +2842,7 @@ impl WirefinApp {
 
         let anchor = self.flow_ctx_pos.unwrap_or(point(px(180.), px(120.)));
         let est_w = px(256.);
-        let est_h = estimate_menu_height(11, 4);
+        let est_h = estimate_menu_height(13, 5);
         let placement = compute_context_menu_placement(anchor, window.viewport_size(), est_w, est_h);
 
         let icon_style = |icon: IconName| MenuItemStyle {
@@ -2587,6 +2863,40 @@ impl WirefinApp {
                 icon_style(IconName::Activity),
                 |this, _, _| {
                     this.follow_stream_open = true;
+                },
+                cx,
+            ))
+            .child(self.menu_item(
+                "fm-copy-flow-id",
+                self.t("flow_menu.copy_flow_id"),
+                None,
+                icon_style(IconName::Hash),
+                move |this, _, cx| {
+                    if let Some(fid) = cur_flow_id {
+                        let id_text = format!("#{}", fid.0);
+                        this.update_status = match copy_text_to_clipboard(&id_text) {
+                            Ok(()) => crate::tr_fmt!(
+                                "已复制流 ID：{id_text}（可直接粘贴到 AI 提问）",
+                                "Copied Flow ID: {id_text} (paste in AI chat)"
+                            ),
+                            Err(e) => crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
+                        };
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+            .child(self.menu_item(
+                "fm-attach-ai",
+                self.t("flow_menu.attach_ai"),
+                None,
+                icon_style(IconName::Sparkles),
+                move |this, window, cx| {
+                    if let Some(fid) = cur_flow_id {
+                        this.attach_ai_item(AiAttachment::Flow(fid), cx);
+                        let handle = this.ai_prompt_input.read(cx).focus_handle(cx);
+                        handle.focus(window, cx);
+                    }
                 },
                 cx,
             ))
@@ -3404,6 +3714,7 @@ impl WirefinApp {
                 let flag_text = flow.flag_text.clone();
                 let dur = format_duration_ns(flow.duration_ns());
                 let title = flow.title.clone();
+                let drag_label = flow.service_name.clone();
                 let proto = flow.app_proto.label();
                 let (proto_fg, proto_bg, proto_bd) = proto_badge_colors(flow.app_proto, dark);
 
@@ -3441,6 +3752,19 @@ impl WirefinApp {
                             }
                         })
                         .cursor_pointer()
+                        .on_drag(
+                            AiDragPayload::Flow {
+                                flow_id: fid,
+                                label: drag_label,
+                                proto,
+                            },
+                            move |payload, _offset, _window, cx| {
+                                cx.new(|_| AiDragPreview {
+                                    payload: payload.clone(),
+                                    dark,
+                                })
+                            },
+                        )
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.select_flow(fid, cx);
                         }))
@@ -4486,6 +4810,9 @@ impl WirefinApp {
                     }
                 };
 
+                let drag_flow_id = flow.id;
+                let drag_frame_no = pkt.frame_no;
+                let drag_summary = pkt.summary.clone();
                 timeline = timeline.child(
                     h_flex()
                         .id(("pkt-row", pid.0))
@@ -4505,6 +4832,20 @@ impl WirefinApp {
                             }
                         })
                         .cursor_pointer()
+                        .on_drag(
+                            AiDragPayload::Packet {
+                                flow_id: drag_flow_id,
+                                packet_id: pid,
+                                frame_no: drag_frame_no,
+                                summary: drag_summary,
+                            },
+                            move |payload, _offset, _window, cx| {
+                                cx.new(|_| AiDragPreview {
+                                    payload: payload.clone(),
+                                    dark,
+                                })
+                            },
+                        )
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.select_packet(pid, cx);
                         }))
@@ -6001,7 +6342,6 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
-        let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
 
         let short_model = if self.ai_use_cli {
             self.ai_settings
@@ -6020,56 +6360,29 @@ impl WirefinApp {
                 .unwrap_or_else(|| crate::i18n::tr("未设模型").to_string())
         };
 
-        let target_label = match self.ai_scope {
+        let auto_target_label = match self.ai_scope {
             AiContextScope::Current => self
                 .current_flow()
                 .map(|f| format!("#{} {}", f.id.0, f.service_name))
                 .unwrap_or_else(|| crate::i18n::tr("未选中会话").to_string()),
-            AiContextScope::Attached => crate::tr_fmt!("置顶 {} 条会话", "{} pinned flows", self.pinned_flows.len()),
-            AiContextScope::AllFlows => crate::tr_fmt!("全部 {} 条会话", "All {} flows", self.flows.len().min(12)),
+            AiContextScope::Attached => {
+                crate::tr_fmt!("置顶 {} 条会话", "{} pinned", self.pinned_flows.len())
+            }
+            AiContextScope::AllFlows => {
+                crate::tr_fmt!("全部 {} 条会话", "All {}", self.flows.len().min(12))
+            }
         };
 
-        let target_detail = match self.ai_scope {
-            AiContextScope::Current => self
-                .current_flow()
-                .map(|f| {
-                    format!(
-                        "{} · {} · {} pkts",
-                        f.app_proto.label(),
-                        format_duration_ns(f.duration_ns()),
-                        f.packet_count()
-                    )
-                })
-                .unwrap_or_else(|| crate::i18n::tr("左栏点击任意会话即可自动绑定上下文").to_string()),
-            AiContextScope::Attached => crate::i18n::tr("包含所有标星置顶的会话摘要").to_string(),
-            AiContextScope::AllFlows => crate::i18n::tr("包含当前列表前 12 条会话摘要").to_string(),
-        };
-
-        let digest_for_send = match self.ai_scope {
-            AiContextScope::Current => self
-                .current_flow()
-                .map(|f| build_flow_digest(f, &redactor))
-                .unwrap_or_default(),
-            AiContextScope::Attached => self
-                .flows
-                .iter()
-                .filter(|f| self.pinned_flows.contains(&f.id))
-                .map(|f| build_flow_digest(f, &redactor))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            AiContextScope::AllFlows => self
-                .flows
-                .iter()
-                .take(12)
-                .map(|f| build_flow_digest(f, &redactor))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
-
-        let digest_preview = if digest_for_send.is_empty() {
-            crate::i18n::tr("暂无会话上下文，请先在左栏选择或置顶会话。").to_string()
+        let digest_preview = if self.ai_digest_expanded {
+            let current_prompt = self.ai_prompt_input.read(cx).value().to_string();
+            let d = self.build_ai_context_digest(&current_prompt);
+            if d.is_empty() {
+                crate::i18n::tr("暂无会话上下文，请拖入左侧会话或中间请求报文。").to_string()
+            } else {
+                d
+            }
         } else {
-            digest_for_send.clone()
+            String::new()
         };
 
         let scope_chip = |id: &'static str,
@@ -6079,8 +6392,8 @@ impl WirefinApp {
                           cx: &mut Context<Self>| {
             div()
                 .id(id)
-                .h(px(20.))
-                .px(px(6.))
+                .h(tokens::CONTROL_H_XS)
+                .px(tokens::SPACE_1_5)
                 .flex()
                 .items_center()
                 .rounded(tokens::RADIUS_SM)
@@ -6090,7 +6403,12 @@ impl WirefinApp {
                     pal.transparent
                 })
                 .cursor_pointer()
-                .text_size(tokens::FONT_COMPACT)
+                .text_size(tokens::FONT_CAPTION)
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
                 .text_color(if active { pal.fg } else { pal.muted })
                 .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
                 .on_click(cx.listener(move |this, _, _window, cx| {
@@ -6100,50 +6418,69 @@ impl WirefinApp {
                 .child(label)
         };
 
-        let quick_prompts: [(&'static str, &'static str, &'static str); 4] = [
+        let quick_prompts: [(&'static str, IconName, &'static str, &'static str); 4] = [
             (
                 "qp-root",
+                IconName::Bug,
                 crate::i18n::tr("诊断根因"),
-                crate::i18n::tr("分析当前会话是否存在异常或中断，给出最可能的根因和验证步骤。"),
+                crate::i18n::tr("分析当前上下文会话/报文是否存在异常或中断，给出最可能的根因和验证步骤。"),
             ),
             (
                 "qp-lat",
+                IconName::Gauge,
                 crate::i18n::tr("分析耗时"),
-                crate::i18n::tr("拆解当前会话各阶段耗时，找出延迟瓶颈并给出优化建议。"),
+                crate::i18n::tr("拆解当前上下文各阶段耗时，找出延迟瓶颈并给出优化建议。"),
             ),
             (
                 "qp-sec",
+                IconName::ShieldCheck,
                 crate::i18n::tr("安全检查"),
-                crate::i18n::tr("检查当前会话的协议、加密状态与异常行为，指出潜在安全或配置风险。"),
+                crate::i18n::tr("检查当前上下文的协议、加密状态与异常行为，指出潜在安全或配置风险。"),
             ),
             (
                 "qp-sum",
+                IconName::FileText,
                 crate::i18n::tr("交互总结"),
                 crate::i18n::tr("用 3-5 条要点简明总结这次网络交互的完整过程和结果。"),
             ),
         ];
 
-        let mut quick_row = h_flex().flex_wrap().gap(px(6.));
-        for (qid, label, prompt_text) in quick_prompts {
-            let d = digest_for_send.clone();
-            quick_row = quick_row.child(
-                div()
-                    .id(qid)
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(tokens::RADIUS_LG)
-                    .border_1()
-                    .border_color(pal.border)
-                    .bg(pal.surface)
-                    .cursor_pointer()
-                    .text_size(tokens::FONT_COMPACT)
-                    .text_color(pal.fg)
-                    .hover(|s| s.bg(pal.surface_hover).border_color(pal.violet_bd))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.send_ai_question(prompt_text.to_string(), d.clone(), cx);
-                    }))
-                    .child(SharedString::from(format!("✦ {label}"))),
-            );
+        let mut quick_row_top = h_flex().w_full().gap(tokens::SPACE_2);
+        let mut quick_row_bot = h_flex().w_full().gap(tokens::SPACE_2);
+        for (idx, (qid, icon, label, prompt_text)) in quick_prompts.into_iter().enumerate() {
+            let card = h_flex()
+                .id(qid)
+                .flex_1()
+                .min_w_0()
+                .px(tokens::SPACE_3)
+                .py(tokens::SPACE_2)
+                .gap(tokens::SPACE_2)
+                .items_center()
+                .rounded(tokens::RADIUS_LG)
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.surface)
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    let digest = this.build_ai_context_digest(prompt_text);
+                    this.send_ai_question(prompt_text.to_string(), digest, cx);
+                }))
+                .child(wf_icon_colored(icon, tokens::ICON_SM, pal.violet))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tokens::FONT_COMPACT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.fg)
+                        .child(label),
+                );
+            if idx < 2 {
+                quick_row_top = quick_row_top.child(card);
+            } else {
+                quick_row_bot = quick_row_bot.child(card);
+            }
         }
 
         let mut chat_stream = v_flex()
@@ -6151,131 +6488,63 @@ impl WirefinApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_3()
-            .gap_3();
+            .p(tokens::SPACE_4)
+            .gap(tokens::SPACE_3);
 
-        // Motty-style inline collapsible context tool card (↳ 读取会话摘要 · 已脱敏)
-        let chevron = if self.ai_digest_expanded {
-            "▾"
-        } else {
-            "▸"
-        };
-        let redact_tag = if self.ai_settings.redaction_enabled {
-            crate::i18n::tr("已脱敏")
-        } else {
-            crate::i18n::tr("未脱敏")
-        };
-        chat_stream = chat_stream.child(
-            v_flex()
-                .rounded(tokens::RADIUS_LG)
-                .border_1()
-                .border_color(pal.border)
-                .bg(pal.surface)
-                .child(
-                    h_flex()
-                        .id("ai-context-toggle")
-                        .px(px(10.))
-                        .py(px(7.))
-                        .justify_between()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(pal.surface_hover))
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            this.ai_digest_expanded = !this.ai_digest_expanded;
-                            cx.notify();
-                        }))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(6.))
-                                .items_center()
-                                .child(div().text_size(tokens::FONT_COMPACT).text_color(pal.muted).child(chevron))
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_COMPACT)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.fg)
-                                        .child(crate::i18n::tr("↳ 读取会话摘要")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("ai-toggle-redact")
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(tokens::RADIUS_SM)
-                                .border_1()
-                                .border_color(if self.ai_settings.redaction_enabled {
-                                    pal.green_bd
-                                } else {
-                                    pal.border
-                                })
-                                .bg(if self.ai_settings.redaction_enabled {
-                                    pal.green_bg
-                                } else {
-                                    pal.workspace
-                                })
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(if self.ai_settings.redaction_enabled {
-                                    pal.green
-                                } else {
-                                    pal.amber
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.ai_settings.redaction_enabled =
-                                        !this.ai_settings.redaction_enabled;
-                                    this.persist_ai_settings();
-                                    cx.notify();
-                                }))
-                                .child(redact_tag),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(10.))
-                        .pb(px(7.))
-                        .font_family(mono.clone())
-                        .text_size(tokens::FONT_COMPACT)
-                        .text_color(pal.muted)
-                        .truncate()
-                        .child(SharedString::from(format!(
-                            "{target_label} · {target_detail}"
-                        ))),
-                )
-                .when(self.ai_digest_expanded, |el| {
-                    el.child(
-                        div()
-                            .mx(px(8.))
-                            .mb(px(8.))
-                            .p(px(8.))
-                            .rounded(tokens::RADIUS_MD)
-                            .border_1()
-                            .border_color(pal.border)
-                            .bg(pal.workspace)
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_COMPACT)
-                            .text_color(pal.muted)
-                            .child(SharedString::from(digest_preview)),
-                    )
-                }),
-        );
-
-        // Chat messages or clean welcome suggestions
+        // Clean empty state vs. uncluttered chat thread
         if self.ai_messages.is_empty() && !self.ai_in_flight {
             chat_stream = chat_stream.child(
                 v_flex()
-                    .mt_2()
-                    .gap_1()
+                    .flex_1()
+                    .w_full()
+                    .justify_center()
+                    .items_center()
+                    .gap(tokens::SPACE_4)
+                    .py(tokens::SPACE_6)
                     .child(
-                        div()
-                            .text_size(tokens::FONT_COMPACT)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.muted)
-                            .child(crate::i18n::tr("快速开始")),
+                        v_flex()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .w(px(36.))
+                                    .h(px(36.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(tokens::RADIUS_LG)
+                                    .border_1()
+                                    .border_color(pal.violet_bd)
+                                    .bg(pal.violet_bg)
+                                    .child(wf_icon_colored(
+                                        IconName::Sparkles,
+                                        tokens::ICON_MD,
+                                        pal.violet,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_SUBHEAD)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(self.t("ai.welcome.title")),
+                            )
+                            .child(
+                                div()
+                                    .text_center()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(pal.muted)
+                                    .child(self.t("ai.welcome.subtitle")),
+                            ),
                     )
-                    .child(quick_row),
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(320.))
+                            .gap(tokens::SPACE_2)
+                            .child(quick_row_top)
+                            .child(quick_row_bot),
+                    ),
             );
         } else {
             for (mi, msg) in self.ai_messages.iter().enumerate() {
@@ -6284,14 +6553,14 @@ impl WirefinApp {
                         chat_stream = chat_stream.child(
                             h_flex().justify_end().child(
                                 div()
-                                    .max_w(px(268.))
-                                    .px(px(12.))
-                                    .py(px(8.))
+                                    .max_w(px(280.))
+                                    .px(tokens::SPACE_3)
+                                    .py(tokens::SPACE_2)
                                     .rounded(tokens::RADIUS_LG)
                                     .border_1()
-                                    .border_color(pal.border_strong)
+                                    .border_color(pal.primary_bd)
                                     .bg(pal.surface_selected)
-                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_size(tokens::FONT_BODY)
                                     .text_color(pal.fg)
                                     .child(SharedString::from(msg.text.clone())),
                             ),
@@ -6301,30 +6570,38 @@ impl WirefinApp {
                         let copy_body = msg.text.clone();
                         chat_stream = chat_stream.child(
                             v_flex()
-                                .px(px(2.))
-                                .gap(px(6.))
+                                .gap(tokens::SPACE_1_5)
                                 .child(
                                     h_flex()
                                         .justify_between()
                                         .items_center()
                                         .child(
-                                            div()
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(pal.violet)
-                                                .child(SharedString::from(format!(
-                                                    "✦ {}",
-                                                    msg.meta
-                                                ))),
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(wf_icon_colored(
+                                                    IconName::Sparkles,
+                                                    tokens::ICON_XS,
+                                                    pal.violet,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_CAPTION)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.muted)
+                                                        .child(SharedString::from(msg.meta.clone())),
+                                                ),
                                         )
                                         .child(
-                                            div()
+                                            h_flex()
                                                 .id(("ai-copy-msg", mi))
-                                                .px(px(6.))
-                                                .py(px(2.))
+                                                .h(tokens::CONTROL_H_XS)
+                                                .px(tokens::SPACE_1_5)
+                                                .gap(tokens::SPACE_1)
+                                                .items_center()
                                                 .rounded(tokens::RADIUS_SM)
                                                 .cursor_pointer()
-                                                .text_size(tokens::FONT_COMPACT)
+                                                .text_size(tokens::FONT_CAPTION)
                                                 .text_color(pal.muted)
                                                 .hover(|s| {
                                                     s.bg(pal.surface_hover).text_color(pal.fg)
@@ -6342,12 +6619,13 @@ impl WirefinApp {
                                                         cx.notify();
                                                     },
                                                 ))
+                                                .child(wf_icon(IconName::Copy, tokens::ICON_XS))
                                                 .child(crate::i18n::tr("复制")),
                                         ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_size(tokens::FONT_BODY)
                                         .text_color(pal.fg)
                                         .child(SharedString::from(msg.text.clone())),
                                 ),
@@ -6356,8 +6634,8 @@ impl WirefinApp {
                     AiChatRole::Error => {
                         chat_stream = chat_stream.child(
                             v_flex()
-                                .p(px(10.))
-                                .gap_2()
+                                .p(tokens::SPACE_3)
+                                .gap(tokens::SPACE_2)
                                 .rounded(tokens::RADIUS_LG)
                                 .border_1()
                                 .border_color(pal.red_bd)
@@ -6365,24 +6643,36 @@ impl WirefinApp {
                                 .child(
                                     h_flex()
                                         .justify_between()
+                                        .items_center()
                                         .child(
-                                            div()
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(pal.red)
-                                                .child(SharedString::from(msg.meta.clone())),
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(wf_icon_colored(
+                                                    IconName::CircleAlert,
+                                                    tokens::ICON_XS,
+                                                    pal.red,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_COMPACT)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.red)
+                                                        .child(SharedString::from(msg.meta.clone())),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .id(("ai-err-cfg", mi))
-                                                .px(px(7.))
-                                                .py(px(2.))
+                                                .px(tokens::SPACE_2)
+                                                .py(tokens::SPACE_0_5)
                                                 .rounded(tokens::RADIUS_SM)
                                                 .border_1()
                                                 .border_color(pal.red_bd)
                                                 .cursor_pointer()
-                                                .text_size(tokens::FONT_COMPACT)
+                                                .text_size(tokens::FONT_CAPTION)
                                                 .text_color(pal.red)
+                                                .hover(|s| s.bg(pal.surface))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.settings_tab = "ai";
                                                     this.ai_settings_subtab = if this.ai_use_cli {
@@ -6410,14 +6700,15 @@ impl WirefinApp {
         if self.ai_in_flight {
             chat_stream = chat_stream.child(
                 h_flex()
-                    .p(px(10.))
-                    .gap_2()
+                    .px(tokens::SPACE_3)
+                    .py(tokens::SPACE_2)
+                    .gap(tokens::SPACE_2)
                     .items_center()
                     .rounded(tokens::RADIUS_LG)
                     .border_1()
                     .border_color(pal.violet_bd)
                     .bg(pal.violet_bg)
-                    .child(div().size(px(7.)).rounded_full().bg(pal.violet))
+                    .child(status_dot(pal.violet))
                     .child(
                         div()
                             .text_size(tokens::FONT_COMPACT)
@@ -6427,192 +6718,321 @@ impl WirefinApp {
             );
         }
 
+        // Attached context chips row (inside top of unified composer card)
+        let mut context_strip = h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(tokens::SPACE_1_5);
+
+        if !self.ai_attachments.is_empty() {
+            for (ai_idx, att) in self.ai_attachments.iter().copied().enumerate() {
+                let (dot_c, chip_bg, chip_bd, label_text) = match att {
+                    AiAttachment::Flow(fid) => {
+                        let name = self
+                            .flows
+                            .iter()
+                            .find(|f| f.id == fid)
+                            .map(|f| format!("#{} {}", f.id.0, f.service_name))
+                            .unwrap_or_else(|| format!("Flow #{}", fid.0));
+                        (pal.primary, pal.primary_bg, pal.primary_bd, name)
+                    }
+                    AiAttachment::Packet { flow_id, packet_id } => {
+                        let name = self
+                            .flows
+                            .iter()
+                            .find(|f| f.id == flow_id)
+                            .and_then(|f| f.find_packet(packet_id))
+                            .map(|p| format!("Frame #{} · {}", p.frame_no, p.summary))
+                            .unwrap_or_else(|| format!("Pkt #{}", packet_id.0));
+                        (pal.violet, pal.violet_bg, pal.violet_bd, name)
+                    }
+                };
+                context_strip = context_strip.child(
+                    h_flex()
+                        .h(tokens::CONTROL_H_XS)
+                        .max_w(px(210.))
+                        .pl(tokens::SPACE_2)
+                        .pr(tokens::SPACE_1)
+                        .gap(tokens::SPACE_1)
+                        .items_center()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(chip_bd)
+                        .bg(chip_bg)
+                        .child(status_dot(dot_c))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(label_text)),
+                        )
+                        .child(
+                            div()
+                                .id(("ai-att-rm", ai_idx))
+                                .w(px(16.))
+                                .h(px(16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(tokens::RADIUS_XS)
+                                .cursor_pointer()
+                                .text_color(pal.muted)
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.remove_ai_attachment(att, cx);
+                                }))
+                                .child(wf_icon(IconName::Close, tokens::ICON_XS)),
+                        ),
+                );
+            }
+            context_strip = context_strip.child(
+                div()
+                    .id("ai-att-clear-all")
+                    .h(tokens::CONTROL_H_XS)
+                    .px(tokens::SPACE_1_5)
+                    .flex()
+                    .items_center()
+                    .rounded(tokens::RADIUS_SM)
+                    .cursor_pointer()
+                    .text_size(tokens::FONT_CAPTION)
+                    .text_color(pal.muted)
+                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.ai_attachments.clear();
+                        cx.notify();
+                    }))
+                    .child(self.t("ai.composer.clear_attachments")),
+            );
+        } else {
+            context_strip = context_strip
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h(tokens::CONTROL_H_XS)
+                        .px(tokens::SPACE_1_5)
+                        .gap(tokens::SPACE_1_5)
+                        .items_center()
+                        .rounded(tokens::RADIUS_SM)
+                        .bg(pal.shell)
+                        .child(status_dot(if self.current_flow().is_some() {
+                            pal.brand
+                        } else {
+                            pal.muted
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(pal.fg)
+                                .child(SharedString::from(auto_target_label)),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap(tokens::SPACE_0_5)
+                        .child(scope_chip(
+                            "ai-scope-cur",
+                            crate::i18n::tr("当前"),
+                            AiContextScope::Current,
+                            self.ai_scope == AiContextScope::Current,
+                            cx,
+                        ))
+                        .child(scope_chip(
+                            "ai-scope-att",
+                            crate::i18n::tr("置顶"),
+                            AiContextScope::Attached,
+                            self.ai_scope == AiContextScope::Attached,
+                            cx,
+                        ))
+                        .child(scope_chip(
+                            "ai-scope-all",
+                            crate::i18n::tr("全部"),
+                            AiContextScope::AllFlows,
+                            self.ai_scope == AiContextScope::AllFlows,
+                            cx,
+                        )),
+                );
+        }
+
+        let redact_active = self.ai_settings.redaction_enabled;
+
         v_flex()
+            .id("ai-panel-dropzone")
             .size_full()
-            .bg(pal.shell)
-            // Motty 1-line clean header: ✦ AI 助手  |  +  ⚙  ×
+            .bg(pal.workspace)
+            .drag_over::<AiDragPayload>(move |s, _, _, _| {
+                s.border_2().border_color(pal.primary).bg(pal.primary_bg)
+            })
+            .on_drop(cx.listener(|this, payload: &AiDragPayload, window, cx| {
+                match payload {
+                    AiDragPayload::Flow { flow_id, .. } => {
+                        this.attach_ai_item(AiAttachment::Flow(*flow_id), cx);
+                    }
+                    AiDragPayload::Packet {
+                        flow_id, packet_id, ..
+                    } => {
+                        this.attach_ai_item(
+                            AiAttachment::Packet {
+                                flow_id: *flow_id,
+                                packet_id: *packet_id,
+                            },
+                            cx,
+                        );
+                    }
+                }
+                let handle = this.ai_prompt_input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+            }))
+            // Clean 36px pane header matching FLOWS / TIMEFLOW / Packet Inspector (100% Lucide icons)
             .child(
                 h_flex()
-                    .h(px(40.))
-                    .px_3()
+                    .h(px(36.))
+                    .px(tokens::SPACE_3)
+                    .flex_shrink_0()
                     .justify_between()
                     .items_center()
                     .border_b_1()
                     .border_color(pal.border)
+                    .bg(pal.shell)
                     .child(
                         h_flex()
-                            .gap(px(6.))
+                            .gap(tokens::SPACE_1_5)
                             .items_center()
-                            .child(div().text_size(tokens::FONT_BODY).text_color(pal.violet).child("✦"))
+                            .child(wf_icon_colored(
+                                IconName::Sparkles,
+                                tokens::ICON_SM,
+                                pal.violet,
+                            ))
                             .child(
                                 div()
                                     .text_size(tokens::FONT_BODY)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.fg)
-                                    .child(crate::i18n::tr("AI 助手")),
+                                    .child(self.t("ai.panel.title")),
                             ),
                     )
                     .child(
                         h_flex()
-                            .gap(px(2.))
+                            .gap(tokens::SPACE_0_5)
                             .items_center()
                             .child(
-                                div()
-                                    .id("ai-new-chat")
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(tokens::RADIUS_MD)
-                                    .cursor_pointer()
-                                    .text_size(tokens::FONT_SUBHEAD)
-                                    .text_color(pal.muted)
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                toolbar_icon_btn("ai-new-chat", IconName::Plus, false, pal)
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ai_messages.clear();
                                         cx.notify();
-                                    }))
-                                    .child("+"),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("ai-open-settings")
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(tokens::RADIUS_MD)
-                                    .cursor_pointer()
-                                    .text_size(tokens::FONT_SUBHEAD)
-                                    .text_color(pal.muted)
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                toolbar_icon_btn("ai-open-settings", IconName::Settings, false, pal)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.settings_tab = "ai";
                                         this.open_settings(window, cx);
-                                    }))
-                                    .child("⚙"),
+                                    })),
                             )
                             .child(
-                                div()
-                                    .id("ai-close-panel")
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(tokens::RADIUS_MD)
-                                    .cursor_pointer()
-                                    .text_size(tokens::FONT_SUBHEAD)
-                                    .text_color(pal.muted)
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                toolbar_icon_btn("ai-close-panel", IconName::Close, false, pal)
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ai_open = false;
                                         cx.notify();
-                                    }))
-                                    .child("×"),
+                                    })),
                             ),
                     ),
             )
             .child(chat_stream)
-            // Motty unified bottom composer: target pill + single rounded composer card
+            // Optional on-demand redacted context preview drawer (hidden by default to keep UI clean)
+            .when(self.ai_digest_expanded, |el| {
+                el.child(
+                    v_flex()
+                        .mx(tokens::SPACE_3)
+                        .mb(tokens::SPACE_1_5)
+                        .max_h(px(140.))
+                        .rounded(tokens::RADIUS_MD)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.shell)
+                        .child(
+                            div()
+                                .id("ai-digest-preview-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .p(tokens::SPACE_2)
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(pal.muted)
+                                .child(SharedString::from(digest_preview)),
+                        ),
+                )
+            })
+            // Single unified spacious multi-line Composer card (no box-inside-a-box border!)
             .child(
                 v_flex()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .pb(px(10.))
-                    .gap(px(6.))
-                    .border_t_1()
-                    .border_color(pal.border)
+                    .px(tokens::SPACE_3)
+                    .pt(tokens::SPACE_2)
+                    .pb(tokens::SPACE_3)
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
+                        v_flex()
+                            .id("ai-composer-card")
+                            .p(tokens::SPACE_2)
+                            .gap(tokens::SPACE_2)
+                            .rounded(tokens::RADIUS_POPOVER)
+                            .border_1()
+                            .border_color(pal.border_strong)
+                            .bg(pal.surface)
+                            .shadow_xs()
+                            .drag_over::<AiDragPayload>(move |s, _, _, _| {
+                                s.border_color(pal.primary).bg(pal.primary_bg)
+                            })
+                            .child(context_strip)
                             .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .gap(px(5.))
-                                    .items_center()
-                                    .px(px(8.))
-                                    .py(px(3.))
-                                    .rounded(tokens::RADIUS_MD)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .bg(pal.surface)
-                                    .child(div().size(px(6.)).rounded_full().bg(pal.brand))
+                                div()
+                                    .w_full()
+                                    .min_h(px(88.))
+                                    .px(tokens::SPACE_0_5)
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(tokens::FONT_COMPACT)
-                                            .text_color(pal.fg)
-                                            .child(SharedString::from(target_label)),
+                                        Textarea::new(&self.ai_prompt_input)
+                                            .appearance(false)
+                                            .bordered(false),
                                     ),
                             )
                             .child(
                                 h_flex()
-                                    .flex_shrink_0()
-                                    .gap(px(2.))
-                                    .child(scope_chip(
-                                        "ai-scope-cur",
-                                        crate::i18n::tr("当前"),
-                                        AiContextScope::Current,
-                                        self.ai_scope == AiContextScope::Current,
-                                        cx,
-                                    ))
-                                    .child(scope_chip(
-                                        "ai-scope-att",
-                                        crate::i18n::tr("置顶"),
-                                        AiContextScope::Attached,
-                                        self.ai_scope == AiContextScope::Attached,
-                                        cx,
-                                    ))
-                                    .child(scope_chip(
-                                        "ai-scope-all",
-                                        crate::i18n::tr("全部"),
-                                        AiContextScope::AllFlows,
-                                        self.ai_scope == AiContextScope::AllFlows,
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .p(px(8.))
-                            .gap(px(8.))
-                            .rounded(tokens::RADIUS_LG)
-                            .border_1()
-                            .border_color(pal.border_strong)
-                            .bg(pal.surface)
-                            .child(Input::new(&self.ai_prompt_input).small())
-                            .child(
-                                h_flex()
                                     .justify_between()
                                     .items_center()
-                                    .gap_1()
+                                    .gap(tokens::SPACE_2)
+                                    .pt(tokens::SPACE_1)
+                                    .border_t_1()
+                                    .border_color(pal.border)
                                     .child(
                                         h_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .gap(px(4.))
+                                            .gap(tokens::SPACE_1)
                                             .items_center()
                                             .child(
-                                                div()
+                                                h_flex()
                                                     .id("ai-mode-toggle")
-                                                    .h(px(24.))
-                                                    .px(px(7.))
-                                                    .flex()
+                                                    .h(tokens::CONTROL_H_XS)
+                                                    .px(tokens::SPACE_1_5)
+                                                    .gap(tokens::SPACE_0_5)
                                                     .items_center()
-                                                    .rounded(tokens::RADIUS_MD)
+                                                    .rounded(tokens::RADIUS_SM)
                                                     .border_1()
                                                     .border_color(pal.border)
-                                                    .bg(pal.workspace)
+                                                    .bg(pal.shell)
                                                     .cursor_pointer()
-                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.fg)
                                                     .hover(|s| s.bg(pal.surface_hover))
                                                     .on_click(cx.listener(
@@ -6621,23 +7041,23 @@ impl WirefinApp {
                                                             cx.notify();
                                                         },
                                                     ))
-                                                    .child(if self.ai_use_cli {
-                                                        "CLI ▾"
-                                                    } else {
-                                                        "API ▾"
-                                                    }),
+                                                    .child(if self.ai_use_cli { "CLI" } else { "API" })
+                                                    .child(wf_icon(
+                                                        IconName::ChevronDown,
+                                                        tokens::ICON_XS,
+                                                    )),
                                             )
                                             .child(
                                                 div()
                                                     .id("ai-model-pill")
-                                                    .h(px(24.))
-                                                    .max_w(px(136.))
-                                                    .px(px(7.))
+                                                    .h(tokens::CONTROL_H_XS)
+                                                    .max_w(px(124.))
+                                                    .px(tokens::SPACE_1_5)
                                                     .flex()
                                                     .items_center()
-                                                    .rounded(tokens::RADIUS_MD)
+                                                    .rounded(tokens::RADIUS_SM)
                                                     .cursor_pointer()
-                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_size(tokens::FONT_CAPTION)
                                                     .text_color(pal.muted)
                                                     .hover(|s| {
                                                         s.bg(pal.surface_hover).text_color(pal.fg)
@@ -6660,41 +7080,118 @@ impl WirefinApp {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .id("ai-send")
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .flex()
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap(tokens::SPACE_1)
                                             .items_center()
-                                            .justify_center()
-                                            .rounded_full()
-                                            .bg(if self.ai_in_flight {
-                                                pal.surface_hover
-                                            } else {
-                                                pal.primary
-                                            })
-                                            .cursor_pointer()
-                                            .text_size(tokens::FONT_BODY)
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(pal.primary_fg)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let q = this
-                                                    .ai_prompt_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .to_string();
-                                                this.send_ai_question(
-                                                    q,
-                                                    digest_for_send.clone(),
-                                                    cx,
-                                                );
-                                                this.ai_prompt_input = cx.new(|cx| {
-                                                    InputState::new(window, cx).placeholder(
-                                                        crate::i18n::tr("输入排障问题，或点上方快捷诊断…"),
-                                                    )
-                                                });
-                                            }))
-                                            .child(if self.ai_in_flight { "…" } else { "↑" }),
+                                            .child(
+                                                div()
+                                                    .id("ai-toggle-redact")
+                                                    .w(tokens::ICON_BTN_XS)
+                                                    .h(tokens::ICON_BTN_XS)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .cursor_pointer()
+                                                    .text_color(if redact_active {
+                                                        pal.green
+                                                    } else {
+                                                        pal.amber
+                                                    })
+                                                    .hover(|s| s.bg(pal.surface_hover))
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.ai_settings.redaction_enabled =
+                                                                !this.ai_settings.redaction_enabled;
+                                                            this.persist_ai_settings();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(wf_icon(
+                                                        if redact_active {
+                                                            IconName::ShieldCheck
+                                                        } else {
+                                                            IconName::Shield
+                                                        },
+                                                        tokens::ICON_SM,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ai-context-toggle")
+                                                    .w(tokens::ICON_BTN_XS)
+                                                    .h(tokens::ICON_BTN_XS)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .cursor_pointer()
+                                                    .bg(if self.ai_digest_expanded {
+                                                        pal.surface_selected
+                                                    } else {
+                                                        pal.transparent
+                                                    })
+                                                    .text_color(if self.ai_digest_expanded {
+                                                        pal.primary
+                                                    } else {
+                                                        pal.muted
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(pal.surface_hover).text_color(pal.fg)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.ai_digest_expanded =
+                                                                !this.ai_digest_expanded;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(wf_icon(IconName::Eye, tokens::ICON_SM)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ai-send")
+                                                    .w(tokens::CLOSE_BTN_SIZE)
+                                                    .h(tokens::CLOSE_BTN_SIZE)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .rounded_full()
+                                                    .bg(if self.ai_in_flight {
+                                                        pal.surface_hover
+                                                    } else {
+                                                        pal.primary
+                                                    })
+                                                    .cursor_pointer()
+                                                    .text_color(if self.ai_in_flight {
+                                                        pal.muted
+                                                    } else {
+                                                        pal.primary_fg
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            let q = this
+                                                                .ai_prompt_input
+                                                                .read(cx)
+                                                                .value()
+                                                                .to_string();
+                                                            let digest =
+                                                                this.build_ai_context_digest(&q);
+                                                            this.send_ai_question(q, digest, cx);
+                                                            this.ai_prompt_input.update(
+                                                                cx,
+                                                                |inp, cx| {
+                                                                    inp.set_value("", window, cx);
+                                                                },
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(wf_icon(
+                                                        IconName::ArrowUp,
+                                                        tokens::ICON_SM,
+                                                    )),
+                                            ),
                                     ),
                             ),
                     ),
@@ -11966,4 +12463,18 @@ fn extract_full_l7_text(pkt: &DecodedPacket, max_chars: usize) -> Option<String>
         ));
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_unique_flow_id_mentions_from_ai_prompt() {
+        assert_eq!(
+            extract_mentioned_flow_ids("请对比 #12 和 #3 的延迟，#12 为何重传？忽略 #abc #0"),
+            vec![FlowId(12), FlowId(3)]
+        );
+        assert!(extract_mentioned_flow_ids("普通提问没有流ID").is_empty());
+    }
 }

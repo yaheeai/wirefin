@@ -35,6 +35,8 @@
   "menu.help.about": "关于 Wirefin",
 
   "flow_menu.follow_stream": "追踪流 (Follow Stream)",
+  "flow_menu.copy_flow_id": "复制流 ID",
+  "flow_menu.attach_ai": "添加到 AI 上下文",
   "flow_menu.only_host": "仅看此 Host",
   "flow_menu.hide_host": "隐藏此 Host",
   "flow_menu.copy_payload": "复制载荷文本 (Copy Payload Text)",
@@ -155,5 +157,13 @@
   "decrypt.btn.clear": "清空",
   "decrypt.btn.load_save": "加载并保存",
   "decrypt.btn.add_key": "添加私钥",
-  "decrypt.btn.remove": "移除"
+  "decrypt.btn.remove": "移除",
+
+  "ai.panel.title": "AI 助手",
+  "ai.welcome.title": "AI 网络排障助手",
+  "ai.welcome.subtitle": "拖入左侧会话或中间请求报文，或粘贴 #流ID 直接提问",
+  "ai.composer.placeholder": "输入排障问题，粘贴 #流ID，或从左侧拖入会话与请求报文…",
+  "ai.composer.drop_hint": "松手即可添加到上下文",
+  "ai.composer.drag_tip": "可拖入流或报文",
+  "ai.composer.clear_attachments": "清空上下文"
 }

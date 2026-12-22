@@ -35,6 +35,8 @@
   "menu.help.about": "About Wirefin",
 
   "flow_menu.follow_stream": "Follow Stream",
+  "flow_menu.copy_flow_id": "Copy Flow ID",
+  "flow_menu.attach_ai": "Add to AI Context",
   "flow_menu.only_host": "Filter This Host Only",
   "flow_menu.hide_host": "Hide This Host",
   "flow_menu.copy_payload": "Copy Payload Text",
@@ -155,5 +157,13 @@
   "decrypt.btn.clear": "Clear",
   "decrypt.btn.load_save": "Load & Save",
   "decrypt.btn.add_key": "Add Key",
-  "decrypt.btn.remove": "Remove"
+  "decrypt.btn.remove": "Remove",
+
+  "ai.panel.title": "AI Assistant",
+  "ai.welcome.title": "AI Network Troubleshooting",
+  "ai.welcome.subtitle": "Drag flows or packets here, or paste #FlowID to ask",
+  "ai.composer.placeholder": "Ask a troubleshooting question, paste #FlowID, or drag flows/packets here…",
+  "ai.composer.drop_hint": "Drop to attach to AI context",
+  "ai.composer.drag_tip": "Drag flow or packet",
+  "ai.composer.clear_attachments": "Clear"
 }
