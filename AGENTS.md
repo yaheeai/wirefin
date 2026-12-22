@@ -40,3 +40,8 @@ description: Wirefin workspace rules covering Git auto-commit with bilingual sum
 - **Capture UX & i18n / 抓包交互与国际化**：
   - 首页已明确标注网卡名的按钮（如「开始抓包 (en0)」）及快速网卡行，权限就绪时点击直接启动抓包；顶栏通用菜单「捕获 → 开始实时抓包… (`⌘R`)」未指定端口，停止态点击应弹出网卡与 BPF 选择窗，运行态点击直接停止抓包。网卡状态统一展示为等宽对齐的 `UP` / `DOWN`。
   - 任何词条增改须同时维护 `apps/wirefin-desktop/locales/zh-CN.json` 与 `en-US.json` 的 100% 键一致（确保 `i18n::tests::locale_dictionaries_have_full_key_parity` 通过）。
+- **GPUI Rounded-Container Clipping / 圆角容器内嵌倒角**：
+  - GPUI 的 `overflow_hidden()` 仅按矩形裁切，不按父容器圆角裁切子元素背景。所有贴边着色的子元素（如 `modal_header_bar`、`modal_footer_bar`、设置侧栏、协议层标题栏、堆叠卡片首行及主题预览图）必须显式设置同心内圆角（`12px` 弹窗内用 `RADIUS_MODAL_INNER (11px)`，`8px` 卡片内用 `RADIUS_MD`，`6px` 容器内用 `RADIUS_SM`），杜绝顶角或底角露出方形白边。
+- **Unified Packet Diagnostics / 报文诊断同源与精简展示**：
+  - 中栏 TIMEFLOW 延迟/异常色标、右栏 Packet Inspector 提示与专家信息统一复用 `apps/wirefin-desktop/src/expert_info.rs` 的 `diagnose_packet`（延迟阈值：`<100ms` 正常、`100–500ms` 琥珀警告、`≥500ms` 红色错误）。
+  - 详情页顶部诊断条保持固定单行高度 `CONTROL_H_MD (30px)` 与 `.truncate()`，禁止重复下方「Frame 概览」已展示的 `Δt` 和耗时占比文案。
