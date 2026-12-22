@@ -1,11 +1,15 @@
 //! Wirefin AI context builder, secret redactor, and protocol-driven provider/CLI configuration.
 
+pub mod cli_detect;
 pub mod config;
 pub mod context;
 pub mod persist;
 pub mod redactor;
 pub mod runner;
 
+pub use cli_detect::{
+    discover_installed_cli_agents, is_cli_installed, sync_installed_cli_agents,
+};
 pub use config::{
     AiSettings, ApiProtocol, CLI_DEFAULT_MODEL_LABEL, CliAgentConfig, CliAgentKind, EndpointSpec,
     ProviderConfig, ProviderPreset,

@@ -2,13 +2,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputState, TextareaState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, ThemeMode, TitleBar, h_flex, h_resizable,
     resizable_panel, v_flex, v_resizable,
@@ -19,10 +20,12 @@ use gpui_kit::{
     Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     Render, ScrollHandle, SharedString, Window, deferred, div, point, px, relative,
 };
+use serde::{Deserialize, Serialize};
 use wirefin_ai::{
     AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig, ProviderPreset,
-    SecretRedactor, build_flow_digest, build_http_request, default_settings_path, load_settings,
-    run_cli_agent, run_http_request, save_settings,
+    SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
+    discover_installed_cli_agents, is_cli_installed, load_settings, run_cli_agent,
+    run_http_request, save_settings, sync_installed_cli_agents,
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
 use wirefin_capture::{
@@ -85,18 +88,73 @@ use crate::view_model::{
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum AiChatRole {
     User,
     Assistant,
     Error,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct AiChatMessage {
     role: AiChatRole,
     meta: String,
     text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AiChatSession {
+    id: u64,
+    title: String,
+    updated_at: u64,
+    messages: Vec<AiChatMessage>,
+}
+
+fn ai_sessions_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|d| d.join("wirefin").join("ai_sessions.json"))
+}
+
+fn load_ai_sessions() -> Vec<AiChatSession> {
+    let Some(path) = ai_sessions_path() else {
+        return Vec::new();
+    };
+    let Ok(body) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&body).unwrap_or_default()
+}
+
+fn save_ai_sessions(sessions: &[AiChatSession]) {
+    let Some(path) = ai_sessions_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(sessions) {
+        let _ = fs::write(path, body);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn format_session_age(updated_at: u64) -> String {
+    let now = now_unix_secs();
+    let diff = now.saturating_sub(updated_at);
+    if diff < 60 {
+        crate::i18n::tr("刚刚").to_string()
+    } else if diff < 3600 {
+        crate::tr_fmt!("{} 分钟前", "{}m ago", diff / 60)
+    } else if diff < 86400 {
+        crate::tr_fmt!("{} 小时前", "{}h ago", diff / 3600)
+    } else {
+        crate::tr_fmt!("{} 天前", "{}d ago", diff / 86400)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,13 +181,14 @@ enum AiDragPayload {
 struct AiDragPreview {
     payload: AiDragPayload,
     dark: bool,
+    cursor_offset: Point<Pixels>,
 }
 
 impl Render for AiDragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(self.dark);
         let mono = cx.theme().mono_font_family.clone();
-        match &self.payload {
+        let card = match &self.payload {
             AiDragPayload::Flow {
                 flow_id,
                 label,
@@ -191,7 +250,14 @@ impl Render for AiDragPreview {
                         .text_color(pal.fg)
                         .child(SharedString::from(summary.clone())),
                 ),
-        }
+        };
+        // GPUI paints drag previews at `mouse_position - cursor_offset`; shift by
+        // `cursor_offset + (12, 8)` so the badge stays anchored right beside the cursor
+        // even when dragging wide middle-pane packet rows from their right half.
+        div()
+            .pl(self.cursor_offset.x + px(12.))
+            .pt(self.cursor_offset.y + px(8.))
+            .child(card)
     }
 }
 
@@ -200,32 +266,40 @@ impl Render for AiDragPreview {
 struct PaneDragPayload(PaneKind);
 
 /// Translucent floating preview ghost rendered under the cursor while dragging a workspace pane.
-struct PaneDragPreview(PaneKind);
+struct PaneDragPreview {
+    pane: PaneKind,
+    cursor_offset: Point<Pixels>,
+}
 
 impl Render for PaneDragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
-        h_flex()
-            .px(tokens::SPACE_2)
-            .py(tokens::SPACE_1)
-            .gap(tokens::SPACE_1_5)
-            .items_center()
-            .rounded(tokens::RADIUS_MD)
-            .border_1()
-            .border_color(pal.primary)
-            .bg(pal.surface)
-            .shadow_md()
-            .child(wf_icon_colored(
-                IconName::LayoutDashboard,
-                tokens::ICON_XS,
-                pal.primary,
-            ))
+        div()
+            .pl(self.cursor_offset.x + px(12.))
+            .pt(self.cursor_offset.y + px(8.))
             .child(
-                div()
-                    .text_size(tokens::FONT_COMPACT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.fg)
-                    .child(self.0.display_label()),
+                h_flex()
+                    .px(tokens::SPACE_2)
+                    .py(tokens::SPACE_1)
+                    .gap(tokens::SPACE_1_5)
+                    .items_center()
+                    .rounded(tokens::RADIUS_MD)
+                    .border_1()
+                    .border_color(pal.primary)
+                    .bg(pal.surface)
+                    .shadow_md()
+                    .child(wf_icon_colored(
+                        IconName::LayoutDashboard,
+                        tokens::ICON_XS,
+                        pal.primary,
+                    ))
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child(self.pane.display_label()),
+                    ),
             )
     }
 }
@@ -313,11 +387,17 @@ pub(crate) struct WirefinApp {
     ai_use_cli: bool,
     ai_digest_expanded: bool,
     ai_messages: Vec<AiChatMessage>,
+    ai_sessions: Vec<AiChatSession>,
+    active_ai_session_id: Option<u64>,
+    ai_history_open: bool,
+    ai_model_picker_open: bool,
+    ai_selected_cli_id: Option<String>,
     ai_pending: Arc<Mutex<Option<(String, Result<String, String>)>>>,
     ai_in_flight: bool,
     ai_endpoint_input: Entity<InputState>,
     ai_env_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
+    ai_custom_cli_input: Entity<InputState>,
     ai_custom_counter: usize,
     settings_status: Option<String>,
     update_status: String,
@@ -432,6 +512,10 @@ impl WirefinApp {
         .detach();
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）")));
+        let ai_custom_cli_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.cli.add_placeholder"))
+        });
         let bpf_filter_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder(crate::i18n::tr("例如: not port 5353 / tcp port 443 / host 1.2.3.4"));
@@ -531,6 +615,14 @@ impl WirefinApp {
         let initial_ai_floating = initial_settings.ai_floating;
         let initial_ai_float_rect = initial_settings.ai_float_rect;
 
+        let initial_ai_settings = load_initial_ai_settings();
+        let initial_selected_cli_id = initial_ai_settings
+            .cli_agents
+            .iter()
+            .find(|a| a.enabled)
+            .map(|a| a.id.clone());
+        let initial_ai_sessions = load_ai_sessions();
+
         Self {
             focus_handle: cx.focus_handle(),
             search_input,
@@ -544,17 +636,23 @@ impl WirefinApp {
             toggled_layers: BTreeSet::new(),
             selection,
             ai_open: false,
-            ai_settings: load_initial_ai_settings(),
+            ai_settings: initial_ai_settings,
             ai_prompt_input,
             ai_attachments: Vec::new(),
             ai_use_cli: false,
             ai_digest_expanded: false,
             ai_messages: Vec::new(),
+            ai_sessions: initial_ai_sessions,
+            active_ai_session_id: None,
+            ai_history_open: false,
+            ai_model_picker_open: false,
+            ai_selected_cli_id: initial_selected_cli_id,
             ai_pending: Arc::new(Mutex::new(None)),
             ai_in_flight: false,
             ai_endpoint_input,
             ai_env_input,
             ai_model_input,
+            ai_custom_cli_input,
             ai_custom_counter: 1,
             settings_status: None,
             update_status: format!("v{APP_VERSION}"),
@@ -976,9 +1074,8 @@ impl WirefinApp {
     }
 
     fn poll_ai_pending(&mut self) {
-        if let Ok(mut slot) = self.ai_pending.lock()
-            && let Some((meta, result)) = slot.take()
-        {
+        let finished = self.ai_pending.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((meta, result)) = finished {
             match result {
                 Ok(text) => self.ai_messages.push(AiChatMessage {
                     role: AiChatRole::Assistant,
@@ -992,7 +1089,123 @@ impl WirefinApp {
                 }),
             }
             self.ai_in_flight = false;
+            self.sync_active_ai_session();
         }
+    }
+
+    /// Saves or updates the active conversation into `self.ai_sessions` and persists it.
+    fn sync_active_ai_session(&mut self) {
+        if self.ai_messages.is_empty() {
+            return;
+        }
+        let now = now_unix_secs();
+        let title = self
+            .ai_messages
+            .iter()
+            .find(|m| m.role == AiChatRole::User)
+            .or_else(|| self.ai_messages.first())
+            .map(|m| {
+                let single = m.text.lines().next().unwrap_or("").trim();
+                let mut out: String = single.chars().take(36).collect();
+                if single.chars().count() > 36 {
+                    out.push('…');
+                }
+                if out.is_empty() {
+                    crate::i18n::tr("新会话").to_string()
+                } else {
+                    out
+                }
+            })
+            .unwrap_or_else(|| crate::i18n::tr("新会话").to_string());
+
+        let sid = if let Some(id) = self.active_ai_session_id {
+            id
+        } else {
+            let next_id = self
+                .ai_sessions
+                .iter()
+                .map(|s| s.id)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+                .max(now);
+            self.active_ai_session_id = Some(next_id);
+            next_id
+        };
+
+        self.ai_sessions.retain(|s| s.id != sid);
+        self.ai_sessions.insert(
+            0,
+            AiChatSession {
+                id: sid,
+                title,
+                updated_at: now,
+                messages: self.ai_messages.clone(),
+            },
+        );
+        self.ai_sessions.truncate(50);
+        save_ai_sessions(&self.ai_sessions);
+    }
+
+    fn start_new_ai_session(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_ai_session();
+        self.ai_messages.clear();
+        self.active_ai_session_id = None;
+        self.ai_history_open = false;
+        self.ai_model_picker_open = false;
+        cx.notify();
+    }
+
+    fn select_ai_session(&mut self, session_id: u64, cx: &mut Context<Self>) {
+        self.sync_active_ai_session();
+        if let Some(session) = self.ai_sessions.iter().find(|s| s.id == session_id).cloned() {
+            self.ai_messages = session.messages;
+            self.active_ai_session_id = Some(session.id);
+        }
+        self.ai_history_open = false;
+        cx.notify();
+    }
+
+    fn delete_ai_session(&mut self, session_id: u64, cx: &mut Context<Self>) {
+        self.ai_sessions.retain(|s| s.id != session_id);
+        if self.active_ai_session_id == Some(session_id) {
+            self.active_ai_session_id = None;
+            self.ai_messages.clear();
+        }
+        save_ai_sessions(&self.ai_sessions);
+        cx.notify();
+    }
+
+    fn active_cli_agent(&self) -> Option<&CliAgentConfig> {
+        if let Some(ref sel_id) = self.ai_selected_cli_id
+            && let Some(found) = self
+                .ai_settings
+                .cli_agents
+                .iter()
+                .find(|a| a.id == *sel_id && a.enabled)
+        {
+            return Some(found);
+        }
+        self.ai_settings.cli_agents.iter().find(|a| a.enabled)
+    }
+
+    fn rescan_local_cli_agents(&mut self, cx: &mut Context<Self>) {
+        let count = sync_installed_cli_agents(&mut self.ai_settings.cli_agents);
+        if self.active_cli_agent().is_none() {
+            self.ai_selected_cli_id = self
+                .ai_settings
+                .cli_agents
+                .iter()
+                .find(|a| a.enabled)
+                .map(|a| a.id.clone());
+        }
+        self.persist_ai_settings();
+        self.settings_status = Some(crate::tr_fmt!(
+            "已自动检测到 {} 个本机已安装的 AI CLI",
+            "Detected {} installed local AI CLI(s)",
+            count
+        ));
+        cx.notify();
     }
 
     fn poll_update_state(&mut self) {
@@ -1318,6 +1531,7 @@ impl WirefinApp {
             },
             text: q.clone(),
         });
+        self.sync_active_ai_session();
 
         let (system_prompt, user_prompt) = if digest_text.trim().is_empty() {
             (
@@ -1333,18 +1547,13 @@ impl WirefinApp {
         let slot = Arc::clone(&self.ai_pending);
 
         if self.ai_use_cli {
-            let Some(agent) = self
-                .ai_settings
-                .cli_agents
-                .iter()
-                .find(|a| a.enabled)
-                .cloned()
-            else {
+            let Some(agent) = self.active_cli_agent().cloned() else {
                 self.ai_messages.push(AiChatMessage {
                     role: AiChatRole::Error,
                     meta: crate::i18n::tr("CLI 未就绪").to_string(),
-                    text: crate::i18n::tr("没有启用的外部 CLI Agent，请先在设置中启用。").to_string(),
+                    text: crate::i18n::tr("未检测到已启用的本机 AI CLI，请在设置中扫描或启用。").to_string(),
                 });
+                self.sync_active_ai_session();
                 cx.notify();
                 return;
             };
@@ -2239,6 +2448,10 @@ impl WirefinApp {
         // Unified Esc priority: dropdown menu > active modal > locked hex > packet drawer
         if self.open_menu.take().is_some() {
             self.flow_ctx_pos = None;
+            cx.notify();
+        } else if self.ai_history_open || self.ai_model_picker_open {
+            self.ai_history_open = false;
+            self.ai_model_picker_open = false;
             cx.notify();
         } else if self.update_modal_open {
             self.update_modal_open = false;
@@ -3920,10 +4133,11 @@ impl WirefinApp {
                                 label: drag_label,
                                 proto,
                             },
-                            move |payload, _offset, _window, cx| {
+                            move |payload, cursor_offset, _window, cx| {
                                 cx.new(|_| AiDragPreview {
                                     payload: payload.clone(),
                                     dark,
+                                    cursor_offset,
                                 })
                             },
                         )
@@ -4226,8 +4440,11 @@ impl WirefinApp {
                                     cx.notify();
                                 }),
                             )
-                            .on_drag(PaneDragPayload(PaneKind::Flows), |payload, _, _, cx| {
-                                cx.new(|_| PaneDragPreview(payload.0))
+                            .on_drag(PaneDragPayload(PaneKind::Flows), |payload, cursor_offset, _, cx| {
+                                cx.new(|_| PaneDragPreview {
+                                    pane: payload.0,
+                                    cursor_offset,
+                                })
                             })
                             .child(wf_icon_colored(
                                 IconName::GripVertical,
@@ -4783,8 +5000,11 @@ impl WirefinApp {
                                 cx.notify();
                             }),
                         )
-                        .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, _, _, cx| {
-                            cx.new(|_| PaneDragPreview(payload.0))
+                        .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, cursor_offset, _, cx| {
+                            cx.new(|_| PaneDragPreview {
+                                pane: payload.0,
+                                cursor_offset,
+                            })
                         })
                         .child(Self::panel_header(
                             "TIMEFLOW",
@@ -5171,10 +5391,11 @@ impl WirefinApp {
                                 frame_no: drag_frame_no,
                                 summary: drag_summary,
                             },
-                            move |payload, _offset, _window, cx| {
+                            move |payload, cursor_offset, _window, cx| {
                                 cx.new(|_| AiDragPreview {
                                     payload: payload.clone(),
                                     dark,
+                                    cursor_offset,
                                 })
                             },
                         )
@@ -5430,8 +5651,11 @@ impl WirefinApp {
                                     cx.notify();
                                 }),
                             )
-                            .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, _, _, cx| {
-                                cx.new(|_| PaneDragPreview(payload.0))
+                            .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, cursor_offset, _, cx| {
+                                cx.new(|_| PaneDragPreview {
+                                    pane: payload.0,
+                                    cursor_offset,
+                                })
                             })
                             .child(wf_icon_colored(
                                 IconName::GripVertical,
@@ -6581,8 +6805,11 @@ impl WirefinApp {
                                     cx.notify();
                                 }),
                             )
-                            .on_drag(PaneDragPayload(PaneKind::Packet), |payload, _, _, cx| {
-                                cx.new(|_| PaneDragPreview(payload.0))
+                            .on_drag(PaneDragPayload(PaneKind::Packet), |payload, cursor_offset, _, cx| {
+                                cx.new(|_| PaneDragPreview {
+                                    pane: payload.0,
+                                    cursor_offset,
+                                })
                             })
                             .child(wf_icon_colored(
                                 IconName::GripVertical,
@@ -6715,12 +6942,9 @@ impl WirefinApp {
         let mono = cx.theme().mono_font_family.clone();
 
         let short_model = if self.ai_use_cli {
-            self.ai_settings
-                .cli_agents
-                .iter()
-                .find(|a| a.enabled)
+            self.active_cli_agent()
                 .map(|a| a.display_name.clone())
-                .unwrap_or_else(|| crate::i18n::tr("CLI 未启用").to_string())
+                .unwrap_or_else(|| crate::i18n::tr("未检测到 CLI").to_string())
         } else if let Some((_, ref model)) = self.ai_settings.default_reply_model {
             model.clone()
         } else {
@@ -7274,8 +7498,11 @@ impl WirefinApp {
                                     )
                                     .on_drag(
                                         PaneDragPayload(PaneKind::Ai),
-                                        |payload, _, _, cx| {
-                                            cx.new(|_| PaneDragPreview(payload.0))
+                                        |payload, cursor_offset, _, cx| {
+                                            cx.new(|_| PaneDragPreview {
+                                                pane: payload.0,
+                                                cursor_offset,
+                                            })
                                         },
                                     )
                                     .child(wf_icon_colored(
@@ -7299,12 +7526,18 @@ impl WirefinApp {
                     )
                     .child(
                         h_flex()
+                            .relative()
                             .gap(tokens::SPACE_0_5)
                             .items_center()
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .child(
+                            .child({
+                                let tip = if is_floating {
+                                    self.t("ai.window.dock")
+                                } else {
+                                    self.t("ai.window.float")
+                                };
                                 toolbar_icon_btn(
                                     "ai-toggle-float",
                                     if is_floating {
@@ -7315,32 +7548,214 @@ impl WirefinApp {
                                     is_floating,
                                     pal,
                                 )
+                                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_ai_floating(window, cx);
-                                })),
-                            )
-                            .child(
+                                }))
+                            })
+                            .child({
+                                let tip = self.t("ai.tip.history");
+                                toolbar_icon_btn(
+                                    "ai-history-btn",
+                                    IconName::Clock,
+                                    self.ai_history_open,
+                                    pal,
+                                )
+                                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.ai_history_open = !this.ai_history_open;
+                                    this.ai_model_picker_open = false;
+                                    cx.notify();
+                                }))
+                            })
+                            .child({
+                                let tip = self.t("ai.tip.new_chat");
                                 toolbar_icon_btn("ai-new-chat", IconName::Plus, false, pal)
+                                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                                     .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.ai_messages.clear();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                toolbar_icon_btn("ai-open-settings", IconName::Settings, false, pal)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings_tab = "ai";
-                                        this.open_settings(window, cx);
-                                    })),
-                            )
-                            .child(
+                                        this.start_new_ai_session(cx);
+                                    }))
+                            })
+                            .child({
+                                let tip = self.t("ai.tip.settings");
+                                toolbar_icon_btn(
+                                    "ai-open-settings",
+                                    IconName::Settings,
+                                    false,
+                                    pal,
+                                )
+                                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.ai_history_open = false;
+                                    this.ai_model_picker_open = false;
+                                    this.settings_tab = "ai";
+                                    this.open_settings(window, cx);
+                                }))
+                            })
+                            .child({
+                                let tip = self.t("ai.tip.close");
                                 toolbar_icon_btn("ai-close-panel", IconName::Close, false, pal)
+                                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ai_open = false;
+                                        this.ai_history_open = false;
+                                        this.ai_model_picker_open = false;
                                         this.ai_float_drag = None;
                                         cx.notify();
-                                    })),
-                            ),
+                                    }))
+                            })
+                            .when(self.ai_history_open, |el| {
+                                let mut list = v_flex()
+                                    .id("ai-history-scroll")
+                                    .w_full()
+                                    .max_h(px(260.))
+                                    .overflow_y_scroll()
+                                    .gap(px(2.));
+                                if self.ai_sessions.is_empty() {
+                                    list = list.child(
+                                        div()
+                                            .px(tokens::SPACE_2)
+                                            .py(tokens::SPACE_4)
+                                            .text_center()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.muted)
+                                            .child(self.t("ai.history.empty")),
+                                    );
+                                } else {
+                                    for (si, sess) in self.ai_sessions.iter().enumerate() {
+                                        let sid = sess.id;
+                                        let is_cur = self.active_ai_session_id == Some(sid);
+                                        let msg_count = sess.messages.len();
+                                        let age = format_session_age(sess.updated_at);
+                                        let title = sess.title.clone();
+                                        list = list.child(
+                                            h_flex()
+                                                .id(("ai-hist-row", si))
+                                                .w_full()
+                                                .px(tokens::SPACE_2)
+                                                .py(tokens::SPACE_1_5)
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .justify_between()
+                                                .rounded(tokens::RADIUS_MD)
+                                                .bg(if is_cur {
+                                                    pal.surface_selected
+                                                } else {
+                                                    pal.transparent
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(pal.surface_hover))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.select_ai_session(sid, cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .gap(px(2.))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_size(tokens::FONT_COMPACT)
+                                                                .font_weight(if is_cur {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(pal.fg)
+                                                                .child(SharedString::from(title)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(tokens::FONT_MICRO)
+                                                                .text_color(pal.muted)
+                                                                .child(SharedString::from(format!(
+                                                                    "{msg_count} · {age}"
+                                                                ))),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("ai-hist-del", si))
+                                                        .w(px(18.))
+                                                        .h(px(18.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(tokens::RADIUS_SM)
+                                                        .text_color(pal.muted)
+                                                        .hover(|s| {
+                                                            s.bg(pal.red_bg).text_color(pal.red)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _, _window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.delete_ai_session(sid, cx);
+                                                                },
+                                                            ),
+                                                        )
+                                                        .child(wf_icon(
+                                                            IconName::Close,
+                                                            tokens::ICON_XS,
+                                                        )),
+                                                ),
+                                        );
+                                    }
+                                }
+                                el.child(
+                                    deferred(
+                                        v_flex()
+                                            .id("ai-history-popover")
+                                            .occlude()
+                                            .absolute()
+                                            .top_full()
+                                            .right_0()
+                                            .mt(tokens::MENU_OFFSET)
+                                            .w(px(272.))
+                                            .p(tokens::MENU_PADDING)
+                                            .gap(tokens::SPACE_1)
+                                            .rounded(tokens::RADIUS_POPOVER)
+                                            .border_1()
+                                            .border_color(pal.border_strong)
+                                            .bg(pal.surface)
+                                            .shadow_md()
+                                            .child(
+                                                h_flex()
+                                                    .px(tokens::SPACE_2)
+                                                    .py(tokens::SPACE_1)
+                                                    .justify_between()
+                                                    .items_center()
+                                                    .border_b_1()
+                                                    .border_color(pal.border)
+                                                    .child(
+                                                        div()
+                                                            .text_size(tokens::FONT_CAPTION)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.fg)
+                                                            .child(self.t("ai.history.title")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(tokens::FONT_MICRO)
+                                                            .text_color(pal.muted)
+                                                            .child(SharedString::from(format!(
+                                                                "{}",
+                                                                self.ai_sessions.len()
+                                                            ))),
+                                                    ),
+                                            )
+                                            .child(list),
+                                    )
+                                    .with_priority(25),
+                                )
+                            }),
                     ),
             )
             .child(chat_stream)
@@ -7432,6 +7847,7 @@ impl WirefinApp {
                                                     .on_click(cx.listener(
                                                         |this, _, _window, cx| {
                                                             this.ai_use_cli = !this.ai_use_cli;
+                                                            this.ai_model_picker_open = false;
                                                             cx.notify();
                                                         },
                                                     ))
@@ -7443,34 +7859,374 @@ impl WirefinApp {
                                             )
                                             .child(
                                                 div()
-                                                    .id("ai-model-pill")
-                                                    .h(tokens::CONTROL_H_XS)
-                                                    .max_w(px(124.))
-                                                    .px(tokens::SPACE_1_5)
-                                                    .flex()
-                                                    .items_center()
-                                                    .rounded(tokens::RADIUS_SM)
-                                                    .cursor_pointer()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .text_color(pal.muted)
-                                                    .hover(|s| {
-                                                        s.bg(pal.surface_hover).text_color(pal.fg)
-                                                    })
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.settings_tab = "ai";
-                                                        this.ai_settings_subtab = if this.ai_use_cli
-                                                        {
-                                                            "cli"
-                                                        } else {
-                                                            "providers"
-                                                        };
-                                                        this.open_settings(window, cx);
-                                                    }))
+                                                    .relative()
+                                                    .min_w_0()
                                                     .child(
-                                                        div()
-                                                            .truncate()
-                                                            .child(SharedString::from(short_model)),
-                                                    ),
+                                                        h_flex()
+                                                            .id("ai-model-pill")
+                                                            .h(tokens::CONTROL_H_XS)
+                                                            .max_w(px(148.))
+                                                            .px(tokens::SPACE_1_5)
+                                                            .gap(tokens::SPACE_0_5)
+                                                            .items_center()
+                                                            .rounded(tokens::RADIUS_SM)
+                                                            .bg(if self.ai_model_picker_open {
+                                                                pal.surface_selected
+                                                            } else {
+                                                                pal.transparent
+                                                            })
+                                                            .cursor_pointer()
+                                                            .text_size(tokens::FONT_CAPTION)
+                                                            .text_color(if self.ai_model_picker_open {
+                                                                pal.fg
+                                                            } else {
+                                                                pal.muted
+                                                            })
+                                                            .hover(|s| {
+                                                                s.bg(pal.surface_hover)
+                                                                    .text_color(pal.fg)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, _window, cx| {
+                                                                    this.ai_model_picker_open =
+                                                                        !this.ai_model_picker_open;
+                                                                    this.ai_history_open = false;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .child(SharedString::from(
+                                                                        short_model,
+                                                                    )),
+                                                            )
+                                                            .child(wf_icon(
+                                                                IconName::ChevronDown,
+                                                                tokens::ICON_XS,
+                                                            )),
+                                                    )
+                                                    .when(self.ai_model_picker_open, |el| {
+                                                        let mut picker_list = v_flex()
+                                                            .id("ai-model-picker-scroll")
+                                                            .w_full()
+                                                            .max_h(px(230.))
+                                                            .overflow_y_scroll()
+                                                            .gap(px(2.));
+                                                        if self.ai_use_cli {
+                                                            let active_cli_id = self
+                                                                .active_cli_agent()
+                                                                .map(|a| a.id.clone());
+                                                            let enabled_clis: Vec<_> = self
+                                                                .ai_settings
+                                                                .cli_agents
+                                                                .iter()
+                                                                .filter(|a| a.enabled)
+                                                                .cloned()
+                                                                .collect();
+                                                            if enabled_clis.is_empty() {
+                                                                picker_list = picker_list.child(
+                                                                    div()
+                                                                        .px(tokens::SPACE_2)
+                                                                        .py(tokens::SPACE_3)
+                                                                        .text_center()
+                                                                        .text_size(
+                                                                            tokens::FONT_CAPTION,
+                                                                        )
+                                                                        .text_color(pal.muted)
+                                                                        .child(self.t(
+                                                                            "ai.picker.no_cli",
+                                                                        )),
+                                                                );
+                                                            } else {
+                                                                for (ci, agent) in
+                                                                    enabled_clis.into_iter().enumerate()
+                                                                {
+                                                                    let is_sel = active_cli_id
+                                                                        .as_deref()
+                                                                        == Some(agent.id.as_str());
+                                                                    let cid = agent.id.clone();
+                                                                    let name =
+                                                                        agent.display_name.clone();
+                                                                    let exe_label =
+                                                                        std::path::Path::new(
+                                                                            &agent.executable,
+                                                                        )
+                                                                        .file_name()
+                                                                        .and_then(|s| s.to_str())
+                                                                        .unwrap_or(&agent.executable)
+                                                                        .to_string();
+                                                                    picker_list = picker_list.child(
+                                                                        h_flex()
+                                                                            .id(("ai-pick-cli", ci))
+                                                                            .h(tokens::MENU_ITEM_H)
+                                                                            .px(tokens::MENU_ITEM_PX)
+                                                                            .gap(tokens::SPACE_1_5)
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .rounded(
+                                                                                tokens::RADIUS_MD,
+                                                                            )
+                                                                            .bg(if is_sel {
+                                                                                pal.surface_selected
+                                                                            } else {
+                                                                                pal.transparent
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(pal.primary)
+                                                                                    .text_color(
+                                                                                        pal.primary_fg,
+                                                                                    )
+                                                                            })
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    move |this,
+                                                                                          _,
+                                                                                          _window,
+                                                                                          cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        this.ai_selected_cli_id = Some(cid.clone());
+                                                                                        this.ai_model_picker_open = false;
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .gap(tokens::SPACE_1_5)
+                                                                                    .items_center()
+                                                                                    .child(wf_icon(
+                                                                                        IconName::Terminal,
+                                                                                        tokens::ICON_XS,
+                                                                                    ))
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .truncate()
+                                                                                            .text_size(tokens::FONT_COMPACT)
+                                                                                            .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                                                            .child(SharedString::from(name)),
+                                                                                    ),
+                                                                            )
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .flex_shrink_0()
+                                                                                    .gap(tokens::SPACE_1)
+                                                                                    .items_center()
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .font_family(mono.clone())
+                                                                                            .text_size(tokens::FONT_MICRO)
+                                                                                            .text_color(pal.muted)
+                                                                                            .child(SharedString::from(exe_label)),
+                                                                                    )
+                                                                                    .when(is_sel, |e| {
+                                                                                        e.child(wf_icon_colored(
+                                                                                            IconName::Check,
+                                                                                            tokens::ICON_XS,
+                                                                                            pal.primary,
+                                                                                        ))
+                                                                                    }),
+                                                                            ),
+                                                                    );
+                                                                }
+                                                            }
+                                                        } else {
+                                                            let mut total_models = 0usize;
+                                                            let mut row_idx = 0usize;
+                                                            for prov in self
+                                                                .ai_settings
+                                                                .providers
+                                                                .iter()
+                                                                .filter(|p| {
+                                                                    p.enabled && !p.models.is_empty()
+                                                                })
+                                                            {
+                                                                picker_list = picker_list.child(
+                                                                    div()
+                                                                        .px(tokens::MENU_ITEM_PX)
+                                                                        .pt(tokens::SPACE_1)
+                                                                        .pb(tokens::SPACE_0_5)
+                                                                        .text_size(
+                                                                            tokens::FONT_MICRO,
+                                                                        )
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(pal.faint)
+                                                                        .child(SharedString::from(
+                                                                            prov.display_name.clone(),
+                                                                        )),
+                                                                );
+                                                                for model in &prov.models {
+                                                                    total_models += 1;
+                                                                    let idx = row_idx;
+                                                                    row_idx += 1;
+                                                                    let pid = prov.id.clone();
+                                                                    let mname = model.clone();
+                                                                    let is_sel = self
+                                                                        .ai_settings
+                                                                        .default_reply_model
+                                                                        .as_ref()
+                                                                        == Some(&(
+                                                                            pid.clone(),
+                                                                            mname.clone(),
+                                                                        ));
+                                                                    picker_list = picker_list.child(
+                                                                        h_flex()
+                                                                            .id(("ai-pick-mod", idx))
+                                                                            .h(tokens::MENU_ITEM_H)
+                                                                            .px(tokens::MENU_ITEM_PX)
+                                                                            .gap(tokens::SPACE_1_5)
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .rounded(
+                                                                                tokens::RADIUS_MD,
+                                                                            )
+                                                                            .bg(if is_sel {
+                                                                                pal.surface_selected
+                                                                            } else {
+                                                                                pal.transparent
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(pal.primary)
+                                                                                    .text_color(
+                                                                                        pal.primary_fg,
+                                                                                    )
+                                                                            })
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    move |this,
+                                                                                          _,
+                                                                                          _window,
+                                                                                          cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        this.ai_settings
+                                                                                            .default_reply_model =
+                                                                                            Some((
+                                                                                                pid.clone(),
+                                                                                                mname.clone(),
+                                                                                            ));
+                                                                                        this.ai_settings
+                                                                                            .selected_provider_id =
+                                                                                            Some(pid.clone());
+                                                                                        this.ai_model_picker_open = false;
+                                                                                        this.persist_ai_settings();
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .truncate()
+                                                                                    .font_family(
+                                                                                        mono.clone(),
+                                                                                    )
+                                                                                    .text_size(
+                                                                                        tokens::FONT_COMPACT,
+                                                                                    )
+                                                                                    .font_weight(
+                                                                                        if is_sel {
+                                                                                            FontWeight::SEMIBOLD
+                                                                                        } else {
+                                                                                            FontWeight::NORMAL
+                                                                                        },
+                                                                                    )
+                                                                                    .child(
+                                                                                        SharedString::from(
+                                                                                            model.clone(),
+                                                                                        ),
+                                                                                    ),
+                                                                            )
+                                                                            .when(is_sel, |e| {
+                                                                                e.child(
+                                                                                    wf_icon_colored(
+                                                                                        IconName::Check,
+                                                                                        tokens::ICON_XS,
+                                                                                        pal.primary,
+                                                                                    ),
+                                                                                )
+                                                                            }),
+                                                                    );
+                                                                }
+                                                            }
+                                                            if total_models == 0 {
+                                                                picker_list = picker_list.child(
+                                                                    div()
+                                                                        .px(tokens::SPACE_2)
+                                                                        .py(tokens::SPACE_3)
+                                                                        .text_center()
+                                                                        .text_size(
+                                                                            tokens::FONT_CAPTION,
+                                                                        )
+                                                                        .text_color(pal.muted)
+                                                                        .child(self.t(
+                                                                            "ai.picker.no_models",
+                                                                        )),
+                                                                );
+                                                            }
+                                                        }
+
+                                                        el.child(
+                                                            deferred(
+                                                                v_flex()
+                                                                    .id("ai-model-picker-popover")
+                                                                    .occlude()
+                                                                    .absolute()
+                                                                    .bottom_full()
+                                                                    .left_0()
+                                                                    .mb(tokens::MENU_OFFSET)
+                                                                    .w(px(252.))
+                                                                    .p(tokens::MENU_PADDING)
+                                                                    .gap(tokens::SPACE_1)
+                                                                    .rounded(tokens::RADIUS_POPOVER)
+                                                                    .border_1()
+                                                                    .border_color(pal.border_strong)
+                                                                    .bg(pal.surface)
+                                                                    .shadow_md()
+                                                                    .child(picker_list)
+                                                                    .child(
+                                                                        h_flex()
+                                                                            .id("ai-picker-open-cfg")
+                                                                            .h(tokens::MENU_ITEM_H)
+                                                                            .px(tokens::MENU_ITEM_PX)
+                                                                            .gap(tokens::SPACE_1_5)
+                                                                            .items_center()
+                                                                            .border_t_1()
+                                                                            .border_color(pal.border)
+                                                                            .rounded(tokens::RADIUS_MD)
+                                                                            .cursor_pointer()
+                                                                            .text_size(tokens::FONT_CAPTION)
+                                                                            .text_color(pal.muted)
+                                                                            .hover(|s| {
+                                                                                s.bg(pal.surface_hover)
+                                                                                    .text_color(pal.fg)
+                                                                            })
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(|this, _, window, cx| {
+                                                                                    cx.stop_propagation();
+                                                                                    this.ai_model_picker_open = false;
+                                                                                    this.settings_tab = "ai";
+                                                                                    this.ai_settings_subtab = if this.ai_use_cli { "cli" } else { "providers" };
+                                                                                    this.open_settings(window, cx);
+                                                                                }),
+                                                                            )
+                                                                            .child(wf_icon(IconName::Settings, tokens::ICON_XS))
+                                                                            .child(self.t("ai.picker.manage_settings")),
+                                                                    ),
+                                                            )
+                                                            .with_priority(25),
+                                                        )
+                                                    }),
                                             ),
                                     )
                                     .child(
@@ -7478,7 +8234,12 @@ impl WirefinApp {
                                             .flex_shrink_0()
                                             .gap(tokens::SPACE_1)
                                             .items_center()
-                                            .child(
+                                            .child({
+                                                let tip = if redact_active {
+                                                    self.t("ai.tip.redact_on")
+                                                } else {
+                                                    self.t("ai.tip.redact_off")
+                                                };
                                                 div()
                                                     .id("ai-toggle-redact")
                                                     .w(tokens::ICON_BTN_XS)
@@ -7494,6 +8255,9 @@ impl WirefinApp {
                                                         pal.amber
                                                     })
                                                     .hover(|s| s.bg(pal.surface_hover))
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tip).build(window, cx)
+                                                    })
                                                     .on_click(cx.listener(
                                                         |this, _, _window, cx| {
                                                             this.ai_settings.redaction_enabled =
@@ -7509,9 +8273,10 @@ impl WirefinApp {
                                                             IconName::Shield
                                                         },
                                                         tokens::ICON_SM,
-                                                    )),
-                                            )
-                                            .child(
+                                                    ))
+                                            })
+                                            .child({
+                                                let tip = self.t("ai.tip.context_preview");
                                                 div()
                                                     .id("ai-context-toggle")
                                                     .w(tokens::ICON_BTN_XS)
@@ -7534,6 +8299,9 @@ impl WirefinApp {
                                                     .hover(|s| {
                                                         s.bg(pal.surface_hover).text_color(pal.fg)
                                                     })
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tip).build(window, cx)
+                                                    })
                                                     .on_click(cx.listener(
                                                         |this, _, _window, cx| {
                                                             this.ai_digest_expanded =
@@ -7541,8 +8309,8 @@ impl WirefinApp {
                                                             cx.notify();
                                                         },
                                                     ))
-                                                    .child(wf_icon(IconName::Eye, tokens::ICON_SM)),
-                                            )
+                                                    .child(wf_icon(IconName::Eye, tokens::ICON_SM))
+                                            })
                                             .child(
                                                 div()
                                                     .id("ai-send")
@@ -8932,11 +9700,45 @@ impl WirefinApp {
                     }
                 } else {
                     content = content.child(
-                        div()
-                            .text_size(tokens::FONT_BODY)
-                            .text_color(muted)
-                            .child(crate::i18n::tr("独立外部 CLI Agent 区（与直连 HTTP LLM Provider 分离管理）")),
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(muted)
+                                    .child(SharedString::from(crate::tr_fmt!(
+                                        "自动识别本机已安装的 AI CLI（共检测到 {} 个）",
+                                        "Auto-detected installed local AI CLIs ({} found)",
+                                        self.ai_settings.cli_agents.len()
+                                    ))),
+                            )
+                            .child(
+                                Button::new("cli-rescan-btn")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .label(self.t("ai.cli.rescan"))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.rescan_local_cli_agents(cx);
+                                    })),
+                            ),
                     );
+                    if self.ai_settings.cli_agents.is_empty() {
+                        content = content.child(
+                            div()
+                                .p(tokens::SPACE_4)
+                                .rounded(tokens::RADIUS_LG)
+                                .border_1()
+                                .border_color(border)
+                                .bg(card_bg)
+                                .text_size(tokens::FONT_COMPACT)
+                                .text_color(muted)
+                                .child(self.t("ai.cli.empty")),
+                        );
+                    }
                     for (ai, agent) in self.ai_settings.cli_agents.iter().enumerate() {
                         let aid_toggle = agent.id.clone();
                         let aid_reset = agent.id.clone();
@@ -8947,6 +9749,7 @@ impl WirefinApp {
                             h_flex()
                                 .p_3()
                                 .justify_between()
+                                .items_center()
                                 .gap_2()
                                 .rounded(tokens::RADIUS_MD)
                                 .border_1()
@@ -8954,26 +9757,43 @@ impl WirefinApp {
                                 .bg(card_bg)
                                 .child(
                                     v_flex()
+                                        .flex_1()
+                                        .min_w_0()
                                         .gap(px(2.))
                                         .child(
-                                            div()
-                                                .text_size(tokens::FONT_BODY)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if enabled {
-                                                    cx.theme().foreground
+                                            h_flex()
+                                                .gap(tokens::SPACE_1_5)
+                                                .items_center()
+                                                .child(status_dot(if enabled {
+                                                    pal.green
                                                 } else {
-                                                    muted
-                                                })
-                                                .child(SharedString::from(format!(
-                                                    "{}{}",
-                                                    agent.display_name,
-                                                    if enabled { "" } else { crate::i18n::tr("（禁用）") }
-                                                ))),
+                                                    pal.muted
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(tokens::FONT_BODY)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if enabled {
+                                                            cx.theme().foreground
+                                                        } else {
+                                                            muted
+                                                        })
+                                                        .child(SharedString::from(format!(
+                                                            "{}{}",
+                                                            agent.display_name,
+                                                            if enabled {
+                                                                ""
+                                                            } else {
+                                                                crate::i18n::tr("（禁用）")
+                                                            }
+                                                        ))),
+                                                ),
                                         )
                                         .child(
                                             div()
+                                                .truncate()
                                                 .font_family(mono.clone())
-                                                .text_size(tokens::FONT_BODY)
+                                                .text_size(tokens::FONT_CAPTION)
                                                 .text_color(muted)
                                                 .child(SharedString::from(
                                                     agent.executable.clone(),
@@ -8982,7 +9802,9 @@ impl WirefinApp {
                                 )
                                 .child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .gap_1()
+                                        .items_center()
                                         .child(
                                             div()
                                                 .px(px(6.))
@@ -8990,7 +9812,7 @@ impl WirefinApp {
                                                 .rounded(tokens::RADIUS_SM)
                                                 .border_1()
                                                 .border_color(border)
-                                                .text_size(tokens::FONT_BODY)
+                                                .text_size(tokens::FONT_CAPTION)
                                                 .text_color(muted)
                                                 .child(SharedString::from(
                                                     agent.effective_model_label().to_string(),
@@ -9022,7 +9844,11 @@ impl WirefinApp {
                                             Button::new(("cli-toggle", ai))
                                                 .outline()
                                                 .small()
-                                                .label(if enabled { crate::i18n::tr("禁用") } else { crate::i18n::tr("启用") })
+                                                .label(if enabled {
+                                                    crate::i18n::tr("禁用")
+                                                } else {
+                                                    crate::i18n::tr("启用")
+                                                })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
                                                         if let Some(a) = this
@@ -9039,6 +9865,86 @@ impl WirefinApp {
                                                 )),
                                         ),
                                 ),
+                        );
+                    }
+                    content = content.child(
+                        h_flex()
+                            .w_full()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(wf_input(&self.ai_custom_cli_input)),
+                            )
+                            .child(
+                                Button::new("cli-add-custom-btn")
+                                    .outline()
+                                    .small()
+                                    .label(self.t("ai.cli.add_btn"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let raw = this
+                                            .ai_custom_cli_input
+                                            .read(cx)
+                                            .value()
+                                            .trim()
+                                            .to_string();
+                                        if raw.is_empty() {
+                                            return;
+                                        }
+                                        if !is_cli_installed(&raw) {
+                                            this.settings_status = Some(crate::tr_fmt!(
+                                                "未在本机找到可执行文件：{raw}",
+                                                "Executable not found on this machine: {raw}"
+                                            ));
+                                            cx.notify();
+                                            return;
+                                        }
+                                        let base = std::path::Path::new(&raw)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&raw)
+                                            .to_string();
+                                        let id = format!(
+                                            "custom-cli-{}",
+                                            base.to_ascii_lowercase()
+                                        );
+                                        if !this
+                                            .ai_settings
+                                            .cli_agents
+                                            .iter()
+                                            .any(|a| a.id == id || a.executable == raw)
+                                        {
+                                            this.ai_settings.cli_agents.push(CliAgentConfig {
+                                                id: id.clone(),
+                                                kind: CliAgentKind::Custom,
+                                                display_name: base,
+                                                executable: raw.clone(),
+                                                extra_args: Vec::new(),
+                                                selected_model: None,
+                                                enabled: true,
+                                            });
+                                            this.ai_selected_cli_id = Some(id);
+                                            this.persist_ai_settings();
+                                        }
+                                        this.ai_custom_cli_input.update(cx, |inp, cx| {
+                                            inp.set_value("", window, cx);
+                                        });
+                                        this.settings_status = Some(crate::tr_fmt!(
+                                            "已添加自定义 CLI：{raw}",
+                                            "Added custom CLI: {raw}"
+                                        ));
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                    if let Some(ref msg) = self.settings_status {
+                        content = content.child(
+                            div()
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(pal.green)
+                                .child(SharedString::from(msg.clone())),
                         );
                     }
                 }
@@ -12964,9 +13870,10 @@ fn load_capture_interfaces() -> Vec<InterfaceInfo> {
 
 fn load_initial_ai_settings() -> AiSettings {
     if let Some(path) = default_settings_path()
-        && let Ok(settings) = load_settings(&path)
+        && let Ok(mut settings) = load_settings(&path)
         && !settings.providers.is_empty()
     {
+        sync_installed_cli_agents(&mut settings.cli_agents);
         return settings;
     }
     default_ai_settings()
@@ -13110,35 +14017,7 @@ fn default_ai_settings() -> AiSettings {
         ProviderConfig::from_preset("deepseek", ProviderPreset::DeepSeek, Vec::new()),
         ProviderConfig::from_preset("ollama", ProviderPreset::Ollama, Vec::new()),
     ];
-    let cli_agents = vec![
-        CliAgentConfig {
-            id: "claude-cli".to_string(),
-            kind: CliAgentKind::ClaudeCode,
-            display_name: "Claude Code".to_string(),
-            executable: "claude".to_string(),
-            extra_args: Vec::new(),
-            selected_model: None,
-            enabled: true,
-        },
-        CliAgentConfig {
-            id: "codex-cli".to_string(),
-            kind: CliAgentKind::Codex,
-            display_name: "Codex CLI".to_string(),
-            executable: "codex".to_string(),
-            extra_args: Vec::new(),
-            selected_model: Some("default".to_string()),
-            enabled: true,
-        },
-        CliAgentConfig {
-            id: "gemini-cli".to_string(),
-            kind: CliAgentKind::GeminiCli,
-            display_name: "Gemini CLI".to_string(),
-            executable: "gemini".to_string(),
-            extra_args: Vec::new(),
-            selected_model: None,
-            enabled: true,
-        },
-    ];
+    let cli_agents = discover_installed_cli_agents();
     AiSettings::new(providers, cli_agents)
 }
 
