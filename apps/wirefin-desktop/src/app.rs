@@ -7600,11 +7600,15 @@ impl WirefinApp {
                     }))
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_2()
                             .items_center()
                             .child(status_dot(if is_up { ok } else { muted }))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
                                     .font_weight(FontWeight::MEDIUM)
@@ -7613,6 +7617,10 @@ impl WirefinApp {
                     )
                     .child(
                         pill_badge(status_text, badge_fg, badge_bg, badge_bd)
+                            .w(px(44.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .font_family(mono.clone()),
                     ),
             );
@@ -9284,17 +9292,27 @@ impl WirefinApp {
                     }))
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_2()
                             .items_center()
                             .child(status_dot(if is_up { pal.green } else { pal.muted }))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.fg)
                                     .child(SharedString::from(label)),
-                            )
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(tokens::SPACE_3)
+                            .items_center()
                             .child(
                                 pill_badge(
                                     if is_up { "UP" } else { "DOWN" },
@@ -9302,18 +9320,24 @@ impl WirefinApp {
                                     if is_up { pal.green_bg } else { pal.shell },
                                     if is_up { pal.green_bd } else { pal.border },
                                 )
+                                .w(px(44.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .font_family(mono.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .w(px(76.))
+                                    .justify_end()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(if is_up { pal.green } else { pal.muted })
+                                    .child(if is_up {
+                                        self.t("welcome.click_capture")
+                                    } else {
+                                        self.t("welcome.select_iface")
+                                    }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .text_size(tokens::FONT_COMPACT)
-                            .text_color(if is_up { pal.green } else { pal.muted })
-                            .child(if is_up {
-                                self.t("welcome.click_capture")
-                            } else {
-                                self.t("welcome.select_iface")
-                            }),
                     ),
             );
         }
