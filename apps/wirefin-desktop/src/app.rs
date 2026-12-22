@@ -24,7 +24,7 @@ use wirefin_ai::{
     ProviderPreset, SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
     load_settings, run_cli_agent, run_http_request, save_settings,
 };
-use wirefin_analyzer::{analyze_packets, read_capture, write_pcapng};
+use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
 use wirefin_capture::{
     CaptureConfig, DEFAULT_MAX_BATCH_SIZE, InterfaceInfo, PacketSource, PermissionState,
     check_capture_permission, default_interfaces,
@@ -47,13 +47,16 @@ use crate::expert_info::{
     highest_packet_severity, latency_share_pct,
 };
 use crate::i18n::{self, LanguagePreference, UiLang};
-use crate::settings::{AppSettings, ThemePreference};
-use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog};
+use crate::settings::{AppSettings, Sm2KeyBinding, ThemePreference};
+use crate::sm2_decrypt::{Sm2PrivateKey, load_sm2_private_key_file};
+use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog, parse_sslkeylog_text};
 use crate::stats::{compute_capture_stats, format_bytes};
 use crate::tcp_trend::compute_tcp_trend;
-use crate::tls_decrypt::{decrypt_flow_tls13, format_decrypted_text};
+use crate::tls_decrypt::{
+    TlsDecryptResult, decrypt_flow_tlcp_with_sm2_keys, decrypt_flow_tls13, format_decrypted_text,
+};
 use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot};
-use crate::ui_kit::button::{toolbar_icon_btn, toolbar_pill_btn};
+use crate::ui_kit::button::{segmented_item, segmented_track, toolbar_icon_btn, toolbar_pill_btn};
 use crate::ui_kit::icon::{wf_icon, wf_icon_colored};
 use crate::ui_kit::menu::{
     MenuItemStyle, compute_context_menu_placement, estimate_menu_height, menu_item_shell,
@@ -179,8 +182,15 @@ pub(crate) struct WirefinApp {
     bpf_filter_input: Entity<InputState>,
     bpf_filter: String,
     sslkeylog_open: bool,
+    decrypt_tab: &'static str,
     sslkeylog_input: Entity<InputState>,
+    tlcp_keylog_input: Entity<InputState>,
+    sm2_endpoint_input: Entity<InputState>,
+    sm2_keypath_input: Entity<InputState>,
     sslkeylog: Option<SslKeyLog>,
+    tlcp_keylog: Option<SslKeyLog>,
+    embedded_keylog: Option<SslKeyLog>,
+    sm2_keys: HashMap<String, Sm2PrivateKey>,
     flow_sslkeylogs: HashMap<FlowId, SslKeyLog>,
     sslkeylog_target_flow: Option<FlowId>,
     sslkeylog_status: String,
@@ -222,15 +232,58 @@ impl WirefinApp {
             s.set_value("not port 5353", window, cx);
             s
         });
-        let default_keylog = std::env::var("SSLKEYLOGFILE").unwrap_or_default();
+        let saved_tls_keylog = initial_settings.decryption.tls_keylog_path.trim().to_string();
+        let default_keylog = if !saved_tls_keylog.is_empty() {
+            saved_tls_keylog.clone()
+        } else {
+            std::env::var("SSLKEYLOGFILE").unwrap_or_default()
+        };
         let sslkeylog_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder(crate::i18n::tr("输入 SSLKEYLOGFILE 路径，例如 ~/sslkeys.log"));
             if !default_keylog.is_empty() {
-                s.set_value(default_keylog, window, cx);
+                s.set_value(default_keylog.clone(), window, cx);
             }
             s
         });
+        let saved_tlcp_keylog = initial_settings.decryption.tlcp_keylog_path.trim().to_string();
+        let tlcp_keylog_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("输入 TLCP 密钥日志路径（CLIENT_RANDOM）"));
+            if !saved_tlcp_keylog.is_empty() {
+                s.set_value(saved_tlcp_keylog.clone(), window, cx);
+            }
+            s
+        });
+        let sm2_endpoint_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("*:443 或 10.0.0.1:443"));
+            s.set_value("*:443", window, cx);
+            s
+        });
+        let sm2_keypath_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("SM2 加密私钥路径 (.pem / .key / .der)"))
+        });
+        let initial_sslkeylog = if !saved_tls_keylog.is_empty() {
+            load_sslkeylog(&saved_tls_keylog).ok()
+        } else {
+            None
+        };
+        let initial_tlcp_keylog = if !saved_tlcp_keylog.is_empty() {
+            load_sslkeylog(&saved_tlcp_keylog).ok()
+        } else {
+            None
+        };
+        let mut initial_sm2_keys = HashMap::new();
+        for binding in &initial_settings.decryption.tlcp_sm2_keys {
+            if binding.enabled
+                && !binding.key_path.trim().is_empty()
+                && let Ok(key) = load_sm2_private_key_file(&binding.key_path)
+            {
+                initial_sm2_keys.insert(binding.key_path.clone(), key);
+            }
+        }
         let initial_lang = initial_settings.language.resolve();
         let initial_feed_url = initial_settings.update_feed_url.clone();
         let update_feed_input = cx.new(|cx| {
@@ -331,8 +384,15 @@ impl WirefinApp {
             bpf_filter_input,
             bpf_filter: "not port 5353".to_string(),
             sslkeylog_open: false,
+            decrypt_tab: "tls",
             sslkeylog_input,
-            sslkeylog: None,
+            tlcp_keylog_input,
+            sm2_endpoint_input,
+            sm2_keypath_input,
+            sslkeylog: initial_sslkeylog,
+            tlcp_keylog: initial_tlcp_keylog,
+            embedded_keylog: None,
+            sm2_keys: initial_sm2_keys,
             flow_sslkeylogs: HashMap::new(),
             sslkeylog_target_flow: None,
             sslkeylog_status: String::new(),
@@ -343,12 +403,102 @@ impl WirefinApp {
         }
     }
 
-    fn effective_sslkeylog(&self, flow_id: FlowId) -> Option<(&SslKeyLog, bool)> {
+    fn has_any_decryption_keys(&self) -> bool {
+        self.sslkeylog.is_some()
+            || self.tlcp_keylog.is_some()
+            || self.embedded_keylog.is_some()
+            || !self.flow_sslkeylogs.is_empty()
+            || self
+                .app_settings
+                .decryption
+                .tlcp_sm2_keys
+                .iter()
+                .any(|b| b.enabled && self.sm2_keys.contains_key(&b.key_path))
+    }
+
+    fn effective_sslkeylog(&self, flow_id: FlowId) -> Option<(&SslKeyLog, &'static str)> {
         if let Some(log) = self.flow_sslkeylogs.get(&flow_id) {
-            Some((log, true))
-        } else {
-            self.sslkeylog.as_ref().map(|log| (log, false))
+            return Some((log, "flow"));
         }
+        if let Some(log) = self.embedded_keylog.as_ref() {
+            return Some((log, "dsb"));
+        }
+        let is_tlcp = self
+            .flows
+            .iter()
+            .find(|f| f.id == flow_id)
+            .is_some_and(Self::flow_is_tlcp);
+        if is_tlcp {
+            if let Some(log) = self.tlcp_keylog.as_ref() {
+                return Some((log, "tlcp"));
+            }
+            if self.app_settings.decryption.tlcp_share_tls_keylog
+                && let Some(log) = self.sslkeylog.as_ref()
+            {
+                return Some((log, "tls"));
+            }
+            None
+        } else {
+            self.sslkeylog.as_ref().map(|log| (log, "tls"))
+        }
+    }
+
+    fn active_sm2_key_pairs(&self) -> Vec<(String, &Sm2PrivateKey)> {
+        self.app_settings
+            .decryption
+            .tlcp_sm2_keys
+            .iter()
+            .filter(|b| b.enabled)
+            .filter_map(|b| {
+                self.sm2_keys
+                    .get(&b.key_path)
+                    .map(|k| (b.endpoint.clone(), k))
+            })
+            .collect()
+    }
+
+    /// Unified TLS 1.2 / TLS 1.3 / TLCP decryption across per-flow KeyLog, PCAPNG DSB,
+    /// protocol-specific KeyLog, and offline static-SM2 server encryption private keys.
+    fn decrypt_flow_effective(&self, flow: &FlowChain) -> Option<TlsDecryptResult> {
+        // 1. Per-flow KeyLog override
+        if let Some(log) = self.flow_sslkeylogs.get(&flow.id)
+            && let Some(res) = decrypt_flow_tls13(flow, log)
+        {
+            return Some(res);
+        }
+        // 2. PCAPNG embedded DSB secrets
+        if let Some(log) = self.embedded_keylog.as_ref()
+            && let Some(res) = decrypt_flow_tls13(flow, log)
+        {
+            return Some(res);
+        }
+        // 3. Protocol-appropriate global KeyLog
+        let is_tlcp = Self::flow_is_tlcp(flow);
+        if is_tlcp {
+            if let Some(log) = self.tlcp_keylog.as_ref()
+                && let Some(res) = decrypt_flow_tls13(flow, log)
+            {
+                return Some(res);
+            }
+            if self.app_settings.decryption.tlcp_share_tls_keylog
+                && let Some(log) = self.sslkeylog.as_ref()
+                && let Some(res) = decrypt_flow_tls13(flow, log)
+            {
+                return Some(res);
+            }
+        } else if let Some(log) = self.sslkeylog.as_ref()
+            && let Some(res) = decrypt_flow_tls13(flow, log)
+        {
+            return Some(res);
+        }
+        // 4. Offline static-SM2 server encryption private key decryption (TLCP ECC_SM4_*)
+        let sm2_pairs = self.active_sm2_key_pairs();
+        if !sm2_pairs.is_empty()
+            && let Some(res) = decrypt_flow_tlcp_with_sm2_keys(flow, &sm2_pairs)
+        {
+            return Some(res);
+        }
+        None
     }
 
     fn open_sslkeylog_modal(
@@ -358,7 +508,15 @@ impl WirefinApp {
         cx: &mut Context<Self>,
     ) {
         self.sslkeylog_target_flow = target_flow;
-        let prefill = match target_flow {
+        if let Some(fid) = target_flow {
+            let is_tlcp = self
+                .flows
+                .iter()
+                .find(|f| f.id == fid)
+                .is_some_and(Self::flow_is_tlcp);
+            self.decrypt_tab = if is_tlcp { "tlcp" } else { "tls" };
+        }
+        let tls_prefill = match target_flow {
             Some(fid) => self
                 .flow_sslkeylogs
                 .get(&fid)
@@ -368,10 +526,22 @@ impl WirefinApp {
                 .sslkeylog
                 .as_ref()
                 .map(|l| l.path.clone())
+                .or_else(|| {
+                    let s = self.app_settings.decryption.tls_keylog_path.trim();
+                    (!s.is_empty()).then(|| s.to_string())
+                })
                 .unwrap_or_else(|| std::env::var("SSLKEYLOGFILE").unwrap_or_default()),
         };
         self.sslkeylog_input.update(cx, |inp, cx| {
-            inp.set_value(prefill, window, cx);
+            inp.set_value(tls_prefill, window, cx);
+        });
+        let tlcp_prefill = self
+            .tlcp_keylog
+            .as_ref()
+            .map(|l| l.path.clone())
+            .unwrap_or_else(|| self.app_settings.decryption.tlcp_keylog_path.clone());
+        self.tlcp_keylog_input.update(cx, |inp, cx| {
+            inp.set_value(tlcp_prefill, window, cx);
         });
         self.sslkeylog_status.clear();
         self.sslkeylog_open = true;
@@ -379,12 +549,14 @@ impl WirefinApp {
     }
 
     fn apply_sslkeylog_path(&mut self, path: &str, cx: &mut Context<Self>) {
-        match load_sslkeylog(path) {
+        let trimmed = path.trim();
+        match load_sslkeylog(trimmed) {
             Ok(log) => {
                 let msg = match self.sslkeylog_target_flow {
                     Some(fid) => {
-                        let m = format!(
+                        let m = crate::tr_fmt!(
                             "已为流 #{} 加载 {} 条密钥（{} 会话）",
+                            "Flow #{}: loaded {} keys ({} sessions)",
                             fid.0,
                             log.entry_count,
                             log.unique_sessions()
@@ -393,11 +565,14 @@ impl WirefinApp {
                         m
                     }
                     None => {
-                        let m = format!(
-                            "已加载默认 TLS 密钥：{} 条（{} 会话）",
+                        let m = crate::tr_fmt!(
+                            "已加载 TLS 密钥：{} 条（{} 会话）",
+                            "Loaded TLS KeyLog: {} entries ({} sessions)",
                             log.entry_count,
                             log.unique_sessions()
                         );
+                        self.app_settings.decryption.tls_keylog_path = log.path.clone();
+                        let _ = self.app_settings.save();
                         self.sslkeylog = Some(log);
                         m
                     }
@@ -409,6 +584,164 @@ impl WirefinApp {
                 self.sslkeylog_status = err;
             }
         }
+        cx.notify();
+    }
+
+    fn apply_tlcp_keylog_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let trimmed = path.trim();
+        match load_sslkeylog(trimmed) {
+            Ok(log) => {
+                let msg = crate::tr_fmt!(
+                    "已加载国密 TLCP 密钥日志：{} 条（{} 会话）",
+                    "Loaded TLCP KeyLog: {} entries ({} sessions)",
+                    log.entry_count,
+                    log.unique_sessions()
+                );
+                self.app_settings.decryption.tlcp_keylog_path = log.path.clone();
+                let _ = self.app_settings.save();
+                self.tlcp_keylog = Some(log);
+                self.sslkeylog_status = msg.clone();
+                self.update_status = msg;
+            }
+            Err(err) => {
+                self.sslkeylog_status = err;
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_sm2_key_binding(&mut self, endpoint: &str, key_path: &str, cx: &mut Context<Self>) {
+        let ep = {
+            let t = endpoint.trim();
+            if t.is_empty() { "*:443" } else { t }.to_string()
+        };
+        let path_trim = key_path.trim();
+        match load_sm2_private_key_file(path_trim) {
+            Ok(key) => {
+                let fp = key.fingerprint_short();
+                let resolved_path = key.source_path.clone();
+                self.sm2_keys.insert(resolved_path.clone(), key);
+                if let Some(existing) = self
+                    .app_settings
+                    .decryption
+                    .tlcp_sm2_keys
+                    .iter_mut()
+                    .find(|b| b.endpoint == ep && b.key_path == resolved_path)
+                {
+                    existing.enabled = true;
+                } else {
+                    self.app_settings
+                        .decryption
+                        .tlcp_sm2_keys
+                        .push(Sm2KeyBinding {
+                            endpoint: ep.clone(),
+                            key_path: resolved_path,
+                            enabled: true,
+                        });
+                }
+                let _ = self.app_settings.save();
+                let msg = crate::tr_fmt!(
+                    "已添加 SM2 加密私钥 ({ep} · 指纹 {fp})",
+                    "Added SM2 private key ({ep} · fp {fp})"
+                );
+                self.sslkeylog_status = msg.clone();
+                self.update_status = msg;
+            }
+            Err(err) => {
+                self.sslkeylog_status = err;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_sm2_key_binding(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(binding) = self.app_settings.decryption.tlcp_sm2_keys.get_mut(idx) {
+            binding.enabled = !binding.enabled;
+            if binding.enabled && !self.sm2_keys.contains_key(&binding.key_path) {
+                match load_sm2_private_key_file(&binding.key_path) {
+                    Ok(key) => {
+                        self.sm2_keys.insert(binding.key_path.clone(), key);
+                    }
+                    Err(err) => {
+                        binding.enabled = false;
+                        self.sslkeylog_status = err;
+                    }
+                }
+            }
+            let _ = self.app_settings.save();
+            cx.notify();
+        }
+    }
+
+    fn remove_sm2_key_binding(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.app_settings.decryption.tlcp_sm2_keys.len() {
+            let removed = self.app_settings.decryption.tlcp_sm2_keys.remove(idx);
+            let still_used = self
+                .app_settings
+                .decryption
+                .tlcp_sm2_keys
+                .iter()
+                .any(|b| b.key_path == removed.key_path);
+            if !still_used {
+                self.sm2_keys.remove(&removed.key_path);
+            }
+            let _ = self.app_settings.save();
+            self.sslkeylog_status = crate::tr_fmt!(
+                "已移除 SM2 私钥绑定 ({})",
+                "Removed SM2 key binding ({})",
+                removed.endpoint
+            );
+            cx.notify();
+        }
+    }
+
+    fn reload_all_decryption_keys(&mut self, cx: &mut Context<Self>) {
+        let mut ok_count = 0usize;
+        let mut errs = Vec::new();
+        let tls_path = self.app_settings.decryption.tls_keylog_path.clone();
+        if !tls_path.trim().is_empty() {
+            match load_sslkeylog(&tls_path) {
+                Ok(log) => {
+                    self.sslkeylog = Some(log);
+                    ok_count += 1;
+                }
+                Err(e) => errs.push(format!("TLS: {e}")),
+            }
+        }
+        let tlcp_path = self.app_settings.decryption.tlcp_keylog_path.clone();
+        if !tlcp_path.trim().is_empty() {
+            match load_sslkeylog(&tlcp_path) {
+                Ok(log) => {
+                    self.tlcp_keylog = Some(log);
+                    ok_count += 1;
+                }
+                Err(e) => errs.push(format!("TLCP: {e}")),
+            }
+        }
+        let bindings = self.app_settings.decryption.tlcp_sm2_keys.clone();
+        for b in bindings {
+            if b.enabled && !b.key_path.trim().is_empty() {
+                match load_sm2_private_key_file(&b.key_path) {
+                    Ok(key) => {
+                        self.sm2_keys.insert(b.key_path, key);
+                        ok_count += 1;
+                    }
+                    Err(e) => errs.push(format!("SM2({}): {e}", b.endpoint)),
+                }
+            }
+        }
+        self.sslkeylog_status = if errs.is_empty() {
+            if ok_count == 0 {
+                crate::i18n::tr("尚未配置可重载的密钥文件").to_string()
+            } else {
+                crate::tr_fmt!(
+                    "已重载 {ok_count} 项解密密钥配置",
+                    "Reloaded {ok_count} decryption key source(s)"
+                )
+            }
+        } else {
+            errs.join(" · ")
+        };
         cx.notify();
     }
 
@@ -758,6 +1091,7 @@ impl WirefinApp {
             guard.clear();
         }
         self.last_captured_len = 0;
+        self.embedded_keylog = None;
         self.source_label = crate::i18n::tr("就绪").to_string();
         self.open_menu = None;
         cx.notify();
@@ -767,10 +1101,28 @@ impl WirefinApp {
         self.open_menu = None;
         match fs::read(path)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| read_capture(&bytes).map_err(|e| e.to_string()))
+            .and_then(|bytes| read_capture_with_secrets(&bytes).map_err(|e| e.to_string()))
         {
-            Ok(packets) => {
-                self.flows = analyze_packets(&packets);
+            Ok(capture) => {
+                self.flows = analyze_packets(&capture.packets);
+                let mut dsb_log: Option<SslKeyLog> = None;
+                for secret_text in &capture.tls_keylog_secrets {
+                    let parsed = parse_sslkeylog_text(secret_text, path);
+                    if parsed.entry_count > 0 {
+                        match &mut dsb_log {
+                            Some(acc) => acc.merge_from(&parsed),
+                            None => dsb_log = Some(parsed),
+                        }
+                    }
+                }
+                if let Some(ref dsb) = dsb_log {
+                    self.update_status = crate::tr_fmt!(
+                        "已从抓包文件自动加载 {} 条内嵌解密密钥 (DSB)",
+                        "Auto-loaded {} embedded decryption secrets (DSB)",
+                        dsb.entry_count
+                    );
+                }
+                self.embedded_keylog = dsb_log;
                 self.source_label = crate::tr_fmt!("本地抓包 · {path}", "Local capture · {path}");
                 self.collapsed_stages.clear();
                 self.toggled_layers.clear();
@@ -1012,7 +1364,7 @@ impl WirefinApp {
             has_flows: !self.flows.is_empty(),
             has_filtered_flows,
             has_selected_flow: self.current_flow().is_some_and(|f| f.packet_count() > 0),
-            has_sslkeylog: self.sslkeylog.is_some() || !self.flow_sslkeylogs.is_empty(),
+            has_sslkeylog: self.has_any_decryption_keys(),
             ai_open: self.ai_open,
         }
     }
@@ -1867,9 +2219,7 @@ impl WirefinApp {
 
         let title = format!("Follow Stream · {} ↔ {}", flow.key.client, flow.key.server);
         let proto = flow.app_proto.label();
-        let tls_decrypted = self
-            .effective_sslkeylog(flow.id)
-            .and_then(|(log, _)| decrypt_flow_tls13(flow, log));
+        let tls_decrypted = self.decrypt_flow_effective(flow);
 
         const MAX_STREAM_CHUNKS: usize = 120;
         const MAX_STREAM_TEXT_CHARS: usize = 16_384;
@@ -4725,10 +5075,9 @@ impl WirefinApp {
             .p_2()
             .gap_1();
 
-        // 已解密 TLS / TLCP 应用数据卡片（复用按流覆盖与默认密钥）
+        // 已解密 TLS / TLCP 应用数据卡片（统一走单流覆盖 > PCAPNG DSB > 协议 KeyLog > SM2 静态私钥）
         if let Some(flow) = self.current_flow()
-            && let Some((log, _)) = self.effective_sslkeylog(flow.id)
-            && let Some(dec) = decrypt_flow_tls13(flow, log)
+            && let Some(dec) = self.decrypt_flow_effective(flow)
             && let Some(plain_bytes) = dec.by_packet.get(&pkt.id)
         {
             let dec_text = format_decrypted_text(plain_bytes, 4096);
@@ -9289,95 +9638,868 @@ impl WirefinApp {
     }
 
     fn render_sslkeylog_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = ui_palette(cx.theme().mode.is_dark());
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
         let target_flow = self.sslkeylog_target_flow;
-        let is_tlcp = target_flow.is_some_and(|fid| {
+        let is_tlcp_flow = target_flow.is_some_and(|fid| {
             self.flows
                 .iter()
                 .find(|f| f.id == fid)
                 .is_some_and(Self::flow_is_tlcp)
         });
-        let modal_title = match (target_flow, is_tlcp) {
-            (Some(fid), true) => crate::tr_fmt!("TLCP 密钥 · 流 #{}", "TLCP Keys · Flow #{}", fid.0),
-            (Some(fid), false) => crate::tr_fmt!("TLS 密钥 · 流 #{}", "TLS Keys · Flow #{}", fid.0),
-            (None, _) => self.t("menu.tools.tls_key").to_string(),
-        };
-        let active_log = match target_flow {
-            Some(fid) => self.flow_sslkeylogs.get(&fid),
-            None => self.sslkeylog.as_ref(),
-        };
-        let status_line = if let Some(log) = active_log {
-            format!(
-                "已加载 {} 条密钥（{} 个会话：TLS1.2 {} / TLS1.3 {}）· {}",
-                log.entry_count,
-                log.unique_sessions(),
-                log.tls12_count,
-                log.tls13_count,
-                log.path
-            )
-        } else if !self.sslkeylog_status.is_empty() {
-            self.sslkeylog_status.clone()
-        } else if let (Some(_), Some(default_log)) = (target_flow, self.sslkeylog.as_ref()) {
-            format!("当前流未单独覆盖，回退使用默认密钥：{}", default_log.path)
-        } else {
-            crate::i18n::tr("未加载密钥文件；支持标准 NSS SSLKEYLOGFILE 格式").to_string()
-        };
-        let match_hint = if let Some(fid) = target_flow {
-            self.flows
-                .iter()
-                .find(|f| f.id == fid)
-                .and_then(|flow| {
-                    let cr = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
-                    let (eff_log, is_override) = self.effective_sslkeylog(fid)?;
-                    let scope = if is_override { crate::i18n::tr("当前流密钥") } else { crate::i18n::tr("默认密钥") };
-                    if let Some(entries) = eff_log.by_client_random.get(&cr) {
-                        let labels = entries
-                            .iter()
-                            .map(|e| e.label_raw.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let dec_note = match decrypt_flow_tls13(flow, eff_log) {
-                            Some(r) if r.decrypted_count > 0 => {
-                                format!(" · 已解密 {} 条记录 ({})", r.decrypted_count, r.cipher_name)
-                            }
-                            Some(r) if r.failed_count > 0 => {
-                                format!(" · 解密失败 {} 条 ({})", r.failed_count, r.cipher_name)
-                            }
-                            _ => String::new(),
-                        };
-                        Some((
-                            format!(
-                                "✓ 已匹配 ClientHello ({}…) · {scope} · {labels}{dec_note}",
-                                &cr[..12]
-                            ),
-                            pal.green,
-                        ))
-                    } else {
-                        Some((
-                            format!(
-                                "未在{scope}中找到 ClientHello ({}…) 对应密钥",
-                                &cr[..12]
-                            ),
-                            pal.amber,
-                        ))
-                    }
-                })
-        } else {
-            None
-        };
-        let status_color = if active_log.is_some() {
-            pal.green
-        } else if self.sslkeylog_status.contains("失败")
-            || self.sslkeylog_status.contains("不存在")
-            || self.sslkeylog_status.contains("未")
-        {
-            pal.red
-        } else {
-            pal.muted
+        let title_str = match (target_flow, is_tlcp_flow) {
+            (Some(fid), true) => crate::tr_fmt!(
+                "流 #{} 解密密钥覆盖 (TLCP)",
+                "Flow #{} Decryption Override (TLCP)",
+                fid.0
+            ),
+            (Some(fid), false) => crate::tr_fmt!(
+                "流 #{} 解密密钥覆盖 (TLS)",
+                "Flow #{} Decryption Override (TLS)",
+                fid.0
+            ),
+            (None, _) => self.t("decrypt.modal.title").to_string(),
         };
 
-        modal_overlay("sslkeylog-backdrop", cx.theme().mode.is_dark())
+        let status_is_err = self.sslkeylog_status.contains("失败")
+            || self.sslkeylog_status.contains("不存在")
+            || self.sslkeylog_status.contains("未")
+            || self.sslkeylog_status.contains("Failed")
+            || self.sslkeylog_status.contains("Invalid")
+            || self.sslkeylog_status.contains("mismatch")
+            || self.sslkeylog_status.contains("not found");
+
+        let tls_loaded_count = self.sslkeylog.as_ref().map(|l| l.unique_sessions()).unwrap_or(0);
+        let tlcp_log_count = self
+            .tlcp_keylog
+            .as_ref()
+            .map(|l| l.unique_sessions())
+            .unwrap_or(0);
+        let active_sm2_count = self.active_sm2_key_pairs().len();
+        let dsb_sessions = self
+            .embedded_keylog
+            .as_ref()
+            .map(|l| l.unique_sessions())
+            .unwrap_or(0);
+
+        let mut summary_parts = Vec::new();
+        if tls_loaded_count > 0 {
+            summary_parts.push(crate::tr_fmt!(
+                "TLS {tls_loaded_count} 会话",
+                "TLS {tls_loaded_count} sess"
+            ));
+        }
+        if dsb_sessions > 0 {
+            summary_parts.push(crate::tr_fmt!(
+                "DSB {dsb_sessions} 会话",
+                "DSB {dsb_sessions} sess"
+            ));
+        }
+        if tlcp_log_count > 0 {
+            summary_parts.push(crate::tr_fmt!(
+                "TLCP 日志 {tlcp_log_count} 会话",
+                "TLCP log {tlcp_log_count} sess"
+            ));
+        }
+        if active_sm2_count > 0 {
+            summary_parts.push(crate::tr_fmt!(
+                "SM2 私钥 {active_sm2_count} 把",
+                "{active_sm2_count} SM2 key(s)"
+            ));
+        }
+        let footer_summary = if !self.sslkeylog_status.is_empty() {
+            self.sslkeylog_status.clone()
+        } else if summary_parts.is_empty() {
+            crate::i18n::tr("尚未加载解密密钥").to_string()
+        } else {
+            summary_parts.join(" · ")
+        };
+        let footer_summary_color = if !self.sslkeylog_status.is_empty() {
+            if status_is_err { pal.red } else { pal.green }
+        } else if summary_parts.is_empty() {
+            pal.muted
+        } else {
+            pal.fg
+        };
+
+        let mut body = v_flex().p(tokens::SPACE_4).gap(tokens::SPACE_3).min_h_0();
+
+        if let Some(fid) = target_flow {
+            let active_log = self.flow_sslkeylogs.get(&fid);
+            let status_line = if let Some(log) = active_log {
+                crate::tr_fmt!(
+                    "已加载 {} 条密钥（{} 会话：TLS1.2 {} / TLS1.3 {}）· {}",
+                    "Loaded {} entries ({} sessions: TLS1.2 {} / TLS1.3 {}) · {}",
+                    log.entry_count,
+                    log.unique_sessions(),
+                    log.tls12_count,
+                    log.tls13_count,
+                    log.path
+                )
+            } else if let Some((eff_log, src)) = self.effective_sslkeylog(fid) {
+                let src_label = match src {
+                    "dsb" => crate::i18n::tr("PCAPNG 内嵌 DSB"),
+                    "tlcp" => crate::i18n::tr("TLCP 全局 KeyLog"),
+                    _ => crate::i18n::tr("TLS 全局 KeyLog"),
+                };
+                crate::tr_fmt!(
+                    "当前流未单独覆盖，回退使用 {src_label}：{}",
+                    "No per-flow override; falling back to {src_label}: {}",
+                    eff_log.path
+                )
+            } else {
+                crate::i18n::tr("未加载专属密钥；可为此流导入独立 SSLKEYLOGFILE 覆盖全局配置")
+                    .to_string()
+            };
+
+            let match_hint = self.flows.iter().find(|f| f.id == fid).and_then(|flow| {
+                let cr = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()));
+                if let Some(dec) = self.decrypt_flow_effective(flow) {
+                    if dec.decrypted_count > 0 {
+                        return Some((
+                            crate::tr_fmt!(
+                                "已成功解密 {} 条记录 ({})",
+                                "Decrypted {} record(s) ({})",
+                                dec.decrypted_count,
+                                dec.cipher_name
+                            ),
+                            pal.green,
+                        ));
+                    } else if dec.failed_count > 0 {
+                        return Some((
+                            crate::tr_fmt!(
+                                "已匹配密钥但解密失败 {} 条 ({})",
+                                "Matched key, {} record(s) failed ({})",
+                                dec.failed_count,
+                                dec.cipher_name
+                            ),
+                            pal.amber,
+                        ));
+                    }
+                }
+                cr.map(|cr_hex| {
+                    (
+                        crate::tr_fmt!(
+                            "未匹配到 ClientHello ({}…) 对应密钥",
+                            "No matching key for ClientHello ({}…)",
+                            &cr_hex[..12.min(cr_hex.len())]
+                        ),
+                        pal.amber,
+                    )
+                })
+            });
+
+            body = body.child(
+                v_flex()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_2)
+                    .rounded(tokens::RADIUS_LG)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.shell)
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.sslkeylog_input).small()),
+                            )
+                            .child(
+                                Button::new("sslkeylog-browse")
+                                    .outline()
+                                    .small()
+                                    .label(self.t("decrypt.btn.browse"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        match pick_sslkeylog_file_native() {
+                                            Ok(Some(path)) => {
+                                                this.sslkeylog_input.update(cx, |inp, cx| {
+                                                    inp.set_value(path.clone(), window, cx);
+                                                });
+                                                this.apply_sslkeylog_path(&path, cx);
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                this.sslkeylog_status = crate::tr_fmt!(
+                                                    "打开文件对话框失败：{err}",
+                                                    "File dialog failed: {err}"
+                                                );
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(if active_log.is_some() { pal.green } else { pal.muted })
+                            .truncate()
+                            .child(SharedString::from(status_line)),
+                    )
+                    .when_some(match_hint, |el, (text, color)| {
+                        el.child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(color)
+                                .truncate()
+                                .child(SharedString::from(text)),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .justify_end()
+                            .child(
+                                Button::new("sslkeylog-clear")
+                                    .ghost()
+                                    .small()
+                                    .label(self.t("decrypt.btn.clear"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.flow_sslkeylogs.remove(&fid);
+                                        this.sslkeylog_status = crate::tr_fmt!(
+                                            "已清除流 #{} 的专属密钥（回退至全局配置）",
+                                            "Cleared Flow #{} override (using global keys)",
+                                            fid.0
+                                        );
+                                        this.sslkeylog_input.update(cx, |inp, cx| {
+                                            inp.set_value("", window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("sslkeylog-load")
+                                    .primary()
+                                    .small()
+                                    .label(self.t("decrypt.btn.load_save"))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        let path =
+                                            this.sslkeylog_input.read(cx).value().to_string();
+                                        this.apply_sslkeylog_path(&path, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        } else {
+            // Global mode: Protocol Segmented Switcher (TLS 1.2/1.3 | 国密 TLCP)
+            let is_tls_tab = self.decrypt_tab != "tlcp";
+            body = body.child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap(tokens::SPACE_2)
+                    .child(
+                        segmented_track(pal)
+                            .child(
+                                segmented_item(
+                                    "decrypt-tab-tls",
+                                    self.t("decrypt.tab.tls"),
+                                    is_tls_tab,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.decrypt_tab = "tls";
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                segmented_item(
+                                    "decrypt-tab-tlcp",
+                                    self.t("decrypt.tab.tlcp"),
+                                    !is_tls_tab,
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.decrypt_tab = "tlcp";
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .when(dsb_sessions > 0, |el| {
+                        el.child(pill_badge(
+                            crate::tr_fmt!("DSB {dsb_sessions} 会话", "DSB {dsb_sessions} sess"),
+                            pal.green,
+                            pal.green_bg,
+                            pal.green_bd,
+                        ))
+                    }),
+            );
+
+            if is_tls_tab {
+                if let Some(ref dsb) = self.embedded_keylog {
+                    body = body.child(
+                        h_flex()
+                            .h(tokens::CONTROL_H_MD)
+                            .px(tokens::SPACE_3)
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .rounded(tokens::RADIUS_MD)
+                            .border_1()
+                            .border_color(pal.green_bd)
+                            .bg(pal.green_bg)
+                            .child(wf_icon_colored(IconName::Check, tokens::ICON_XS, pal.green))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(pal.green)
+                                    .child(SharedString::from(format!(
+                                        "{}{} / {}",
+                                        self.t("decrypt.dsb.loaded_prefix"),
+                                        crate::tr_fmt!(
+                                            "{} 条记录",
+                                            "{} entries",
+                                            dsb.entry_count
+                                        ),
+                                        crate::tr_fmt!(
+                                            "{} 个会话",
+                                            "{} sessions",
+                                            dsb.unique_sessions()
+                                        )
+                                    ))),
+                            ),
+                    );
+                }
+
+                let tls_info = if let Some(ref log) = self.sslkeylog {
+                    crate::tr_fmt!(
+                        "已加载 {} 条密钥（{} 会话：TLS1.2 {} / TLS1.3 {}）",
+                        "Loaded {} entries ({} sessions: TLS1.2 {} / TLS1.3 {})",
+                        log.entry_count,
+                        log.unique_sessions(),
+                        log.tls12_count,
+                        log.tls13_count
+                    )
+                } else {
+                    crate::i18n::tr("未加载全局 TLS 密钥文件").to_string()
+                };
+
+                body = body.child(
+                    v_flex()
+                        .p(tokens::SPACE_3)
+                        .gap(tokens::SPACE_2)
+                        .rounded(tokens::RADIUS_LG)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.shell)
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_COMPACT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.fg)
+                                .child(self.t("decrypt.tls.section_keylog")),
+                        )
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(pal.muted)
+                                .child(self.t("decrypt.tls.hint")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.sslkeylog_input).small()),
+                                )
+                                .child(
+                                    Button::new("sslkeylog-browse")
+                                        .outline()
+                                        .small()
+                                        .label(self.t("decrypt.btn.browse"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            match pick_sslkeylog_file_native() {
+                                                Ok(Some(path)) => {
+                                                    this.sslkeylog_input.update(cx, |inp, cx| {
+                                                        inp.set_value(path.clone(), window, cx);
+                                                    });
+                                                    this.apply_sslkeylog_path(&path, cx);
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => {
+                                                    this.sslkeylog_status = crate::tr_fmt!(
+                                                        "打开文件对话框失败：{err}",
+                                                        "File dialog failed: {err}"
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap(tokens::SPACE_2)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(if self.sslkeylog.is_some() {
+                                            pal.green
+                                        } else {
+                                            pal.muted
+                                        })
+                                        .truncate()
+                                        .child(SharedString::from(tls_info)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap(tokens::SPACE_1_5)
+                                        .items_center()
+                                        .child(
+                                            Button::new("sslkeylog-clear")
+                                                .ghost()
+                                                .small()
+                                                .label(self.t("decrypt.btn.clear"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.sslkeylog = None;
+                                                    this.app_settings
+                                                        .decryption
+                                                        .tls_keylog_path
+                                                        .clear();
+                                                    let _ = this.app_settings.save();
+                                                    this.sslkeylog_status = crate::i18n::tr(
+                                                        "已清空 TLS 密钥配置",
+                                                    )
+                                                    .to_string();
+                                                    this.sslkeylog_input.update(cx, |inp, cx| {
+                                                        inp.set_value("", window, cx);
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("sslkeylog-load")
+                                                .primary()
+                                                .small()
+                                                .label(self.t("decrypt.btn.load_save"))
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    let path = this
+                                                        .sslkeylog_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    this.apply_sslkeylog_path(&path, cx);
+                                                })),
+                                        ),
+                                ),
+                        ),
+                );
+            } else {
+                // TLCP (GM/T 0024) Tab: Section A (Session KeyLog) + Section B (SM2 Private Keys)
+                let share_tls = self.app_settings.decryption.tlcp_share_tls_keylog;
+                let tlcp_log_info = if let Some(ref log) = self.tlcp_keylog {
+                    crate::tr_fmt!(
+                        "已加载 {} 条密钥（{} 会话）",
+                        "Loaded {} entries ({} sessions)",
+                        log.entry_count,
+                        log.unique_sessions()
+                    )
+                } else {
+                    crate::i18n::tr("未加载独立 TLCP 密钥日志").to_string()
+                };
+
+                let mut tlcp_keylog_card = v_flex()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_2)
+                    .rounded(tokens::RADIUS_LG)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.shell)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(self.t("decrypt.tlcp.section_keylog")),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("tlcp-share-tls-toggle")
+                                    .px(tokens::SPACE_2)
+                                    .h(tokens::CONTROL_H_XS)
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .rounded(tokens::RADIUS_SM)
+                                    .border_1()
+                                    .border_color(if share_tls {
+                                        pal.primary_bd
+                                    } else {
+                                        pal.border
+                                    })
+                                    .bg(if share_tls {
+                                        pal.primary_bg
+                                    } else {
+                                        pal.surface
+                                    })
+                                    .cursor_pointer()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(if share_tls { pal.primary } else { pal.muted })
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.app_settings.decryption.tlcp_share_tls_keylog =
+                                            !this.app_settings.decryption.tlcp_share_tls_keylog;
+                                        let _ = this.app_settings.save();
+                                        cx.notify();
+                                    }))
+                                    .when(share_tls, |el| {
+                                        el.child(wf_icon_colored(
+                                            IconName::Check,
+                                            tokens::ICON_XS,
+                                            pal.primary,
+                                        ))
+                                    })
+                                    .child(self.t("decrypt.tlcp.share_tls")),
+                            ),
+                    );
+
+                if share_tls {
+                    let shared_hint = if let Some(ref log) = self.sslkeylog {
+                        crate::tr_fmt!(
+                            "当前复用 TLS 全局 KeyLog（{} 条记录）· {}",
+                            "Sharing global TLS KeyLog ({} entries) · {}",
+                            log.entry_count,
+                            log.path
+                        )
+                    } else {
+                        crate::i18n::tr("已启用复用；在 TLS 分栏加载 KeyLog 后将自动用于 TLCP 会话")
+                            .to_string()
+                    };
+                    tlcp_keylog_card = tlcp_keylog_card.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(if self.sslkeylog.is_some() {
+                                pal.green
+                            } else {
+                                pal.muted
+                            })
+                            .truncate()
+                            .child(SharedString::from(shared_hint)),
+                    );
+                } else {
+                    tlcp_keylog_card = tlcp_keylog_card
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.tlcp_keylog_input).small()),
+                                )
+                                .child(
+                                    Button::new("tlcp-keylog-browse")
+                                        .outline()
+                                        .small()
+                                        .label(self.t("decrypt.btn.browse"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            match pick_sslkeylog_file_native() {
+                                                Ok(Some(path)) => {
+                                                    this.tlcp_keylog_input.update(cx, |inp, cx| {
+                                                        inp.set_value(path.clone(), window, cx);
+                                                    });
+                                                    this.apply_tlcp_keylog_path(&path, cx);
+                                                }
+                                                Ok(None) => {}
+                                                Err(err) => {
+                                                    this.sslkeylog_status = crate::tr_fmt!(
+                                                        "打开文件对话框失败：{err}",
+                                                        "File dialog failed: {err}"
+                                                    );
+                                                    cx.notify();
+                                                }
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap(tokens::SPACE_2)
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(if self.tlcp_keylog.is_some() {
+                                            pal.green
+                                        } else {
+                                            pal.muted
+                                        })
+                                        .truncate()
+                                        .child(SharedString::from(tlcp_log_info)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap(tokens::SPACE_1_5)
+                                        .child(
+                                            Button::new("tlcp-keylog-clear")
+                                                .ghost()
+                                                .small()
+                                                .label(self.t("decrypt.btn.clear"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.tlcp_keylog = None;
+                                                    this.app_settings
+                                                        .decryption
+                                                        .tlcp_keylog_path
+                                                        .clear();
+                                                    let _ = this.app_settings.save();
+                                                    this.tlcp_keylog_input.update(cx, |inp, cx| {
+                                                        inp.set_value("", window, cx);
+                                                    });
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("tlcp-keylog-load")
+                                                .primary()
+                                                .small()
+                                                .label(self.t("decrypt.btn.load_save"))
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    let path = this
+                                                        .tlcp_keylog_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string();
+                                                    this.apply_tlcp_keylog_path(&path, cx);
+                                                })),
+                                        ),
+                                ),
+                        );
+                }
+
+                // Section B: Server SM2 Encryption Private Keys
+                let mut sm2_list = v_flex()
+                    .id("tlcp-sm2-key-list")
+                    .max_h(px(120.))
+                    .overflow_y_scroll()
+                    .gap(tokens::SPACE_1_5);
+
+                if self.app_settings.decryption.tlcp_sm2_keys.is_empty() {
+                    sm2_list = sm2_list.child(
+                        div()
+                            .py(tokens::SPACE_1_5)
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.muted)
+                            .child(self.t("decrypt.tlcp.sm2_empty")),
+                    );
+                } else {
+                    for (idx, binding) in
+                        self.app_settings.decryption.tlcp_sm2_keys.iter().enumerate()
+                    {
+                        let loaded_fp = self
+                            .sm2_keys
+                            .get(&binding.key_path)
+                            .map(|k| k.fingerprint_short());
+                        let file_name = std::path::Path::new(&binding.key_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&binding.key_path)
+                            .to_string();
+                        let key_meta = match loaded_fp {
+                            Some(fp) => format!("{file_name} · fp:{fp}"),
+                            None => crate::tr_fmt!("{file_name} (未加载)", "{file_name} (unloaded)"),
+                        };
+                        let enabled = binding.enabled;
+                        sm2_list = sm2_list.child(
+                            h_flex()
+                                .px(tokens::SPACE_2)
+                                .py(tokens::SPACE_1_5)
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .rounded(tokens::RADIUS_MD)
+                                .border_1()
+                                .border_color(if enabled { pal.border_strong } else { pal.border })
+                                .bg(pal.surface)
+                                .child(
+                                    div()
+                                        .id(("sm2-toggle", idx))
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(tokens::RADIUS_SM)
+                                        .border_1()
+                                        .border_color(if enabled {
+                                            pal.green_bd
+                                        } else {
+                                            pal.border
+                                        })
+                                        .bg(if enabled { pal.green_bg } else { pal.shell })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.toggle_sm2_key_binding(idx, cx);
+                                        }))
+                                        .when(enabled, |el| {
+                                            el.child(wf_icon_colored(
+                                                IconName::Check,
+                                                tokens::ICON_XS,
+                                                pal.green,
+                                            ))
+                                        }),
+                                )
+                                .child(
+                                    pill_badge(
+                                        binding.endpoint.clone(),
+                                        pal.primary,
+                                        pal.primary_bg,
+                                        pal.primary_bd,
+                                    )
+                                    .font_family(mono.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(if enabled { pal.fg } else { pal.muted })
+                                        .child(SharedString::from(key_meta)),
+                                )
+                                .child(
+                                    Button::new(("sm2-remove", idx))
+                                        .ghost()
+                                        .small()
+                                        .label(self.t("decrypt.btn.remove"))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.remove_sm2_key_binding(idx, cx);
+                                        })),
+                                ),
+                        );
+                    }
+                }
+
+                let sm2_card = v_flex()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_2)
+                    .rounded(tokens::RADIUS_LG)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.shell)
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child(self.t("decrypt.tlcp.section_sm2")),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.muted)
+                            .child(self.t("decrypt.tlcp.sm2_hint")),
+                    )
+                    .child(sm2_list)
+                    .child(div().h(px(1.)).w_full().bg(pal.border))
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(138.))
+                                    .flex_shrink_0()
+                                    .child(Input::new(&self.sm2_endpoint_input).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.sm2_keypath_input).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(tokens::SPACE_2)
+                            .justify_end()
+                            .items_center()
+                            .child(
+                                Button::new("sm2-browse-btn")
+                                    .outline()
+                                    .small()
+                                    .label(self.t("decrypt.btn.browse"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        match pick_sm2_key_file_native() {
+                                            Ok(Some(path)) => {
+                                                this.sm2_keypath_input.update(cx, |inp, cx| {
+                                                    inp.set_value(path, window, cx);
+                                                });
+                                                cx.notify();
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                this.sslkeylog_status = crate::tr_fmt!(
+                                                    "打开文件对话框失败：{err}",
+                                                    "File dialog failed: {err}"
+                                                );
+                                                cx.notify();
+                                            }
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("sm2-add-btn")
+                                    .primary()
+                                    .small()
+                                    .label(self.t("decrypt.btn.add_key"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let ep = this
+                                            .sm2_endpoint_input
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        let path = this
+                                            .sm2_keypath_input
+                                            .read(cx)
+                                            .value()
+                                            .to_string();
+                                        this.add_sm2_key_binding(&ep, &path, cx);
+                                        if !this.sslkeylog_status.contains("失败")
+                                            && !this.sslkeylog_status.contains("不存在")
+                                            && !this.sslkeylog_status.contains("Invalid")
+                                            && !this.sslkeylog_status.contains("Failed")
+                                        {
+                                            this.sm2_keypath_input.update(cx, |inp, cx| {
+                                                inp.set_value("", window, cx);
+                                            });
+                                        }
+                                    })),
+                            ),
+                    );
+
+                body = body.child(tlcp_keylog_card).child(sm2_card);
+            }
+        }
+
+        modal_overlay("sslkeylog-backdrop", dark)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
@@ -9390,7 +10512,18 @@ impl WirefinApp {
                 modal_card_auto("sslkeylog-card", ModalTier::Compact, pal)
                     .child(
                         modal_header_bar(pal)
-                            .child(crate::ui_kit::modal::modal_title(modal_title, pal))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .child(wf_icon_colored(
+                                        IconName::KeyRound,
+                                        tokens::ICON_SM,
+                                        pal.primary,
+                                    ))
+                                    .child(crate::ui_kit::modal::modal_title(title_str, pal)),
+                            )
                             .child(modal_close_btn("sslkeylog-close", pal).on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _window, cx| {
@@ -9400,102 +10533,43 @@ impl WirefinApp {
                                 }),
                             )),
                     )
+                    .child(body)
                     .child(
-                        v_flex()
-                            .p_4()
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&self.sslkeylog_input).small()),
-                                    )
-                                    .child(
-                                        Button::new("sslkeylog-browse")
-                                            .ghost()
-                                            .small()
-                                            .label(crate::i18n::tr("选择文件…"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                match pick_sslkeylog_file_native() {
-                                                    Ok(Some(path)) => {
-                                                        this.sslkeylog_input.update(cx, |inp, cx| {
-                                                            inp.set_value(path.clone(), window, cx);
-                                                        });
-                                                        this.apply_sslkeylog_path(&path, cx);
-                                                    }
-                                                    Ok(None) => {}
-                                                    Err(err) => {
-                                                        this.sslkeylog_status = format!(
-                                                            "打开文件对话框失败：{err}"
-                                                        );
-                                                        cx.notify();
-                                                    }
-                                                }
-                                            })),
-                                    ),
-                            )
+                        modal_footer_bar(pal)
                             .child(
                                 div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .text_color(status_color)
-                                    .child(SharedString::from(status_line)),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono)
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(footer_summary_color)
+                                    .truncate()
+                                    .child(SharedString::from(footer_summary)),
                             )
-                            .when_some(match_hint, |this, (text, color)| {
-                                this.child(
-                                    div()
-                                        .font_family(mono)
-                                        .text_size(tokens::FONT_COMPACT)
-                                        .text_color(color)
-                                        .child(SharedString::from(text)),
-                                )
-                            })
                             .child(
                                 h_flex()
-                                    .gap_2()
-                                    .justify_end()
+                                    .flex_shrink_0()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .when(target_flow.is_none(), |el| {
+                                        el.child(
+                                            Button::new("decrypt-reload-all-btn")
+                                                .ghost()
+                                                .small()
+                                                .label(self.t("decrypt.btn.reload_all"))
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.reload_all_decryption_keys(cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
-                                        Button::new("sslkeylog-clear")
-                                            .ghost()
+                                        Button::new("decrypt-close-btn")
+                                            .outline()
                                             .small()
-                                            .label(crate::i18n::tr("清空"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                match this.sslkeylog_target_flow {
-                                                    Some(fid) => {
-                                                        this.flow_sslkeylogs.remove(&fid);
-                                                        this.sslkeylog_status = format!(
-                                                            "已清除流 #{} 的专属 TLS 密钥（回退至默认）",
-                                                            fid.0
-                                                        );
-                                                    }
-                                                    None => {
-                                                        this.sslkeylog = None;
-                                                        this.sslkeylog_status =
-                                                            crate::i18n::tr("已清空默认 TLS 密钥").to_string();
-                                                    }
-                                                }
-                                                this.sslkeylog_input.update(cx, |inp, cx| {
-                                                    inp.set_value("", window, cx);
-                                                });
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("sslkeylog-load")
-                                            .primary()
-                                            .small()
-                                            .label(crate::i18n::tr("加载密钥"))
+                                            .label(self.t("common.close"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                let path = this
-                                                    .sslkeylog_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .to_string();
-                                                this.apply_sslkeylog_path(&path, cx);
+                                                this.sslkeylog_open = false;
+                                                cx.notify();
                                             })),
                                     ),
                             ),
@@ -10520,10 +11594,18 @@ fn pick_capture_file_native() -> Result<Option<String>, String> {
 }
 
 fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
+    pick_generic_key_file_native(crate::i18n::tr("选择密钥日志文件（SSLKEYLOGFILE）"))
+}
+
+fn pick_sm2_key_file_native() -> Result<Option<String>, String> {
+    pick_generic_key_file_native(crate::i18n::tr("选择国密 SM2 加密私钥文件（.pem / .key / .der）"))
+}
+
+fn pick_generic_key_file_native(prompt_text: &str) -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
-        let prompt = crate::i18n::tr("选择 TLS 密钥文件（SSLKEYLOGFILE）").replace('"', "\\\"");
+        let prompt = prompt_text.replace('"', "\\\"");
         let script = format!(
             "try\nPOSIX path of (choose file with prompt \"{prompt}\")\non error number -128\nreturn \"\"\nend try"
         );
@@ -10544,6 +11626,7 @@ fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = prompt_text;
         Err(crate::i18n::tr("当前平台暂未实现原生文件对话框").to_string())
     }
 }

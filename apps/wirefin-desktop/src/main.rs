@@ -4,6 +4,7 @@ mod display_filter;
 mod expert_info;
 mod i18n;
 mod settings;
+mod sm2_decrypt;
 mod sslkeylog;
 mod stats;
 mod tcp_trend;

@@ -5,7 +5,9 @@ pub mod pcap;
 pub mod report;
 
 pub use engine::analyze_packets;
-pub use pcap::{read_capture, write_pcapng};
+pub use pcap::{
+    CaptureData, read_capture, read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
+};
 pub use report::{build_demo_packets, format_flow_report};
 
 #[cfg(test)]
@@ -142,6 +144,27 @@ mod tests {
                 .map(|x| (x.pid, x.name.as_str())),
             Some((4321, "curl"))
         );
+    }
+
+    #[test]
+    fn pcapng_dsb_round_trip_extracts_tls_keylog() {
+        let p = eth_ipv4_tcp(
+            1,
+            1_700_000_000_000_000_000,
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            50000,
+            443,
+            1,
+            TcpFlags::SYN,
+            b"",
+        );
+        let keylog = "CLIENT_RANDOM aabbccdd 11223344\n";
+        let encoded = write_pcapng_with_dsb(&[p], Some(keylog));
+        let cap = read_capture_with_secrets(&encoded).expect("read pcapng with dsb");
+        assert_eq!(cap.packets.len(), 1);
+        assert_eq!(cap.tls_keylog_secrets.len(), 1);
+        assert!(cap.tls_keylog_secrets[0].contains("CLIENT_RANDOM aabbccdd"));
     }
 
     #[test]

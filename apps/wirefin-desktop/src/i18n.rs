@@ -155,8 +155,8 @@ mod tests {
     #[test]
     fn lookup_falls_back_to_key_when_missing() {
         assert_eq!(t(UiLang::EnUs, "nonexistent.key"), "nonexistent.key");
-        assert_eq!(t(UiLang::ZhCn, "menu.tools.tls_key"), "TLS密钥");
-        assert_eq!(t(UiLang::EnUs, "menu.tools.tls_key"), "TLS Keys");
+        assert_eq!(t(UiLang::ZhCn, "menu.tools.tls_key"), "解密密钥配置…");
+        assert_eq!(t(UiLang::EnUs, "menu.tools.tls_key"), "Decryption Keys…");
     }
 
     #[test]

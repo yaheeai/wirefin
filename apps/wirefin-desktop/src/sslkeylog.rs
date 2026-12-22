@@ -65,6 +65,19 @@ impl SslKeyLog {
     pub fn unique_sessions(&self) -> usize {
         self.by_client_random.len()
     }
+
+    /// Merges entries from another `SslKeyLog` into `self` (used for combining multiple PCAPNG DSB blocks).
+    pub fn merge_from(&mut self, other: &SslKeyLog) {
+        self.entry_count += other.entry_count;
+        self.tls12_count += other.tls12_count;
+        self.tls13_count += other.tls13_count;
+        for (cr, entries) in &other.by_client_random {
+            self.by_client_random
+                .entry(cr.clone())
+                .or_default()
+                .extend(entries.iter().cloned());
+        }
+    }
 }
 
 fn is_hex(s: &str) -> bool {

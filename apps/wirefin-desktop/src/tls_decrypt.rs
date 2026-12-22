@@ -29,6 +29,7 @@ use sm4::cipher::{BlockDecrypt, BlockEncrypt, generic_array::GenericArray};
 use sm4::Sm4;
 use wirefin_core::{DecodedPacket, Direction, FlowChain, LayerLevel, PacketId};
 
+use crate::sm2_decrypt::{Sm2PrivateKey, endpoint_matches_binding, sm2_decrypt_ciphertext};
 use crate::sslkeylog::{KeyLogLabel, SslKeyLog, find_flow_client_random};
 
 /// Pure-Rust `SM4-GCM` constructed via `aes_gcm::AesGcm<Sm4, U12>`.
@@ -548,6 +549,121 @@ fn find_flow_server_hello<'a>(
             && let Some(info) = extract_server_hello_info(slice)
         {
             return Some(info);
+        }
+    }
+    None
+}
+
+/// Scans outbound TLCP handshake records for a `ClientKeyExchange` (0x10) message and returns
+/// its encrypted PreMasterSecret ciphertext slice (unwrapping the 2-byte length prefix when present).
+fn find_flow_client_key_exchange<'a>(
+    packets: impl IntoIterator<Item = &'a DecodedPacket>,
+) -> Option<Vec<u8>> {
+    let mut rec_buf: Vec<u8> = Vec::new();
+    let mut hs_buf: Vec<u8> = Vec::new();
+    for pkt in packets {
+        if pkt.direction != Direction::Outbound {
+            continue;
+        }
+        let Some(l7) = pkt.layers.iter().find(|l| l.level == LayerLevel::L7) else {
+            continue;
+        };
+        let Some(slice) = pkt.raw_bytes.get(l7.byte_range.start..l7.byte_range.end) else {
+            continue;
+        };
+        if slice.is_empty() {
+            continue;
+        }
+        if rec_buf.len() + slice.len() > MAX_REASM_BUF {
+            rec_buf.clear();
+        }
+        rec_buf.extend_from_slice(slice);
+
+        let mut off = 0usize;
+        while off + 5 <= rec_buf.len() {
+            let rec_type = rec_buf[off];
+            let rec_len = u16::from_be_bytes([rec_buf[off + 3], rec_buf[off + 4]]) as usize;
+            let end = off + 5 + rec_len;
+            if end > rec_buf.len() {
+                break;
+            }
+            if rec_type == 0x16 {
+                hs_buf.extend_from_slice(&rec_buf[off + 5..end]);
+            }
+            off = end;
+        }
+        if off > 0 {
+            rec_buf.drain(..off);
+        }
+
+        let mut hs_off = 0usize;
+        while hs_off + 4 <= hs_buf.len() {
+            let msg_type = hs_buf[hs_off];
+            let msg_len = ((hs_buf[hs_off + 1] as usize) << 16)
+                | ((hs_buf[hs_off + 2] as usize) << 8)
+                | (hs_buf[hs_off + 3] as usize);
+            let msg_end = hs_off + 4 + msg_len;
+            if msg_end > hs_buf.len() {
+                break;
+            }
+            if msg_type == 0x10 && msg_len > 0 {
+                let body = &hs_buf[hs_off + 4..msg_end];
+                if body.len() >= 2 {
+                    let vec_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    if vec_len + 2 == body.len() {
+                        return Some(body[2..].to_vec());
+                    }
+                }
+                return Some(body.to_vec());
+            }
+            hs_off = msg_end;
+        }
+        if hs_off > 0 {
+            hs_buf.drain(..hs_off);
+        }
+    }
+    None
+}
+
+/// Attempts offline static-SM2 TLCP decryption (`ECC_SM4_CBC_SM3` / `ECC_SM4_GCM_SM3`) using
+/// configured server SM2 encryption private keys (`(endpoint_pattern, &Sm2PrivateKey)`), without
+/// requiring any client-side `SSLKEYLOGFILE`.
+pub fn decrypt_flow_tlcp_with_sm2_keys(
+    flow: &FlowChain,
+    sm2_keys: &[(String, &Sm2PrivateKey)],
+) -> Option<TlsDecryptResult> {
+    if sm2_keys.is_empty() {
+        return None;
+    }
+    let (cs_id, srv_rand) = find_flow_server_hello(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
+    let tlcp_cipher = TlcpCipher::from_id(cs_id)?;
+    let client_random = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
+    let cli_rand = hex::decode(&client_random).ok()?;
+    if cli_rand.len() != 32 {
+        return None;
+    }
+    let cke_ct = find_flow_client_key_exchange(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
+    let server_addr = flow.key.server.to_string();
+
+    for (pattern, key) in sm2_keys {
+        if !endpoint_matches_binding(pattern, &server_addr) {
+            continue;
+        }
+        if let Ok(pms) = sm2_decrypt_ciphertext(key, &cke_ct)
+            && pms.len() == 48
+        {
+            let mut ms_seed = [0u8; 64];
+            ms_seed[..32].copy_from_slice(&cli_rand);
+            ms_seed[32..].copy_from_slice(&srv_rand);
+            let master_secret = sm3_prf(&pms, b"master secret", &ms_seed, 48);
+            return decrypt_flow_tlcp(
+                flow,
+                client_random,
+                tlcp_cipher,
+                &master_secret,
+                &cli_rand,
+                &srv_rand,
+            );
         }
     }
     None
@@ -1145,5 +1261,191 @@ mod tests {
             decrypt_tls13_record(&keys, 0, &hdr, &buf[5..5 + enc_len]).expect("reassembled decrypt");
         assert_eq!(it, 0x17);
         assert_eq!(plain, http);
+    }
+
+    #[test]
+    fn decrypts_static_sm2_tlcp_flow_without_keylog() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use wirefin_core::{
+            AppProto, ByteRange, ByteSource, Endpoint, FlowId, FlowKey, FlowStage, LayerNode,
+            Severity, StageId, StageKind, TransportProto,
+        };
+
+        let mut priv_scalar = [0u8; 32];
+        priv_scalar[31] = 0x29;
+        priv_scalar[0] = 0x15;
+        let sm2_key = Sm2PrivateKey {
+            scalar: priv_scalar,
+            source_path: "/tmp/test_sm2_enc.pem".to_string(),
+        };
+        let pub_uncomp = sm2_key.public_key_uncompressed();
+        let mut pub_x = [0u8; 32];
+        let mut pub_y = [0u8; 32];
+        pub_x.copy_from_slice(&pub_uncomp[1..33]);
+        pub_y.copy_from_slice(&pub_uncomp[33..65]);
+
+        let cli_rand = [0x11u8; 32];
+        let srv_rand = [0x22u8; 32];
+        let mut pms = [0x33u8; 48];
+        pms[0] = 0x01;
+        pms[1] = 0x01;
+
+        let mut k = [0u8; 32];
+        k[31] = 0x07;
+        k[15] = 0x42;
+        let enc_pms = crate::sm2_decrypt::sm2_encrypt_asn1_with_k(&pub_x, &pub_y, &k, &pms)
+            .expect("sm2 encrypt pms");
+
+        // 1. ClientHello (TLCP 0x0101)
+        let mut ch_body = vec![0x01, 0x01];
+        ch_body.extend_from_slice(&cli_rand);
+        ch_body.push(0x00);
+        let mut ch_hs = vec![0x01, 0x00, 0x00, ch_body.len() as u8];
+        ch_hs.extend_from_slice(&ch_body);
+        let mut ch_rec = vec![0x16, 0x01, 0x01, 0x00, ch_hs.len() as u8];
+        ch_rec.extend_from_slice(&ch_hs);
+
+        // 2. ServerHello (TLCP 0x0101, cipher ECC_SM4_GCM_SM3 = 0xE053)
+        let mut sh_body = vec![0x01, 0x01];
+        sh_body.extend_from_slice(&srv_rand);
+        sh_body.push(0x00);
+        sh_body.extend_from_slice(&0xE053u16.to_be_bytes());
+        sh_body.push(0x00);
+        let mut sh_hs = vec![0x02, 0x00, 0x00, sh_body.len() as u8];
+        sh_hs.extend_from_slice(&sh_body);
+        let mut sh_rec = vec![0x16, 0x01, 0x01, 0x00, sh_hs.len() as u8];
+        sh_rec.extend_from_slice(&sh_hs);
+
+        // 3. ClientKeyExchange (2-byte length prefix + ASN.1 SM2Cipher)
+        let mut cke_body = (enc_pms.len() as u16).to_be_bytes().to_vec();
+        cke_body.extend_from_slice(&enc_pms);
+        let mut cke_hs = vec![
+            0x10,
+            ((cke_body.len() >> 16) & 0xff) as u8,
+            ((cke_body.len() >> 8) & 0xff) as u8,
+            (cke_body.len() & 0xff) as u8,
+        ];
+        cke_hs.extend_from_slice(&cke_body);
+        let mut cke_rec = vec![
+            0x16,
+            0x01,
+            0x01,
+            ((cke_hs.len() >> 8) & 0xff) as u8,
+            (cke_hs.len() & 0xff) as u8,
+        ];
+        cke_rec.extend_from_slice(&cke_hs);
+
+        // 4. Encrypted Application Data using master_secret derived from PMS
+        let mut ms_seed = [0u8; 64];
+        ms_seed[..32].copy_from_slice(&cli_rand);
+        ms_seed[32..].copy_from_slice(&srv_rand);
+        let master_secret = sm3_prf(&pms, b"master secret", &ms_seed, 48);
+
+        let mut ke_seed = [0u8; 64];
+        ke_seed[..32].copy_from_slice(&srv_rand);
+        ke_seed[32..].copy_from_slice(&cli_rand);
+        let key_block = sm3_prf(&master_secret, b"key expansion", &ke_seed, 40);
+        let cli_key = &key_block[0..16];
+        let cli_iv = &key_block[32..36];
+
+        let plaintext = b"GET /tlcp-sm2-offline HTTP/1.1\r\nHost: bank.example\r\n\r\n";
+        let explicit_nonce = [0x01u8; 8];
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(cli_iv);
+        nonce[4..].copy_from_slice(&explicit_nonce);
+        let mut aad = [0u8; 13];
+        aad[..8].copy_from_slice(&0u64.to_be_bytes());
+        aad[8] = 0x17;
+        aad[9] = 0x01;
+        aad[10] = 0x01;
+        aad[11..13].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
+        let ct = Sm4Gcm::new_from_slice(cli_key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+            .unwrap();
+        let mut app_body = explicit_nonce.to_vec();
+        app_body.extend_from_slice(&ct);
+        let mut app_rec = vec![
+            0x17,
+            0x01,
+            0x01,
+            ((app_body.len() >> 8) & 0xff) as u8,
+            (app_body.len() & 0xff) as u8,
+        ];
+        app_rec.extend_from_slice(&app_body);
+
+        let mk_pkt = |id: u64, dir: Direction, raw: Vec<u8>| DecodedPacket {
+            id: PacketId(id),
+            frame_no: id,
+            timestamp_ns: id * 1_000_000,
+            rel_ns: id * 1_000_000,
+            delta_prev_ns: 1_000_000,
+            wire_len: raw.len() as u32,
+            direction: dir,
+            pair_id: None,
+            summary: "TLCP".to_string(),
+            layers: vec![LayerNode {
+                level: LayerLevel::L7,
+                title: "TLCP 1.1".to_string(),
+                byte_range: ByteRange {
+                    start: 0,
+                    end: raw.len(),
+                },
+                source: ByteSource::Frame,
+                fields: Vec::new(),
+            }],
+            raw_bytes: Arc::from(raw),
+            payload_preview: None,
+            curl: None,
+        };
+
+        let flow = FlowChain {
+            id: FlowId(1),
+            key: FlowKey {
+                proto: TransportProto::Tcp,
+                client: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)),
+                    port: 52000,
+                },
+                server: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                    port: 443,
+                },
+            },
+            title: "bank.example".to_string(),
+            service_name: "bank.example".to_string(),
+            app_proto: AppProto::Tls,
+            process: None,
+            severity: Severity::Ok,
+            flag_text: None,
+            start_ns: 0,
+            end_ns: 4_000_000,
+            stages: vec![FlowStage {
+                id: StageId(1),
+                kind: StageKind::TlsHandshake,
+                title: "TLCP".to_string(),
+                start_ns: 0,
+                end_ns: 4_000_000,
+                break_event: None,
+                packets: vec![
+                    mk_pkt(1, Direction::Outbound, ch_rec),
+                    mk_pkt(2, Direction::Inbound, sh_rec),
+                    mk_pkt(3, Direction::Outbound, cke_rec),
+                    mk_pkt(4, Direction::Outbound, app_rec),
+                ],
+            }],
+            ai_summary: String::new(),
+        };
+
+        let res = decrypt_flow_tlcp_with_sm2_keys(&flow, &[("*:443".to_string(), &sm2_key)])
+            .expect("should decrypt TLCP flow using SM2 server private key");
+        assert_eq!(res.cipher_name, "ECC_SM4_GCM_SM3");
+        assert_eq!(res.decrypted_count, 1);
+        assert_eq!(res.failed_count, 0);
+        assert_eq!(
+            res.by_packet.get(&PacketId(4)).map(Vec::as_slice),
+            Some(plaintext.as_slice())
+        );
     }
 }

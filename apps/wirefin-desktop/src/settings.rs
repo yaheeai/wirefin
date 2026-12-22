@@ -28,6 +28,45 @@ impl ThemePreference {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sm2KeyBinding {
+    /// Target server endpoint pattern, e.g. `"10.0.0.1:443"`, `"*:443"`, or `"*"`.
+    pub endpoint: String,
+    /// Path to SM2 server encryption private key (PEM / DER / 64-hex).
+    pub key_path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DecryptionSettings {
+    /// Global TLS 1.2 / 1.3 NSS SSLKEYLOGFILE path.
+    pub tls_keylog_path: String,
+    /// When true, TLCP sessions also look up `CLIENT_RANDOM` entries from `tls_keylog_path`.
+    #[serde(default = "default_true")]
+    pub tlcp_share_tls_keylog: bool,
+    /// Optional dedicated TLCP KeyLog path (Tongsuo / GmSSL / SM browsers).
+    pub tlcp_keylog_path: String,
+    /// Server SM2 encryption private keys for static-SM2 TLCP offline decryption (`ECC_SM4_*`).
+    pub tlcp_sm2_keys: Vec<Sm2KeyBinding>,
+}
+
+impl Default for DecryptionSettings {
+    fn default() -> Self {
+        Self {
+            tls_keylog_path: String::new(),
+            tlcp_share_tls_keylog: true,
+            tlcp_keylog_path: String::new(),
+            tlcp_sm2_keys: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppSettings {
@@ -35,6 +74,8 @@ pub struct AppSettings {
     pub language: LanguagePreference,
     #[serde(default)]
     pub update_feed_url: String,
+    #[serde(default)]
+    pub decryption: DecryptionSettings,
 }
 
 impl AppSettings {
@@ -109,6 +150,16 @@ mod tests {
             theme: ThemePreference::Light,
             language: LanguagePreference::EnUs,
             update_feed_url: "https://example.com/wirefin/latest.json".to_string(),
+            decryption: DecryptionSettings {
+                tls_keylog_path: "/tmp/tls.log".to_string(),
+                tlcp_share_tls_keylog: false,
+                tlcp_keylog_path: "/tmp/tlcp.log".to_string(),
+                tlcp_sm2_keys: vec![Sm2KeyBinding {
+                    endpoint: "*:443".to_string(),
+                    key_path: "/tmp/sm2_enc.pem".to_string(),
+                    enabled: true,
+                }],
+            },
         };
         let raw = serde_json::to_string(&s).unwrap();
         let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
@@ -118,6 +169,9 @@ mod tests {
             parsed.update_feed_url,
             "https://example.com/wirefin/latest.json"
         );
+        assert_eq!(parsed.decryption.tls_keylog_path, "/tmp/tls.log");
+        assert!(!parsed.decryption.tlcp_share_tls_keylog);
+        assert_eq!(parsed.decryption.tlcp_sm2_keys.len(), 1);
     }
 
     #[test]
@@ -127,5 +181,7 @@ mod tests {
         assert_eq!(parsed.theme, ThemePreference::Dark);
         assert_eq!(parsed.language, LanguagePreference::ZhCn);
         assert!(parsed.update_feed_url.is_empty());
+        assert!(parsed.decryption.tlcp_share_tls_keylog);
+        assert!(parsed.decryption.tlcp_sm2_keys.is_empty());
     }
 }

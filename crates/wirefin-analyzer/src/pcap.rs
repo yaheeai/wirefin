@@ -7,13 +7,26 @@ use wirefin_core::{CoreError, LinkType, PacketId, ProcessInfo, RawPacket};
 const PCAPNG_BLOCK_SHB: u32 = 0x0A0D_0D0A;
 const PCAPNG_BLOCK_IDB: u32 = 0x0000_0001;
 const PCAPNG_BLOCK_EPB: u32 = 0x0000_0006;
+/// Standard PCAPNG Decryption Secrets Block (DSB).
+const PCAPNG_BLOCK_DSB: u32 = 0x0000_000A;
+/// Standard PCAPNG DSB Secrets Type: TLS Key Log (`"TLSK"`).
+const DSB_SECRETS_TYPE_TLS_KEYLOG: u32 = 0x544C_534B;
 /// Custom Block (do not copy) used by Wirefin to preserve ProcessInfo while staying Wireshark-compatible.
 const PCAPNG_BLOCK_WIREFIN_PROC: u32 = 0x4000_0BAD;
 /// Private Enterprise Number placeholder used to tag Wirefin's custom block payload.
 const WIREFIN_PEN_MAGIC: u32 = 0x5746_494E; // "WFIN"
 
-/// Reads either `.pcap` or `.pcapng` bytes automatically based on the leading magic number.
-pub fn read_capture(bytes: &[u8]) -> Result<Vec<RawPacket>, CoreError> {
+/// Parsed capture payload containing raw packets plus any embedded TLS/TLCP KeyLog secrets
+/// extracted from PCAPNG Decryption Secrets Blocks (`0x0000000A`).
+#[derive(Debug, Clone, Default)]
+pub struct CaptureData {
+    pub packets: Vec<RawPacket>,
+    pub tls_keylog_secrets: Vec<String>,
+}
+
+/// Reads either `.pcap` or `.pcapng` bytes automatically based on the leading magic number,
+/// also extracting any PCAPNG Decryption Secrets Blocks (`TLSK`).
+pub fn read_capture_with_secrets(bytes: &[u8]) -> Result<CaptureData, CoreError> {
     if bytes.len() < 4 {
         return Err(CoreError::TruncatedFrame {
             expected: 4,
@@ -23,12 +36,23 @@ pub fn read_capture(bytes: &[u8]) -> Result<Vec<RawPacket>, CoreError> {
     let magic_be = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     match magic_be {
         0x0A0D_0D0A => read_pcapng(bytes),
-        0xA1B2_C3D4 | 0xA1B2_3C4D => read_pcap(bytes, false, magic_be == 0xA1B2_3C4D),
-        0xD4C3_B2A1 | 0x4D3C_B2A1 => read_pcap(bytes, true, magic_be == 0x4D3C_B2A1),
+        0xA1B2_C3D4 | 0xA1B2_3C4D => Ok(CaptureData {
+            packets: read_pcap(bytes, false, magic_be == 0xA1B2_3C4D)?,
+            tls_keylog_secrets: Vec::new(),
+        }),
+        0xD4C3_B2A1 | 0x4D3C_B2A1 => Ok(CaptureData {
+            packets: read_pcap(bytes, true, magic_be == 0x4D3C_B2A1)?,
+            tls_keylog_secrets: Vec::new(),
+        }),
         _ => Err(CoreError::InvalidPacket(format!(
             "unrecognized capture magic 0x{magic_be:08x}"
         ))),
     }
+}
+
+/// Reads either `.pcap` or `.pcapng` bytes automatically based on the leading magic number.
+pub fn read_capture(bytes: &[u8]) -> Result<Vec<RawPacket>, CoreError> {
+    read_capture_with_secrets(bytes).map(|data| data.packets)
 }
 
 fn read_u16(b: &[u8], off: usize, le: bool) -> Result<u16, CoreError> {
@@ -115,12 +139,13 @@ fn read_pcap(bytes: &[u8], le: bool, nanos: bool) -> Result<Vec<RawPacket>, Core
     Ok(out)
 }
 
-fn read_pcapng(bytes: &[u8]) -> Result<Vec<RawPacket>, CoreError> {
+fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
     let mut pos = 0usize;
     let mut le = true;
     let mut interfaces: Vec<(LinkType, u64)> = Vec::new(); // (link_type, ts_scale_ns)
     let mut pending_proc: Option<ProcessInfo> = None;
     let mut out = Vec::new();
+    let mut tls_keylog_secrets = Vec::new();
     let mut next_id = 1u64;
 
     while pos + 12 <= bytes.len() {
@@ -166,6 +191,19 @@ fn read_pcapng(bytes: &[u8]) -> Result<Vec<RawPacket>, CoreError> {
             PCAPNG_BLOCK_WIREFIN_PROC => {
                 pending_proc = parse_wirefin_proc_block(body);
             }
+            PCAPNG_BLOCK_DSB => {
+                if body.len() >= 8 {
+                    let secrets_type = read_u32(body, 0, le)?;
+                    let secrets_len = read_u32(body, 4, le)? as usize;
+                    if secrets_type == DSB_SECRETS_TYPE_TLS_KEYLOG && 8 + secrets_len <= body.len()
+                    {
+                        let text = String::from_utf8_lossy(&body[8..8 + secrets_len]).into_owned();
+                        if !text.trim().is_empty() {
+                            tls_keylog_secrets.push(text);
+                        }
+                    }
+                }
+            }
             PCAPNG_BLOCK_EPB => {
                 if body.len() < 20 {
                     return Err(CoreError::InvalidPacket("truncated pcapng EPB".to_string()));
@@ -205,7 +243,10 @@ fn read_pcapng(bytes: &[u8]) -> Result<Vec<RawPacket>, CoreError> {
         pos += blen;
     }
 
-    Ok(out)
+    Ok(CaptureData {
+        packets: out,
+        tls_keylog_secrets,
+    })
 }
 
 fn parse_idb_ts_scale(opts: &[u8], le: bool) -> u64 {
@@ -314,6 +355,25 @@ pub fn write_pcapng(packets: &[RawPacket]) -> Vec<u8> {
     }
 
     buf
+}
+
+/// Writes packets into standard `.pcapng` (nanosecond resolution), optionally embedding a
+/// standard Decryption Secrets Block (`TLSK`) for TLS/TLCP keylog material.
+pub fn write_pcapng_with_dsb(packets: &[RawPacket], tls_keylog: Option<&str>) -> Vec<u8> {
+    let mut out = write_pcapng(packets);
+    if let Some(keylog) = tls_keylog
+        && !keylog.trim().is_empty()
+    {
+        let raw = keylog.as_bytes();
+        let mut body = Vec::with_capacity(8 + raw.len() + 4);
+        body.extend_from_slice(&DSB_SECRETS_TYPE_TLS_KEYLOG.to_le_bytes());
+        body.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        body.extend_from_slice(raw);
+        let pad = (4 - (raw.len() % 4)) % 4;
+        body.resize(body.len() + pad, 0);
+        push_block(&mut out, PCAPNG_BLOCK_DSB, &body);
+    }
+    out
 }
 
 fn push_block(out: &mut Vec<u8>, block_type: u32, body: &[u8]) {

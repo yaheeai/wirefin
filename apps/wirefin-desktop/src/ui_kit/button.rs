@@ -59,7 +59,6 @@ pub fn toolbar_pill_btn(
 }
 
 /// Concentric segmented control outer track (`RADIUS_LG` 8px + `SPACE_0_5` 2px padding).
-#[allow(dead_code)]
 pub fn segmented_track(pal: UiPalette) -> Div {
     h_flex()
         .p(tokens::SPACE_0_5)
@@ -72,7 +71,6 @@ pub fn segmented_track(pal: UiPalette) -> Div {
 }
 
 /// Concentric segmented control item (`RADIUS_MD` 6px inside 8px track with 2px inset).
-#[allow(dead_code)]
 pub fn segmented_item(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
