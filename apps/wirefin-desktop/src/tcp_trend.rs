@@ -91,7 +91,9 @@ pub fn compute_tcp_trend(flow: &FlowChain) -> TcpTrendData {
     let mut delta_bars = Vec::with_capacity(bar_count);
     for i in 0..bar_count {
         let start = (i * total_packets) / bar_count;
-        let end = (((i + 1) * total_packets) / bar_count).max(start + 1).min(total_packets);
+        let end = (((i + 1) * total_packets) / bar_count)
+            .max(start + 1)
+            .min(total_packets);
         let slice = &packets[start..end];
         let mut local_max_ns = 0u64;
         let mut has_retrans = false;

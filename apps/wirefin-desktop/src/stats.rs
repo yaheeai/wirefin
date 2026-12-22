@@ -75,7 +75,9 @@ pub fn compute_capture_stats(flows: &[FlowChain]) -> CaptureStats {
         total_packets += flow_pkts;
         total_bytes = total_bytes.saturating_add(flow_bytes);
 
-        let p_entry = proto_map.entry(flow.app_proto.label()).or_insert((0, 0, 0, 0));
+        let p_entry = proto_map
+            .entry(flow.app_proto.label())
+            .or_insert((0, 0, 0, 0));
         p_entry.0 += 1;
         p_entry.1 += flow_pkts;
         p_entry.2 = p_entry.2.saturating_add(flow_bytes);

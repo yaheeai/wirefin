@@ -196,10 +196,7 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
 
 /// Executes a prepared HTTP LLM request via system `curl`, passing headers over stdin
 /// so secret API keys never appear in process arguments.
-pub fn run_http_request(
-    protocol: ApiProtocol,
-    req: &HttpChatRequest,
-) -> Result<String, String> {
+pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<String, String> {
     if let Some(ref env_var) = req.missing_api_key_env {
         return Err(format!("缺少环境变量 {env_var}，请在终端设置后重试"));
     }
@@ -256,9 +253,7 @@ pub fn parse_http_response(protocol: ApiProtocol, body_json: &str) -> Result<Str
     }
 
     let extracted = match protocol {
-        ApiProtocol::OpenAiChatCompletions => {
-            extract_json_string_after_key(trimmed, "\"content\"")
-        }
+        ApiProtocol::OpenAiChatCompletions => extract_json_string_after_key(trimmed, "\"content\""),
         ApiProtocol::OpenAiResponses => extract_json_string_after_key(trimmed, "\"output_text\"")
             .or_else(|| extract_json_string_after_key(trimmed, "\"text\"")),
         ApiProtocol::AnthropicMessages => extract_json_string_after_key(trimmed, "\"text\""),
@@ -407,7 +402,8 @@ mod tests {
 
     #[test]
     fn parses_responses_for_all_four_protocols() {
-        let openai = r#"{"choices":[{"message":{"role":"assistant","content":"TCP RST\nCheck server"}}]}"#;
+        let openai =
+            r#"{"choices":[{"message":{"role":"assistant","content":"TCP RST\nCheck server"}}]}"#;
         assert_eq!(
             parse_http_response(ApiProtocol::OpenAiChatCompletions, openai).expect("openai ok"),
             "TCP RST\nCheck server"

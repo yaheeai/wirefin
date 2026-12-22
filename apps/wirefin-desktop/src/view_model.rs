@@ -107,9 +107,9 @@ pub fn time_mode_label(mode: TimeDisplayMode) -> &'static str {
 /// Short label for the active sort order.
 pub fn sort_order_label(order: SortOrder) -> &'static str {
     match order {
-        SortOrder::Time => "按时间",
-        SortOrder::Severity => "按异常",
-        SortOrder::Group => "按应用",
+        SortOrder::Time => crate::i18n::tr("按时间"),
+        SortOrder::Severity => crate::i18n::tr("按异常"),
+        SortOrder::Group => crate::i18n::tr("按应用"),
     }
 }
 
@@ -207,9 +207,7 @@ fn _cmp_flow_id(a: FlowId, b: FlowId) -> Ordering {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
-    use wirefin_core::{
-        Direction, Endpoint, FlowKey, PacketId, Severity, TransportProto,
-    };
+    use wirefin_core::{Direction, Endpoint, FlowKey, PacketId, Severity, TransportProto};
 
     #[test]
     fn gantt_log_scale_keeps_fast_packets_visible() {
