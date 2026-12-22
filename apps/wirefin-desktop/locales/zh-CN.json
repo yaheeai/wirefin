@@ -10,7 +10,7 @@
   "menu.app.quit": "退出 Wirefin",
   "menu.file.open_pcap": "打开…",
   "menu.capture.clear": "清空当前捕获",
-  "menu.file.start_capture": "开始实时抓包",
+  "menu.file.start_capture": "开始实时抓包…",
   "menu.file.stop_capture": "停止实时抓包",
   "menu.file.interfaces": "网卡与抓包权限…",
   "menu.file.export_flow": "导出当前流 (.pcapng)…",

@@ -36,6 +36,7 @@ description: Wirefin workspace rules covering Git auto-commit with bilingual sum
   - 在 `bind_app_keys` 中，所有挂入应用菜单栏的动作必须先注册带 `cmd-`/`ctrl-` 修饰键的快捷键，再注册单键工作区快捷键（`a`/`t`/`/`），防止 macOS AppKit 拦截输入框内的字母输入。
   - GPUI 自绘菜单与右键菜单悬停高亮统一采用 **Apple 系统蓝底白字**（`pal.primary` 背景 + `pal.primary_fg` 纯白前景，含图标与右侧快捷键同步反白）；危险项采用红底白字。
   - 「文件」菜单仅保留打开与导出操作；清空捕获归入「捕获」菜单。
+  - macOS 原生 `NSMenu` 通过 `validateMenuItem:` 调用 GPUI `is_action_available` 动态判定启用/置灰状态；所有依赖当前上下文状态的菜单动作必须在根视图按条件 `.when(..., |el| el.on_action(...))` 注册，并与 `AppMenuState` 的 `disabled` 保持 100% 一致，确保无意义的菜单项在 macOS 与 Windows/Linux 上均自动置灰。
 - **Capture UX & i18n / 抓包交互与国际化**：
-  - 已绑定有效网卡且抓包权限就绪时，点击开始抓包按钮应直接启动抓包，不再二次弹出选口窗；网卡状态统一展示为 `UP` / `DOWN`。
+  - 首页已明确标注网卡名的按钮（如「开始抓包 (en0)」）及快速网卡行，权限就绪时点击直接启动抓包；顶栏通用菜单「捕获 → 开始实时抓包… (`⌘R`)」未指定端口，停止态点击应弹出网卡与 BPF 选择窗，运行态点击直接停止抓包。网卡状态统一展示为等宽对齐的 `UP` / `DOWN`。
   - 任何词条增改须同时维护 `apps/wirefin-desktop/locales/zh-CN.json` 与 `en-US.json` 的 100% 键一致（确保 `i18n::tests::locale_dictionaries_have_full_key_parity` 通过）。

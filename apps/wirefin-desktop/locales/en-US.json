@@ -10,7 +10,7 @@
   "menu.app.quit": "Quit Wirefin",
   "menu.file.open_pcap": "Open…",
   "menu.capture.clear": "Clear Capture",
-  "menu.file.start_capture": "Start Live Capture",
+  "menu.file.start_capture": "Start Live Capture…",
   "menu.file.stop_capture": "Stop Live Capture",
   "menu.file.interfaces": "Interfaces & Permissions…",
   "menu.file.export_flow": "Export Current Flow (.pcapng)…",

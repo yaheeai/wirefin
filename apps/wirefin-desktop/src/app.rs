@@ -804,11 +804,13 @@ impl WirefinApp {
     }
 
     fn current_menu_state(&self) -> AppMenuState {
+        let has_filtered_flows = !self.flows.is_empty() && !self.compute_visible_flows().0.is_empty();
         AppMenuState {
             lang: self.lang(),
             capture_running: self.capture_running,
             has_flows: !self.flows.is_empty(),
-            has_selected_flow: self.current_flow().is_some(),
+            has_filtered_flows,
+            has_selected_flow: self.current_flow().is_some_and(|f| f.packet_count() > 0),
             has_sslkeylog: self.sslkeylog.is_some() || !self.flow_sslkeylogs.is_empty(),
             ai_open: self.ai_open,
         }
@@ -1330,7 +1332,14 @@ impl WirefinApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.trigger_live_capture_button(cx);
+        if self.capture_running {
+            self.stop_live_capture(cx);
+        } else {
+            self.capture_perm = check_capture_permission();
+            self.capture_ifaces = load_capture_interfaces();
+            self.iface_picker_open = true;
+            cx.notify();
+        }
     }
 
     fn on_open_interface_picker(
@@ -9525,6 +9534,7 @@ impl Render for WirefinApp {
             window.request_animation_frame();
         }
         self.reconcile_selection();
+        let menu_state = self.current_menu_state();
         self.sync_native_menus_if_needed(cx);
 
         let pal = ui_palette(cx.theme().mode.is_dark());
@@ -9619,29 +9629,40 @@ impl Render for WirefinApp {
             .when(self.sslkeylog_open, |this| {
                 this.child(self.render_sslkeylog_modal(cx))
             })
+            // Always-available application & navigation actions
             .on_action(cx.listener(Self::on_toggle_theme))
-            .on_action(cx.listener(Self::on_toggle_ai))
-            .on_action(cx.listener(Self::on_toggle_pin_selected))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_close_overlay))
-            .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_open_capture_file))
-            .on_action(cx.listener(Self::on_close_capture))
-            .on_action(cx.listener(Self::on_export_current_flow))
-            .on_action(cx.listener(Self::on_export_filtered_flows))
             .on_action(cx.listener(Self::on_toggle_live_capture))
             .on_action(cx.listener(Self::on_open_interface_picker))
-            .on_action(cx.listener(Self::on_toggle_all_stages))
-            .on_action(cx.listener(Self::on_cycle_time_mode))
-            .on_action(cx.listener(Self::on_open_follow_stream))
-            .on_action(cx.listener(Self::on_open_expert_info))
-            .on_action(cx.listener(Self::on_open_stats))
-            .on_action(cx.listener(Self::on_open_tcp_trend))
             .on_action(cx.listener(Self::on_open_tls_keylog))
             .on_action(cx.listener(Self::on_open_mcp_settings))
             .on_action(cx.listener(Self::on_open_shortcuts))
             .on_action(cx.listener(Self::on_open_check_update))
             .on_action(cx.listener(Self::on_open_about))
+            // Conditionally registered actions so macOS NSMenu validateMenuItem:
+            // automatically grays out menu items that have no meaning in current state.
+            .when(menu_state.workspace_active(), |el| {
+                el.on_action(cx.listener(Self::on_toggle_ai))
+                    .on_action(cx.listener(Self::on_focus_search))
+                    .on_action(cx.listener(Self::on_close_capture))
+            })
+            .when(menu_state.has_selected_flow, |el| {
+                el.on_action(cx.listener(Self::on_toggle_pin_selected))
+                    .on_action(cx.listener(Self::on_export_current_flow))
+                    .on_action(cx.listener(Self::on_toggle_all_stages))
+                    .on_action(cx.listener(Self::on_open_follow_stream))
+                    .on_action(cx.listener(Self::on_open_tcp_trend))
+            })
+            .when(menu_state.has_filtered_flows, |el| {
+                el.on_action(cx.listener(Self::on_export_filtered_flows))
+            })
+            .when(menu_state.has_flows, |el| {
+                el.on_action(cx.listener(Self::on_cycle_time_mode))
+                    .on_action(cx.listener(Self::on_open_expert_info))
+                    .on_action(cx.listener(Self::on_open_stats))
+            })
     }
 }
 

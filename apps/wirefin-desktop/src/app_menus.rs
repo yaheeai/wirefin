@@ -116,6 +116,7 @@ pub struct AppMenuState {
     pub lang: UiLang,
     pub capture_running: bool,
     pub has_flows: bool,
+    pub has_filtered_flows: bool,
     pub has_selected_flow: bool,
     pub has_sslkeylog: bool,
     pub ai_open: bool,
@@ -127,10 +128,15 @@ impl AppMenuState {
             lang,
             capture_running: false,
             has_flows: false,
+            has_filtered_flows: false,
             has_selected_flow: false,
             has_sslkeylog: false,
             ai_open: false,
         }
+    }
+
+    pub fn workspace_active(self) -> bool {
+        self.has_flows || self.capture_running
     }
 }
 
@@ -143,7 +149,7 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
         MenuItem::action(t("menu.file.export_flow"), ExportCurrentFlow)
             .disabled(!state.has_selected_flow),
         MenuItem::action(t("menu.file.export_filtered"), ExportFilteredFlows)
-            .disabled(!state.has_flows),
+            .disabled(!state.has_filtered_flows),
     ];
 
     if include_non_mac_app_items {
@@ -167,17 +173,20 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
         MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
         MenuItem::separator(),
         MenuItem::action(t("menu.capture.clear"), CloseCapture)
-            .disabled(!state.has_flows && !state.capture_running),
+            .disabled(!state.workspace_active()),
     ]);
 
     let view_menu = Menu::new(t("menu.view")).items([
-        MenuItem::action(t("menu.view.ai_sidebar"), ToggleAi).checked(state.ai_open),
+        MenuItem::action(t("menu.view.ai_sidebar"), ToggleAi)
+            .checked(state.ai_open)
+            .disabled(!state.workspace_active()),
         MenuItem::action(t("menu.view.toggle_theme"), ToggleTheme),
         MenuItem::separator(),
         MenuItem::action(t("menu.view.toggle_stages"), ToggleAllStages)
             .disabled(!state.has_selected_flow),
         MenuItem::action(t("menu.view.cycle_time"), CycleTimeMode).disabled(!state.has_flows),
-        MenuItem::action(t("menu.view.focus_filter"), FocusSearch).disabled(!state.has_flows),
+        MenuItem::action(t("menu.view.focus_filter"), FocusSearch)
+            .disabled(!state.workspace_active()),
     ]);
 
     let tools_menu = Menu::new(t("menu.tools")).items([
@@ -260,5 +269,26 @@ mod tests {
         let menus = build_shared_menus(AppMenuState::initial(UiLang::ZhCn), false);
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
         assert_eq!(names, vec!["文件", "捕获", "视图", "工具", "帮助"]);
+    }
+
+    #[test]
+    fn flow_dependent_menu_items_are_disabled_when_empty() {
+        let menus = build_shared_menus(AppMenuState::initial(UiLang::EnUs), false);
+        // File menu: Open is enabled; both export actions are disabled
+        let file = &menus[0];
+        let mut enabled_flags = Vec::new();
+        for item in &file.items {
+            if let MenuItem::Action { name, disabled, .. } = item {
+                enabled_flags.push((name.as_ref(), *disabled));
+            }
+        }
+        assert_eq!(
+            enabled_flags,
+            vec![
+                ("Open…", false),
+                ("Export Current Flow (.pcapng)…", true),
+                ("Export Filtered Flows (.pcapng)…", true),
+            ]
+        );
     }
 }
