@@ -1,5 +1,5 @@
 ---
-description: Wirefin workspace rules covering Git auto-commit with bilingual summaries, Rust toolchain & release builds, and macOS HIG desktop UI standards.
+description: Wirefin workspace rules covering Git auto-commit with bilingual summaries, Rust toolchain & release builds, macOS HIG desktop UI standards, and ROI-based Neon/Helium delegation.
 ---
 
 # Wirefin Project Rules / Wirefin 项目开发规范
@@ -45,3 +45,20 @@ description: Wirefin workspace rules covering Git auto-commit with bilingual sum
 - **Unified Packet Diagnostics / 报文诊断同源与精简展示**：
   - 中栏 TIMEFLOW 延迟/异常色标、右栏 Packet Inspector 提示与专家信息统一复用 `apps/wirefin-desktop/src/expert_info.rs` 的 `diagnose_packet`（延迟阈值：`<100ms` 正常、`100–500ms` 琥珀警告、`≥500ms` 红色错误）。
   - 详情页顶部诊断条保持固定单行高度 `CONTROL_H_MD (30px)` 与 `.truncate()`，禁止重复下方「Frame 概览」已展示的 `Δt` 和耗时占比文案。
+
+## 4. ROI-Based Model Split: Neon & Helium / 按性价比分工规范（避免 Subagent 冷启动浪费）
+
+手动通过 `invoke_subagent` 启动新 subagent 存在约 25k+ token 的冷启动与重复读文件开销，因此不搞「一刀切全委派」，按实际 ROI 决定执行方式：
+
+- **Neon 直接完成（默认，适用于已读上下文的耦合改动）**：
+  - 所有需求拆解、架构与 UI 设计、根因排查、代码调研与 Diff 审查均由 **Gemini Neon** 完成；若委派只读调研 subagent（如 `research`），指定 `Model: "Gemini Neon (High)"`。
+  - 凡 **Neon 已经将相关文件读入上下文** 的中小型改动（约 1–4 个文件、几百行以内）或针对大文件（如 `apps/wirefin-desktop/src/app.rs`）的强耦合增量修改，由 **Neon 直接落盘编辑**，避免重复读三遍文件和 25k 冷启动税。
+- **委派给 Gemini Helium（适用于高隔离度 / 大体量 / 多轮试错任务）**：
+  - 满足以下任一条件时，Neon 只定接口与验收标准（**不提前把目标细节文件全读进主会话**），通过 `invoke_subagent`（`TypeName: "self"`）委派给 **Gemini Helium** 落地：
+    1. 从零新建独立大模块（如独立协议解析 / 加密算法模块）、大量样板代码或大批量单元测试；
+    2. 跨多文件的批量机械替换或样式迁移；
+    3. 预计需要多轮编译-报错-修复循环、容易撑爆主会话上下文的任务；
+    4. 可并行拆分（fan-out）的多个互不耦合子任务。
+  - 优先选用 `Model: "Gemini Helium (Medium)"`（响应快、不易在大文件编辑上触发流超时）；仅在复杂独立算法或类型体操模块（如密码学模块）上选用 `"Gemini Helium (High)"`。
+- **Verification & Commit / 验收与提交**：
+  - 委派给 Helium 的任务由 Helium 顺带跑完测试并回报摘要，最终由主 Agent（Neon）复核关键 Diff、确认 `cargo test --workspace` 与 `--release` 编译通过后执行双语自动提交。
