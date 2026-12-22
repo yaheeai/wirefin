@@ -234,28 +234,23 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
     if latency_level != LatencyLevel::Normal {
         let ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
         let wait_ctx = match pkt.direction {
-            Direction::Inbound => crate::tr_fmt!("等待远端响应", "waiting for remote response"),
-            Direction::Outbound => crate::tr_fmt!("本机发送间隔", "client send interval"),
-            _ => crate::tr_fmt!("包间隔耗时", "inter-packet gap"),
+            Direction::Inbound => crate::tr_fmt!("等待远端响应", "waiting for response"),
+            Direction::Outbound => crate::tr_fmt!("客户端发送间隔", "client send gap"),
+            _ => crate::tr_fmt!("包间隔耗时", "packet gap"),
         };
-        let detail = match latency_share_pct(pkt.delta_prev_ns, flow_duration_ns) {
-            Some(pct) if pct > 0 => crate::tr_fmt!(
-                "Δt +{ms:.1}ms · {wait_ctx}（占本会话 {pct}%）",
-                "Δt +{ms:.1}ms · {wait_ctx} ({pct}% of flow)"
-            ),
-            _ => format!("Δt +{ms:.1}ms · {wait_ctx}"),
-        };
+        let detail = format!("{wait_ctx} · +{ms:.1}ms");
         let (severity, title) = match latency_level {
             LatencyLevel::Severe => (
                 ExpertSeverity::Error,
-                crate::tr_fmt!("高延迟卡顿 (≥500ms)", "Severe Latency (≥500ms)"),
+                crate::tr_fmt!("高延迟卡顿", "Severe Latency"),
             ),
             LatencyLevel::Elevated => (
                 ExpertSeverity::Warning,
-                crate::tr_fmt!("延迟偏高 (≥100ms)", "Elevated Latency (≥100ms)"),
+                crate::tr_fmt!("延迟偏高", "Elevated Latency"),
             ),
             LatencyLevel::Normal => unreachable!(),
         };
+        let _ = flow_duration_ns;
         findings.push(PacketFinding {
             severity,
             category: ExpertCategory::HighLatency,

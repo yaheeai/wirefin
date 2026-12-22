@@ -83,6 +83,10 @@ pub fn modal_card_auto(id: impl Into<ElementId>, tier: ModalTier, pal: UiPalette
 }
 
 /// Standardized `48px` modal header bar (`FONT_TITLE` 16px Semibold, `bg_shell`, bottom border).
+///
+/// GPUI's `overflow_hidden()` clips to a rectangular mask rather than the parent's
+/// corner radii, so full-bleed tinted children must explicitly apply
+/// `RADIUS_MODAL_INNER` (`RADIUS_MODAL - 1px` border) to keep outer corners smooth.
 pub fn modal_header_bar(pal: UiPalette) -> Div {
     h_flex()
         .h(tokens::MODAL_HEADER_H)
@@ -91,6 +95,7 @@ pub fn modal_header_bar(pal: UiPalette) -> Div {
         .justify_between()
         .items_center()
         .gap(tokens::SPACE_3)
+        .rounded_t(tokens::RADIUS_MODAL_INNER)
         .border_b_1()
         .border_color(pal.border)
         .bg(pal.shell)
@@ -133,6 +138,7 @@ pub fn modal_footer_bar(pal: UiPalette) -> Div {
         .justify_between()
         .items_center()
         .gap(tokens::SPACE_2)
+        .rounded_b(tokens::RADIUS_MODAL_INNER)
         .border_t_1()
         .border_color(pal.border)
         .bg(pal.shell)

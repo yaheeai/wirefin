@@ -2196,6 +2196,7 @@ impl WirefinApp {
                                                     .h_full()
                                                     .p(px(6.))
                                                     .gap(px(4.))
+                                                    .rounded_l(tokens::RADIUS_SM)
                                                     .bg(dark_pal.workspace)
                                                     .child(
                                                         div()
@@ -2218,6 +2219,7 @@ impl WirefinApp {
                                                     .h_full()
                                                     .p(px(6.))
                                                     .gap(px(4.))
+                                                    .rounded_r(tokens::RADIUS_SM)
                                                     .bg(light_pal.workspace)
                                                     .child(
                                                         div()
@@ -2291,6 +2293,7 @@ impl WirefinApp {
                                                     .h_full()
                                                     .p(px(6.))
                                                     .gap(px(4.))
+                                                    .rounded_l(tokens::RADIUS_SM)
                                                     .bg(dark_pal.shell)
                                                     .border_r_1()
                                                     .border_color(dark_pal.border)
@@ -2322,6 +2325,7 @@ impl WirefinApp {
                                                     .h_full()
                                                     .p(px(6.))
                                                     .gap(px(5.))
+                                                    .rounded_r(tokens::RADIUS_SM)
                                                     .bg(dark_pal.workspace)
                                                     .child(
                                                         div()
@@ -2402,6 +2406,7 @@ impl WirefinApp {
                                                     .h_full()
                                                     .p(px(6.))
                                                     .gap(px(4.))
+                                                    .rounded_l(tokens::RADIUS_SM)
                                                     .bg(light_pal.shell)
                                                     .border_r_1()
                                                     .border_color(light_pal.border)
@@ -2433,6 +2438,7 @@ impl WirefinApp {
                                                     .h_full()
                                                     .p(px(6.))
                                                     .gap(px(5.))
+                                                    .rounded_r(tokens::RADIUS_SM)
                                                     .bg(light_pal.workspace)
                                                     .child(
                                                         div()
@@ -4526,8 +4532,8 @@ impl WirefinApp {
             };
             tree = tree.child(
                 h_flex()
+                    .h(tokens::CONTROL_H_MD)
                     .px(tokens::SPACE_3)
-                    .py(tokens::SPACE_1_5)
                     .gap(tokens::SPACE_2)
                     .items_center()
                     .rounded(tokens::RADIUS_MD)
@@ -4547,6 +4553,7 @@ impl WirefinApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .truncate()
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_COMPACT)
                             .text_color(a_fg)
@@ -4833,6 +4840,8 @@ impl WirefinApp {
                         .px_2()
                         .py_1()
                         .justify_between()
+                        .when(open, |el| el.rounded_t(tokens::RADIUS_SM))
+                        .when(!open, |el| el.rounded(tokens::RADIUS_SM))
                         .bg(hdr_bg)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _window, cx| {
@@ -6338,6 +6347,7 @@ impl WirefinApp {
                                 .gap_3()
                                 .items_center()
                                 .justify_between()
+                                .when(pi == 0, |el| el.rounded_t(tokens::RADIUS_MD))
                                 .border_b_1()
                                 .border_color(border)
                                 .bg(if is_sel { active_bg } else { card_bg })
@@ -7539,6 +7549,7 @@ impl WirefinApp {
                                     .h_full()
                                     .p(tokens::SPACE_3)
                                     .gap(tokens::SPACE_1)
+                                    .rounded_bl(tokens::RADIUS_MODAL_INNER)
                                     .border_r_1()
                                     .border_color(pal.border)
                                     .bg(pal.shell)

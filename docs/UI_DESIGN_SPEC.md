@@ -149,7 +149,7 @@ $$R_{\text{inner}} = \max(R_{\text{outer}} - P_{\text{inset}},\ 3\text{px})$$
 | 浮动菜单 / Popover (`10px`) | `4px` | 菜单选中项 (`6px`) | $10 - 4 = 6$（完全同心） |
 | 分段控制器外框 (`8px`) | `2px` | 分段选中项 (`6px`) | $8 - 2 = 6$（完全同心） |
 | 内容卡片 (`8px`) | `12px` | 卡片内按钮/输入框 (`6px`) | 视觉舒适收敛 |
-| Modal 容器 (`12px`) | `0px`（靠 `overflow_hidden()` 裁剪） | 顶栏 / 侧栏不单独设置圆角 | 消除子元素手动 `rounded_t / rounded_bl` 接缝锯齿 |
+| Modal 容器 (`12px` + `1px` 边框) | `0px`（GPUI `overflow_hidden()` 仅做矩形裁剪，不按圆角裁切子背景） | 贴边着色子区块（Header / Footer / Settings 左栏）显式设置 `RADIUS_MODAL_INNER (11px)` 对应方向内倒角 | 彻底消除顶角/底角露出的方形白边，与外边框严丝合缝 |
 | Modal 容器 (`12px`) | `16px` | 内部内容卡片 (`8px`) | 层次清晰 |
 
 ---

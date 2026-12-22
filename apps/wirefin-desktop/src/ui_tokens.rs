@@ -37,6 +37,7 @@ pub mod tokens {
     pub const RADIUS_MD: Pixels = px(6.);
     pub const RADIUS_LG: Pixels = px(8.);
     pub const RADIUS_POPOVER: Pixels = px(10.);
+    pub const RADIUS_MODAL_INNER: Pixels = px(11.);
     pub const RADIUS_MODAL: Pixels = px(12.);
 
     // Legacy semantic aliases mapped to the strict concentric tokens
@@ -348,7 +349,8 @@ mod tests {
         assert!(tokens::RADIUS_SM < tokens::RADIUS_MD);
         assert!(tokens::RADIUS_MD < tokens::RADIUS_LG);
         assert!(tokens::RADIUS_LG < tokens::RADIUS_POPOVER);
-        assert!(tokens::RADIUS_POPOVER < tokens::RADIUS_MODAL);
+        assert!(tokens::RADIUS_POPOVER < tokens::RADIUS_MODAL_INNER);
+        assert_eq!(tokens::RADIUS_MODAL - px(1.), tokens::RADIUS_MODAL_INNER);
     }
 
     #[test]
