@@ -20,9 +20,9 @@ use gpui_kit::{
     point, px,
 };
 use wirefin_ai::{
-    AiContextScope, AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
-    ProviderPreset, SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
-    load_settings, run_cli_agent, run_http_request, save_settings,
+    AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig, ProviderPreset,
+    SecretRedactor, build_flow_digest, build_http_request, default_settings_path, load_settings,
+    run_cli_agent, run_http_request, save_settings,
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
 use wirefin_capture::{
@@ -254,7 +254,6 @@ pub(crate) struct WirefinApp {
     toggled_layers: BTreeSet<LayerLevel>,
     selection: SelectionState,
     ai_open: bool,
-    ai_scope: AiContextScope,
     ai_settings: AiSettings,
     ai_prompt_input: Entity<TextareaState>,
     ai_attachments: Vec<AiAttachment>,
@@ -355,6 +354,10 @@ impl WirefinApp {
                 .auto_grow(4, 8)
                 .placeholder(i18n::t(initial_lang_for_ai, "ai.composer.placeholder"))
         });
+        cx.observe(&ai_prompt_input, |_this, _, cx| {
+            cx.notify();
+        })
+        .detach();
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）")));
         let bpf_filter_input = cx.new(|cx| {
@@ -461,7 +464,6 @@ impl WirefinApp {
             toggled_layers: BTreeSet::new(),
             selection,
             ai_open: false,
-            ai_scope: AiContextScope::Current,
             ai_settings: load_initial_ai_settings(),
             ai_prompt_input,
             ai_attachments: Vec::new(),
@@ -1143,68 +1145,66 @@ impl WirefinApp {
         out
     }
 
-    /// Assembles the redacted context sent to AI, prioritizing dragged/attached items and
-    /// `#<id>` flow mentions in `question`, falling back to `self.ai_scope` when empty.
+    /// Resolves `#<num>` references in `question` to existing flows (or packet frames if no flow
+    /// carries that ID), excluding items already manually attached in `self.ai_attachments`.
+    fn resolve_mentioned_attachments(&self, question: &str) -> Vec<AiAttachment> {
+        let mut out = Vec::new();
+        for fid in extract_mentioned_flow_ids(question) {
+            if self.flows.iter().any(|f| f.id == fid) {
+                let att = AiAttachment::Flow(fid);
+                if !self.ai_attachments.contains(&att) && !out.contains(&att) {
+                    out.push(att);
+                }
+            } else if let Some((flow_id, packet_id)) = self.flows.iter().find_map(|f| {
+                f.stages
+                    .iter()
+                    .flat_map(|s| s.packets.iter())
+                    .find(|p| p.frame_no == fid.0)
+                    .map(|p| (f.id, p.id))
+            }) {
+                let att = AiAttachment::Packet { flow_id, packet_id };
+                if !self.ai_attachments.contains(&att) && !out.contains(&att) {
+                    out.push(att);
+                }
+            }
+        }
+        out
+    }
+
+    /// Assembles the redacted context sent to AI strictly from user-selected attachments
+    /// (`self.ai_attachments`) and explicit `#<id>` mentions in `question`.
+    /// Never implicitly attaches flows by default.
     fn build_ai_context_digest(&self, question: &str) -> String {
+        let mentioned = self.resolve_mentioned_attachments(question);
+        if self.ai_attachments.is_empty() && mentioned.is_empty() {
+            return String::new();
+        }
         let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
-        let mentioned = extract_mentioned_flow_ids(question);
+        let mut parts: Vec<String> = Vec::new();
+        let mut included_flows: BTreeSet<FlowId> = BTreeSet::new();
+        let mut included_packets: BTreeSet<(FlowId, PacketId)> = BTreeSet::new();
 
-        if !self.ai_attachments.is_empty() || !mentioned.is_empty() {
-            let mut parts: Vec<String> = Vec::new();
-            let mut included_flows: BTreeSet<FlowId> = BTreeSet::new();
-
-            for att in &self.ai_attachments {
-                match *att {
-                    AiAttachment::Flow(fid) => {
-                        if included_flows.insert(fid)
-                            && let Some(flow) = self.flows.iter().find(|f| f.id == fid)
-                        {
-                            parts.push(build_flow_digest(flow, &redactor));
-                        }
+        for att in self.ai_attachments.iter().copied().chain(mentioned) {
+            match att {
+                AiAttachment::Flow(fid) => {
+                    if included_flows.insert(fid)
+                        && let Some(flow) = self.flows.iter().find(|f| f.id == fid)
+                    {
+                        parts.push(build_flow_digest(flow, &redactor));
                     }
-                    AiAttachment::Packet { flow_id, packet_id } => {
-                        if let Some(flow) = self.flows.iter().find(|f| f.id == flow_id)
-                            && let Some(pkt) = flow.find_packet(packet_id)
-                        {
-                            parts.push(self.build_packet_digest(flow, pkt, &redactor));
-                        }
+                }
+                AiAttachment::Packet { flow_id, packet_id } => {
+                    if included_packets.insert((flow_id, packet_id))
+                        && let Some(flow) = self.flows.iter().find(|f| f.id == flow_id)
+                        && let Some(pkt) = flow.find_packet(packet_id)
+                    {
+                        parts.push(self.build_packet_digest(flow, pkt, &redactor));
                     }
                 }
             }
-
-            for fid in mentioned {
-                if included_flows.insert(fid)
-                    && let Some(flow) = self.flows.iter().find(|f| f.id == fid)
-                {
-                    parts.push(build_flow_digest(flow, &redactor));
-                }
-            }
-
-            if !parts.is_empty() {
-                return parts.join("\n");
-            }
         }
 
-        match self.ai_scope {
-            AiContextScope::Current => self
-                .current_flow()
-                .map(|f| build_flow_digest(f, &redactor))
-                .unwrap_or_default(),
-            AiContextScope::Attached => self
-                .flows
-                .iter()
-                .filter(|f| self.pinned_flows.contains(&f.id))
-                .map(|f| build_flow_digest(f, &redactor))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            AiContextScope::AllFlows => self
-                .flows
-                .iter()
-                .take(12)
-                .map(|f| build_flow_digest(f, &redactor))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
+        parts.join("\n")
     }
 
     fn send_ai_question(&mut self, question: String, digest_text: String, cx: &mut Context<Self>) {
@@ -1231,9 +1231,17 @@ impl WirefinApp {
             text: q.clone(),
         });
 
-        let system_prompt =
-            "你是 Wirefin 网络排障助手。仅依据提供的脱敏会话摘要给出简洁、可执行的根因与排查步骤。";
-        let user_prompt = format!("问题：{q}\n\n脱敏会话摘要：\n{digest_text}");
+        let (system_prompt, user_prompt) = if digest_text.trim().is_empty() {
+            (
+                "你是 Wirefin 网络排障助手。当前未附加抓包会话摘要，请基于网络协议与排障经验简洁解答；若需针对具体流量诊断，可提示用户拖入会话/报文或输入 #流ID。",
+                q.clone(),
+            )
+        } else {
+            (
+                "你是 Wirefin 网络排障助手。仅依据提供的脱敏会话摘要给出简洁、可执行的根因与排查步骤。",
+                format!("问题：{q}\n\n脱敏会话摘要：\n{digest_text}"),
+            )
+        };
         let slot = Arc::clone(&self.ai_pending);
 
         if self.ai_use_cli {
@@ -6360,62 +6368,19 @@ impl WirefinApp {
                 .unwrap_or_else(|| crate::i18n::tr("未设模型").to_string())
         };
 
-        let auto_target_label = match self.ai_scope {
-            AiContextScope::Current => self
-                .current_flow()
-                .map(|f| format!("#{} {}", f.id.0, f.service_name))
-                .unwrap_or_else(|| crate::i18n::tr("未选中会话").to_string()),
-            AiContextScope::Attached => {
-                crate::tr_fmt!("置顶 {} 条会话", "{} pinned", self.pinned_flows.len())
-            }
-            AiContextScope::AllFlows => {
-                crate::tr_fmt!("全部 {} 条会话", "All {}", self.flows.len().min(12))
-            }
-        };
+        let current_prompt = self.ai_prompt_input.read(cx).value().to_string();
+        let live_mentions = self.resolve_mentioned_attachments(&current_prompt);
+        let has_context_chips = !self.ai_attachments.is_empty() || !live_mentions.is_empty();
 
         let digest_preview = if self.ai_digest_expanded {
-            let current_prompt = self.ai_prompt_input.read(cx).value().to_string();
             let d = self.build_ai_context_digest(&current_prompt);
             if d.is_empty() {
-                crate::i18n::tr("暂无会话上下文，请拖入左侧会话或中间请求报文。").to_string()
+                self.t("ai.digest.empty").to_string()
             } else {
                 d
             }
         } else {
             String::new()
-        };
-
-        let scope_chip = |id: &'static str,
-                          label: &'static str,
-                          scope: AiContextScope,
-                          active: bool,
-                          cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .h(tokens::CONTROL_H_XS)
-                .px(tokens::SPACE_1_5)
-                .flex()
-                .items_center()
-                .rounded(tokens::RADIUS_SM)
-                .bg(if active {
-                    pal.surface_selected
-                } else {
-                    pal.transparent
-                })
-                .cursor_pointer()
-                .text_size(tokens::FONT_CAPTION)
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active { pal.fg } else { pal.muted })
-                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.ai_scope = scope;
-                    cx.notify();
-                }))
-                .child(label)
         };
 
         let quick_prompts: [(&'static str, IconName, &'static str, &'static str); 4] = [
@@ -6462,9 +6427,29 @@ impl WirefinApp {
                 .bg(pal.surface)
                 .cursor_pointer()
                 .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    let digest = this.build_ai_context_digest(prompt_text);
-                    this.send_ai_question(prompt_text.to_string(), digest, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let typed = this.ai_prompt_input.read(cx).value().to_string();
+                    let digest = this.build_ai_context_digest(&typed);
+                    if digest.is_empty() {
+                        this.ai_messages.push(AiChatMessage {
+                            role: AiChatRole::Assistant,
+                            meta: "Wirefin".to_string(),
+                            text: this.t("ai.hint.no_context").to_string(),
+                        });
+                        let handle = this.ai_prompt_input.read(cx).focus_handle(cx);
+                        handle.focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    let q = if typed.trim().is_empty() {
+                        prompt_text.to_string()
+                    } else {
+                        this.ai_prompt_input.update(cx, |inp, cx| {
+                            inp.set_value("", window, cx);
+                        });
+                        format!("{} {}", typed.trim(), prompt_text)
+                    };
+                    this.send_ai_question(q, digest, cx);
                 }))
                 .child(wf_icon_colored(icon, tokens::ICON_SM, pal.violet))
                 .child(
@@ -6718,79 +6703,111 @@ impl WirefinApp {
             );
         }
 
-        // Attached context chips row (inside top of unified composer card)
+        // Attached & #ID-mentioned context chips row (shown ONLY when user explicitly selects or mentions flows/packets)
         let mut context_strip = h_flex()
             .w_full()
             .flex_wrap()
             .items_center()
             .gap(tokens::SPACE_1_5);
 
-        if !self.ai_attachments.is_empty() {
-            for (ai_idx, att) in self.ai_attachments.iter().copied().enumerate() {
-                let (dot_c, chip_bg, chip_bd, label_text) = match att {
-                    AiAttachment::Flow(fid) => {
-                        let name = self
-                            .flows
-                            .iter()
-                            .find(|f| f.id == fid)
-                            .map(|f| format!("#{} {}", f.id.0, f.service_name))
-                            .unwrap_or_else(|| format!("Flow #{}", fid.0));
-                        (pal.primary, pal.primary_bg, pal.primary_bd, name)
-                    }
-                    AiAttachment::Packet { flow_id, packet_id } => {
-                        let name = self
-                            .flows
-                            .iter()
-                            .find(|f| f.id == flow_id)
-                            .and_then(|f| f.find_packet(packet_id))
-                            .map(|p| format!("Frame #{} · {}", p.frame_no, p.summary))
-                            .unwrap_or_else(|| format!("Pkt #{}", packet_id.0));
-                        (pal.violet, pal.violet_bg, pal.violet_bd, name)
-                    }
-                };
-                context_strip = context_strip.child(
-                    h_flex()
-                        .h(tokens::CONTROL_H_XS)
-                        .max_w(px(210.))
-                        .pl(tokens::SPACE_2)
-                        .pr(tokens::SPACE_1)
-                        .gap(tokens::SPACE_1)
-                        .items_center()
-                        .rounded(tokens::RADIUS_SM)
-                        .border_1()
-                        .border_color(chip_bd)
-                        .bg(chip_bg)
-                        .child(status_dot(dot_c))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_CAPTION)
-                                .text_color(pal.fg)
-                                .child(SharedString::from(label_text)),
-                        )
-                        .child(
-                            div()
-                                .id(("ai-att-rm", ai_idx))
-                                .w(px(16.))
-                                .h(px(16.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(tokens::RADIUS_XS)
-                                .cursor_pointer()
-                                .text_color(pal.muted)
-                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.remove_ai_attachment(att, cx);
-                                }))
-                                .child(wf_icon(IconName::Close, tokens::ICON_XS)),
-                        ),
-                );
+        let attachment_meta = |att: AiAttachment| -> (Hsla, Hsla, Hsla, String) {
+            match att {
+                AiAttachment::Flow(fid) => {
+                    let name = self
+                        .flows
+                        .iter()
+                        .find(|f| f.id == fid)
+                        .map(|f| format!("#{} {}", f.id.0, f.service_name))
+                        .unwrap_or_else(|| format!("Flow #{}", fid.0));
+                    (pal.primary, pal.primary_bg, pal.primary_bd, name)
+                }
+                AiAttachment::Packet { flow_id, packet_id } => {
+                    let name = self
+                        .flows
+                        .iter()
+                        .find(|f| f.id == flow_id)
+                        .and_then(|f| f.find_packet(packet_id))
+                        .map(|p| format!("Frame #{} · {}", p.frame_no, p.summary))
+                        .unwrap_or_else(|| format!("Pkt #{}", packet_id.0));
+                    (pal.violet, pal.violet_bg, pal.violet_bd, name)
+                }
             }
+        };
+
+        for (ai_idx, att) in self.ai_attachments.iter().copied().enumerate() {
+            let (dot_c, chip_bg, chip_bd, label_text) = attachment_meta(att);
+            context_strip = context_strip.child(
+                h_flex()
+                    .h(tokens::CONTROL_H_XS)
+                    .max_w(px(210.))
+                    .pl(tokens::SPACE_2)
+                    .pr(tokens::SPACE_1)
+                    .gap(tokens::SPACE_1)
+                    .items_center()
+                    .rounded(tokens::RADIUS_SM)
+                    .border_1()
+                    .border_color(chip_bd)
+                    .bg(chip_bg)
+                    .child(status_dot(dot_c))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.fg)
+                            .child(SharedString::from(label_text)),
+                    )
+                    .child(
+                        div()
+                            .id(("ai-att-rm", ai_idx))
+                            .w(px(16.))
+                            .h(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(tokens::RADIUS_XS)
+                            .cursor_pointer()
+                            .text_color(pal.muted)
+                            .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.remove_ai_attachment(att, cx);
+                            }))
+                            .child(wf_icon(IconName::Close, tokens::ICON_XS)),
+                    ),
+            );
+        }
+
+        for att in live_mentions {
+            let (accent_c, chip_bg, chip_bd, label_text) = attachment_meta(att);
+            context_strip = context_strip.child(
+                h_flex()
+                    .h(tokens::CONTROL_H_XS)
+                    .max_w(px(210.))
+                    .px(tokens::SPACE_2)
+                    .gap(tokens::SPACE_1)
+                    .items_center()
+                    .rounded(tokens::RADIUS_SM)
+                    .border_1()
+                    .border_color(chip_bd)
+                    .bg(chip_bg)
+                    .child(wf_icon_colored(IconName::Hash, tokens::ICON_XS, accent_c))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.fg)
+                            .child(SharedString::from(label_text)),
+                    ),
+            );
+        }
+
+        if !self.ai_attachments.is_empty() {
             context_strip = context_strip.child(
                 div()
                     .id("ai-att-clear-all")
@@ -6809,60 +6826,6 @@ impl WirefinApp {
                     }))
                     .child(self.t("ai.composer.clear_attachments")),
             );
-        } else {
-            context_strip = context_strip
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h(tokens::CONTROL_H_XS)
-                        .px(tokens::SPACE_1_5)
-                        .gap(tokens::SPACE_1_5)
-                        .items_center()
-                        .rounded(tokens::RADIUS_SM)
-                        .bg(pal.shell)
-                        .child(status_dot(if self.current_flow().is_some() {
-                            pal.brand
-                        } else {
-                            pal.muted
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_CAPTION)
-                                .text_color(pal.fg)
-                                .child(SharedString::from(auto_target_label)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap(tokens::SPACE_0_5)
-                        .child(scope_chip(
-                            "ai-scope-cur",
-                            crate::i18n::tr("当前"),
-                            AiContextScope::Current,
-                            self.ai_scope == AiContextScope::Current,
-                            cx,
-                        ))
-                        .child(scope_chip(
-                            "ai-scope-att",
-                            crate::i18n::tr("置顶"),
-                            AiContextScope::Attached,
-                            self.ai_scope == AiContextScope::Attached,
-                            cx,
-                        ))
-                        .child(scope_chip(
-                            "ai-scope-all",
-                            crate::i18n::tr("全部"),
-                            AiContextScope::AllFlows,
-                            self.ai_scope == AiContextScope::AllFlows,
-                            cx,
-                        )),
-                );
         }
 
         let redact_active = self.ai_settings.redaction_enabled;
@@ -6993,7 +6956,7 @@ impl WirefinApp {
                             .drag_over::<AiDragPayload>(move |s, _, _, _| {
                                 s.border_color(pal.primary).bg(pal.primary_bg)
                             })
-                            .child(context_strip)
+                            .when(has_context_chips, |el| el.child(context_strip))
                             .child(
                                 div()
                                     .w_full()

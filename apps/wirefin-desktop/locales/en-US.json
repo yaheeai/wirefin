@@ -165,5 +165,7 @@
   "ai.composer.placeholder": "Ask a troubleshooting question, paste #FlowID, or drag flows/packets here…",
   "ai.composer.drop_hint": "Drop to attach to AI context",
   "ai.composer.drag_tip": "Drag flow or packet",
-  "ai.composer.clear_attachments": "Clear"
+  "ai.composer.clear_attachments": "Clear",
+  "ai.digest.empty": "No flows or packets attached. Drag flows/packets here, add via context menu, or type #ID in the prompt.",
+  "ai.hint.no_context": "AI does not attach flows by default. Drag a flow or packet here, right-click a flow to add it to AI context, or type #ID (e.g. #9) in the input first."
 }
