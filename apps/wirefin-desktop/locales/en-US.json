@@ -116,5 +116,26 @@
   "lang.status.auto_en": "Language set to follow system (active: English)",
   "lang.status.zh": "界面语言已切换为简体中文",
   "lang.status.en": "Interface language switched to English (en-US)",
-  "lang.open_source_note": "Open-source ready: to add a language, copy apps/wirefin-desktop/locales/en-US.json, translate, and submit a PR. Missing keys automatically fall back to English."
+  "lang.open_source_note": "Open-source ready: to add a language, copy apps/wirefin-desktop/locales/en-US.json, translate, and submit a PR. Missing keys automatically fall back to English.",
+
+  "update.btn_available": "Update",
+  "update.btn_downloading": "Downloading",
+  "update.btn_restart": "Restart",
+  "update.btn_retry": "Retry",
+  "update.modal.title": "Software Update",
+  "update.modal.whats_new": "What's New",
+  "update.modal.ready_to_download": "A new version is available. Click below to download.",
+  "update.modal.downloading": "Downloading update…",
+  "update.modal.downloaded": "Download complete. Restart to install the update.",
+  "update.modal.sha_verified": "SHA-256 verified",
+  "update.modal.download_now": "Download Now",
+  "update.modal.retry_download": "Retry Download",
+  "update.modal.cancel_download": "Cancel Download",
+  "update.modal.restart_install": "Restart & Install",
+  "update.modal.bg_hint": "Download continues in the background if closed",
+  "update.settings.feed_label": "Update Feed URL (JSON Manifest or GitHub/Gitea Releases API)",
+  "update.settings.feed_placeholder": "https://example.com/wirefin/latest.json",
+  "update.settings.check_now": "Check for Updates",
+  "update.settings.open_dialog": "Open Update Dialog",
+  "update.settings.preview_update": "Preview Update"
 }

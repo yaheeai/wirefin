@@ -33,6 +33,8 @@ impl ThemePreference {
 pub struct AppSettings {
     pub theme: ThemePreference,
     pub language: LanguagePreference,
+    #[serde(default)]
+    pub update_feed_url: String,
 }
 
 impl AppSettings {
@@ -106,10 +108,24 @@ mod tests {
         let s = AppSettings {
             theme: ThemePreference::Light,
             language: LanguagePreference::EnUs,
+            update_feed_url: "https://example.com/wirefin/latest.json".to_string(),
         };
         let raw = serde_json::to_string(&s).unwrap();
         let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.theme, ThemePreference::Light);
         assert_eq!(parsed.language, LanguagePreference::EnUs);
+        assert_eq!(
+            parsed.update_feed_url,
+            "https://example.com/wirefin/latest.json"
+        );
+    }
+
+    #[test]
+    fn old_settings_json_without_update_feed_url_deserializes() {
+        let raw = r#"{"theme":"dark","language":"zh-cn"}"#;
+        let parsed: AppSettings = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.theme, ThemePreference::Dark);
+        assert_eq!(parsed.language, LanguagePreference::ZhCn);
+        assert!(parsed.update_feed_url.is_empty());
     }
 }

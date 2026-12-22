@@ -10,6 +10,7 @@ mod tcp_trend;
 mod tls_decrypt;
 mod ui_kit;
 mod ui_tokens;
+mod updater;
 mod view_model;
 
 use app::WirefinApp;

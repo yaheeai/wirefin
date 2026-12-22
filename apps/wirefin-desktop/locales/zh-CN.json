@@ -116,5 +116,26 @@
   "lang.status.auto_en": "Language set to follow system (active: English)",
   "lang.status.zh": "界面语言已切换为简体中文",
   "lang.status.en": "Interface language switched to English (en-US)",
-  "lang.open_source_note": "面向 GitHub 开源：新增语言只需复制 apps/wirefin-desktop/locales/en-US.json 翻译并提交 PR，缺失词条将自动回退至 English。"
+  "lang.open_source_note": "面向 GitHub 开源：新增语言只需复制 apps/wirefin-desktop/locales/en-US.json 翻译并提交 PR，缺失词条将自动回退至 English。",
+
+  "update.btn_available": "更新",
+  "update.btn_downloading": "下载中",
+  "update.btn_restart": "重启安装",
+  "update.btn_retry": "重试更新",
+  "update.modal.title": "软件更新",
+  "update.modal.whats_new": "更新内容",
+  "update.modal.ready_to_download": "检测到新版本，点击下方按钮开始下载",
+  "update.modal.downloading": "正在下载更新包…",
+  "update.modal.downloaded": "下载完成，重启应用即可安装更新",
+  "update.modal.sha_verified": "SHA-256 已校验",
+  "update.modal.download_now": "立即下载",
+  "update.modal.retry_download": "重新下载",
+  "update.modal.cancel_download": "取消下载",
+  "update.modal.restart_install": "重启安装",
+  "update.modal.bg_hint": "关闭窗口后仍可在后台继续下载",
+  "update.settings.feed_label": "更新源地址（JSON Manifest 或 GitHub/Gitea Releases API）",
+  "update.settings.feed_placeholder": "https://example.com/wirefin/latest.json",
+  "update.settings.check_now": "检查更新",
+  "update.settings.open_dialog": "打开更新弹窗",
+  "update.settings.preview_update": "模拟新版本"
 }

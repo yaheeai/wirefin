@@ -10,8 +10,8 @@ use gpui_kit::component::input::{Input, InputState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, ThemeMode, TitleBar, h_flex, h_resizable, resizable_panel,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Sizable as _, ThemeMode, TitleBar, h_flex, h_resizable,
+    resizable_panel, v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -60,13 +60,17 @@ use crate::ui_kit::menu::{
     menu_panel, menu_separator,
 };
 use crate::ui_kit::modal::{
-    ModalTier, modal_card, modal_card_auto, modal_close_btn, modal_header_bar, modal_overlay,
-    modal_title,
+    ModalTier, modal_card, modal_card_auto, modal_close_btn, modal_footer_bar, modal_header_bar,
+    modal_overlay, modal_title,
 };
 use crate::ui_kit::panel::pane_header;
 use crate::ui_kit::platform_shortcut;
 use crate::ui_tokens::{
     apply_wirefin_theme, layer_badge_colors, proto_badge_colors, tokens, ui_palette,
+};
+use crate::updater::{
+    UpdatePhase, UpdateReleaseInfo, check_for_update_blocking, demo_release_info,
+    download_update_blocking, effective_feed_url, install_and_restart,
 };
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
@@ -135,6 +139,11 @@ pub(crate) struct WirefinApp {
     ai_custom_counter: usize,
     settings_status: Option<String>,
     update_status: String,
+    update_phase: UpdatePhase,
+    update_shared: Arc<Mutex<UpdatePhase>>,
+    update_cancel: Arc<AtomicBool>,
+    update_modal_open: bool,
+    update_feed_input: Entity<InputState>,
     capture_perm: PermissionState,
     capture_ifaces: Vec<InterfaceInfo>,
     selected_iface: String,
@@ -222,6 +231,39 @@ impl WirefinApp {
             }
             s
         });
+        let initial_lang = initial_settings.language.resolve();
+        let initial_feed_url = initial_settings.update_feed_url.clone();
+        let update_feed_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang, "update.settings.feed_placeholder"));
+            if !initial_feed_url.trim().is_empty() {
+                s.set_value(initial_feed_url.clone(), window, cx);
+            }
+            s
+        });
+        let demo_update_enabled = std::env::var("WIREFIN_DEMO_UPDATE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        let initial_update_phase = if demo_update_enabled {
+            UpdatePhase::Available(demo_release_info(APP_VERSION))
+        } else {
+            UpdatePhase::Idle
+        };
+        let update_shared = Arc::new(Mutex::new(initial_update_phase.clone()));
+        if !demo_update_enabled
+            && let Some(feed_url) = effective_feed_url(&initial_settings.update_feed_url)
+        {
+            let shared = Arc::clone(&update_shared);
+            let current_ver = APP_VERSION.to_string();
+            std::thread::spawn(move || {
+                if let Ok(Some(info)) = check_for_update_blocking(&current_ver, &feed_url)
+                    && let Ok(mut guard) = shared.lock()
+                    && matches!(*guard, UpdatePhase::Idle)
+                {
+                    *guard = UpdatePhase::Available(info);
+                }
+            });
+        }
         let flows: Vec<FlowChain> = Vec::new();
         let source_label = crate::i18n::tr("就绪").to_string();
         let capture_perm = check_capture_permission();
@@ -258,6 +300,11 @@ impl WirefinApp {
             ai_custom_counter: 1,
             settings_status: None,
             update_status: format!("v{APP_VERSION}"),
+            update_phase: initial_update_phase,
+            update_shared,
+            update_cancel: Arc::new(AtomicBool::new(false)),
+            update_modal_open: false,
+            update_feed_input,
             capture_perm,
             capture_ifaces,
             selected_iface,
@@ -400,6 +447,181 @@ impl WirefinApp {
             }
             self.ai_in_flight = false;
         }
+    }
+
+    fn poll_update_state(&mut self) {
+        if let Ok(guard) = self.update_shared.lock()
+            && *guard != self.update_phase
+        {
+            self.update_phase = guard.clone();
+        }
+    }
+
+    fn save_update_feed_url(&mut self, cx: &mut Context<Self>) {
+        let url = self.update_feed_input.read(cx).value().trim().to_string();
+        self.app_settings.update_feed_url = url;
+        match self.app_settings.save() {
+            Ok(_) => {
+                self.update_status = crate::tr_fmt!(
+                    "已保存更新源配置",
+                    "Saved update feed URL"
+                );
+            }
+            Err(err) => {
+                self.update_status = crate::tr_fmt!(
+                    "保存更新源失败：{err}",
+                    "Failed to save update feed URL: {err}"
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_update_check(&mut self, cx: &mut Context<Self>) {
+        if self.update_phase.is_busy() {
+            return;
+        }
+        let input_url = self.update_feed_input.read(cx).value().trim().to_string();
+        if input_url != self.app_settings.update_feed_url {
+            self.app_settings.update_feed_url = input_url;
+            let _ = self.app_settings.save();
+        }
+        let Some(feed_url) = effective_feed_url(&self.app_settings.update_feed_url) else {
+            self.update_phase = UpdatePhase::Idle;
+            if let Ok(mut guard) = self.update_shared.lock() {
+                *guard = UpdatePhase::Idle;
+            }
+            self.update_status = crate::tr_fmt!(
+                "当前版本 v{APP_VERSION}（暂未配置自动更新源）",
+                "Current version v{APP_VERSION} (no update feed configured)"
+            );
+            cx.notify();
+            return;
+        };
+
+        self.update_phase = UpdatePhase::Checking;
+        if let Ok(mut guard) = self.update_shared.lock() {
+            *guard = UpdatePhase::Checking;
+        }
+        self.update_status = crate::tr_fmt!(
+            "正在检查更新…",
+            "Checking for updates…"
+        );
+        let shared = Arc::clone(&self.update_shared);
+        let current_ver = APP_VERSION.to_string();
+        std::thread::spawn(move || {
+            let next = match check_for_update_blocking(&current_ver, &feed_url) {
+                Ok(Some(info)) => UpdatePhase::Available(info),
+                Ok(None) => UpdatePhase::UpToDate {
+                    checked_version: current_ver,
+                },
+                Err(message) => UpdatePhase::Error {
+                    release: None,
+                    message,
+                },
+            };
+            if let Ok(mut guard) = shared.lock() {
+                *guard = next;
+            }
+        });
+        cx.notify();
+    }
+
+    fn start_update_download(&mut self, release: UpdateReleaseInfo, cx: &mut Context<Self>) {
+        if matches!(self.update_phase, UpdatePhase::Downloading { .. }) {
+            return;
+        }
+        self.update_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Arc::clone(&cancel);
+        let initial = UpdatePhase::Downloading {
+            release: release.clone(),
+            downloaded_bytes: 0,
+            total_bytes: release.size_bytes,
+        };
+        self.update_phase = initial.clone();
+        if let Ok(mut guard) = self.update_shared.lock() {
+            *guard = initial;
+        }
+        let shared = Arc::clone(&self.update_shared);
+        std::thread::spawn(move || {
+            let result = download_update_blocking(&release, &shared, &cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let next = match result {
+                Ok((package_path, verified_sha256)) => UpdatePhase::Downloaded {
+                    release,
+                    package_path,
+                    verified_sha256,
+                },
+                Err(message) => {
+                    if message == "Download cancelled" {
+                        return;
+                    }
+                    UpdatePhase::Error {
+                        release: Some(release),
+                        message,
+                    }
+                }
+            };
+            if let Ok(mut guard) = shared.lock() {
+                *guard = next;
+            }
+        });
+        cx.notify();
+    }
+
+    fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        self.update_cancel.store(true, Ordering::Relaxed);
+        if let UpdatePhase::Downloading { release, .. } = &self.update_phase {
+            let next = UpdatePhase::Available(release.clone());
+            self.update_phase = next.clone();
+            if let Ok(mut guard) = self.update_shared.lock() {
+                *guard = next;
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_restart_and_install(&mut self, cx: &mut Context<Self>) {
+        if let UpdatePhase::Downloaded {
+            release,
+            package_path,
+            ..
+        } = self.update_phase.clone()
+        {
+            match install_and_restart(&release, &package_path) {
+                Ok(()) => cx.quit(),
+                Err(err) => {
+                    let next = UpdatePhase::Error {
+                        release: Some(release),
+                        message: err.clone(),
+                    };
+                    if let Ok(mut guard) = self.update_shared.lock() {
+                        *guard = next.clone();
+                    }
+                    self.update_phase = next;
+                    self.update_status = err;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn trigger_demo_update(&mut self, cx: &mut Context<Self>) {
+        let release = demo_release_info(APP_VERSION);
+        let ver = release.version.clone();
+        let next = UpdatePhase::Available(release);
+        self.update_phase = next.clone();
+        if let Ok(mut guard) = self.update_shared.lock() {
+            *guard = next;
+        }
+        self.update_status = crate::tr_fmt!(
+            "发现模拟新版本 v{ver}",
+            "Simulated update v{ver} ready"
+        );
+        cx.notify();
     }
 
     fn send_ai_question(&mut self, question: String, digest_text: String, cx: &mut Context<Self>) {
@@ -1252,6 +1474,9 @@ impl WirefinApp {
         if self.open_menu.take().is_some() {
             self.flow_ctx_pos = None;
             cx.notify();
+        } else if self.update_modal_open {
+            self.update_modal_open = false;
+            cx.notify();
         } else if self.sslkeylog_open {
             self.sslkeylog_open = false;
             cx.notify();
@@ -1450,8 +1675,16 @@ impl WirefinApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.settings_tab = "update";
-        self.open_settings(window, cx);
+        if self.update_phase.has_actionable_update() {
+            self.update_modal_open = true;
+            cx.notify();
+        } else {
+            self.settings_tab = "update";
+            self.open_settings(window, cx);
+            if effective_feed_url(&self.app_settings.update_feed_url).is_some() {
+                self.trigger_update_check(cx);
+            }
+        }
     }
 
     fn on_open_about(&mut self, _: &OpenAbout, window: &mut Window, cx: &mut Context<Self>) {
@@ -1500,11 +1733,72 @@ impl WirefinApp {
             .child(div().w(px(1.)).h(px(14.)).mx(tokens::SPACE_1).bg(pal.border))
             .child(self.app_menu_bar.clone());
 
+        let update_pill = match &self.update_phase {
+            UpdatePhase::Available(release) => Some((
+                IconName::Download,
+                self.t("update.btn_available").to_string(),
+                self.update_modal_open,
+                pal.primary,
+                pal.primary_bg,
+                pal.primary_bd,
+                Some(release.clone()),
+            )),
+            UpdatePhase::Downloading { .. } => {
+                let label = match self.update_phase.progress_ratio() {
+                    Some(ratio) => format!("{}%", (ratio * 100.0).round() as u32),
+                    None => self.t("update.btn_downloading").to_string(),
+                };
+                Some((
+                    IconName::Download,
+                    label,
+                    true,
+                    pal.primary,
+                    pal.primary_bg,
+                    pal.primary_bd,
+                    None,
+                ))
+            }
+            UpdatePhase::Downloaded { .. } => Some((
+                IconName::RefreshCw,
+                self.t("update.btn_restart").to_string(),
+                true,
+                pal.green,
+                pal.green_bg,
+                pal.green_bd,
+                None,
+            )),
+            UpdatePhase::Error {
+                release: Some(_), ..
+            } => Some((
+                IconName::Download,
+                self.t("update.btn_retry").to_string(),
+                self.update_modal_open,
+                pal.amber,
+                pal.amber_bg,
+                pal.amber_bd,
+                None,
+            )),
+            _ => None,
+        };
+
         div().bg(pal.shell).child(
             TitleBar::new().child(left_area).child(
                 h_flex()
                     .gap(tokens::SPACE_1)
                     .items_center()
+                    .when_some(update_pill, |el, (icon, label, active, fg, bg, bd, start_dl)| {
+                        el.child(
+                            toolbar_pill_btn("update-toggle", icon, label, active, fg, bg, bd, pal)
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.update_modal_open = true;
+                                    if let Some(release) = start_dl.clone() {
+                                        this.start_update_download(release, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         toolbar_pill_btn(
                             "ai-toggle",
@@ -7421,6 +7715,63 @@ impl WirefinApp {
                 }
             }
             "update" => {
+                let phase_summary = match &self.update_phase {
+                    UpdatePhase::Idle => crate::tr_fmt!(
+                        "当前版本 v{APP_VERSION} · 尚未检查更新",
+                        "Current version v{APP_VERSION} · Not checked yet"
+                    ),
+                    UpdatePhase::Checking => crate::tr_fmt!(
+                        "正在检查更新…",
+                        "Checking for updates…"
+                    ),
+                    UpdatePhase::UpToDate { checked_version } => crate::tr_fmt!(
+                        "已是最新版本 v{checked_version}",
+                        "Up to date (v{checked_version})"
+                    ),
+                    UpdatePhase::Available(rel) => crate::tr_fmt!(
+                        "发现新版本 v{}，可点击标题栏「更新」或打开弹窗下载",
+                        "Update v{} available — click Update in the toolbar or open dialog",
+                        rel.version
+                    ),
+                    UpdatePhase::Downloading {
+                        release,
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let size_text = match total_bytes {
+                            Some(total) => format!(
+                                "{} / {}",
+                                format_bytes(*downloaded_bytes),
+                                format_bytes(*total)
+                            ),
+                            None => format_bytes(*downloaded_bytes),
+                        };
+                        crate::tr_fmt!(
+                            "正在下载 v{} · {size_text}",
+                            "Downloading v{} · {size_text}",
+                            release.version
+                        )
+                    }
+                    UpdatePhase::Downloaded { release, .. } => crate::tr_fmt!(
+                        "v{} 已下载完成，重启即可安装",
+                        "v{} downloaded — restart to install",
+                        release.version
+                    ),
+                    UpdatePhase::Error { message, .. } => crate::tr_fmt!(
+                        "更新失败：{message}",
+                        "Update error: {message}"
+                    ),
+                };
+                let phase_color = match &self.update_phase {
+                    UpdatePhase::Available(_) | UpdatePhase::Downloading { .. } => pal.primary,
+                    UpdatePhase::Downloaded { .. } | UpdatePhase::UpToDate { .. } => pal.green,
+                    UpdatePhase::Error { .. } => pal.red,
+                    UpdatePhase::Idle | UpdatePhase::Checking => muted,
+                };
+                let has_actionable = self.update_phase.has_actionable_update();
+                let is_downloaded = matches!(self.update_phase, UpdatePhase::Downloaded { .. });
+                let is_busy = self.update_phase.is_busy();
+
                 content = content
                     .child(
                         div()
@@ -7431,8 +7782,8 @@ impl WirefinApp {
                     )
                     .child(
                         v_flex()
-                            .p_4()
-                            .gap_2()
+                            .p(tokens::SPACE_4)
+                            .gap(tokens::SPACE_2)
                             .rounded(tokens::RADIUS_LG)
                             .border_1()
                             .border_color(border)
@@ -7459,55 +7810,118 @@ impl WirefinApp {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .p_3()
-                            .justify_between()
+                        v_flex()
+                            .p(tokens::SPACE_3)
+                            .gap(tokens::SPACE_3)
                             .rounded(tokens::RADIUS_LG)
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
                             .child(
                                 v_flex()
-                                    .gap(px(2.))
+                                    .gap(tokens::SPACE_1)
                                     .child(
                                         div()
-                                            .text_size(tokens::FONT_BODY)
+                                            .text_size(tokens::FONT_COMPACT)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
-                                            .child(crate::i18n::tr("软件更新")),
+                                            .child(self.t("update.settings.feed_label")),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(tokens::FONT_BODY)
-                                            .text_color(muted)
-                                            .child(SharedString::from(self.update_status.clone())),
+                                        h_flex()
+                                            .gap(tokens::SPACE_2)
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(Input::new(&self.update_feed_input).small()),
+                                            )
+                                            .child(
+                                                Button::new("update-feed-save-btn")
+                                                    .outline()
+                                                    .small()
+                                                    .label(self.t("common.save"))
+                                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                                        this.save_update_feed_url(cx);
+                                                    })),
+                                            ),
                                     ),
                             )
+                            .child(div().h(px(1.)).w_full().bg(pal.border))
                             .child(
                                 h_flex()
-                                    .gap_1()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(tokens::SPACE_3)
                                     .child(
-                                        Button::new("update-check-btn")
-                                            .outline()
-                                            .small()
-                                            .label(crate::i18n::tr("检查更新"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.update_status = crate::tr_fmt!(
-                                                    "当前版本 v{APP_VERSION}（暂未配置自动更新源）",
-                                                    "Current version v{APP_VERSION} (no update feed configured)"
-                                                );
-                                                cx.notify();
-                                            })),
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(tokens::SPACE_0_5)
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_BODY)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.fg)
+                                                    .child(self.t("update.modal.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_color(phase_color)
+                                                    .truncate()
+                                                    .child(SharedString::from(phase_summary)),
+                                            ),
                                     )
                                     .child(
-                                        Button::new("update-restart-btn")
-                                            .ghost()
-                                            .small()
-                                            .label(crate::i18n::tr("↻ 重启更新"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.update_status = crate::i18n::tr("暂无待安装更新包").to_string();
-                                                cx.notify();
-                                            })),
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap(tokens::SPACE_1_5)
+                                            .items_center()
+                                            .child(
+                                                Button::new("update-preview-btn")
+                                                    .ghost()
+                                                    .small()
+                                                    .label(self.t("update.settings.preview_update"))
+                                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                                        this.trigger_demo_update(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("update-check-btn")
+                                                    .outline()
+                                                    .small()
+                                                    .disabled(is_busy)
+                                                    .label(self.t("update.settings.check_now"))
+                                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                                        this.trigger_update_check(cx);
+                                                    })),
+                                            )
+                                            .when(has_actionable && !is_downloaded, |el| {
+                                                el.child(
+                                                    Button::new("update-open-dialog-btn")
+                                                        .primary()
+                                                        .small()
+                                                        .label(self.t("update.settings.open_dialog"))
+                                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                                            this.settings_open = false;
+                                                            this.update_modal_open = true;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .when(is_downloaded, |el| {
+                                                el.child(
+                                                    Button::new("update-restart-btn")
+                                                        .primary()
+                                                        .small()
+                                                        .label(self.t("update.modal.restart_install"))
+                                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                                            this.trigger_restart_and_install(cx);
+                                                        })),
+                                                )
+                                            }),
                                     ),
                             ),
                     );
@@ -9122,6 +9536,346 @@ impl WirefinApp {
             )
     }
 
+    fn render_update_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let phase = self.update_phase.clone();
+        let Some(release) = phase.release().cloned() else {
+            return modal_overlay("update-modal-backdrop", dark)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        this.update_modal_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element();
+        };
+
+        let is_downloaded = matches!(phase, UpdatePhase::Downloaded { .. });
+        let is_downloading = matches!(phase, UpdatePhase::Downloading { .. });
+        let is_error = matches!(phase, UpdatePhase::Error { .. });
+        let verified_sha256 = matches!(
+            phase,
+            UpdatePhase::Downloaded {
+                verified_sha256: true,
+                ..
+            }
+        );
+
+        let header_icon = if is_downloaded {
+            wf_icon_colored(IconName::Check, tokens::ICON_SM, pal.green)
+        } else {
+            wf_icon_colored(IconName::Download, tokens::ICON_SM, pal.primary)
+        };
+        let badge_text = format!("v{APP_VERSION} → v{}", release.version);
+        let (badge_fg, badge_bg, badge_bd) = if is_downloaded {
+            (pal.green, pal.green_bg, pal.green_bd)
+        } else {
+            (pal.primary, pal.primary_bg, pal.primary_bd)
+        };
+
+        let mut meta_parts = Vec::new();
+        if let Some(published) = release.published_at.as_deref()
+            && !published.trim().is_empty()
+        {
+            meta_parts.push(published.trim().to_string());
+        }
+        if let Some(asset) = release.asset_name.as_deref()
+            && !asset.trim().is_empty()
+        {
+            meta_parts.push(asset.trim().to_string());
+        }
+        if let Some(size) = release.size_bytes {
+            meta_parts.push(format_bytes(size));
+        }
+        let meta_line = meta_parts.join(" · ");
+
+        let note_lines: Vec<String> = release
+            .release_notes
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+
+        let (status_icon, status_color, status_text, pct_text, bar_ratio, bar_color) = match &phase {
+            UpdatePhase::Downloading {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let ratio = phase.progress_ratio().unwrap_or(0.0);
+                let size_text = match total_bytes {
+                    Some(total) if *total > 0 => {
+                        format!("{} / {}", format_bytes(*downloaded_bytes), format_bytes(*total))
+                    }
+                    _ => format_bytes(*downloaded_bytes),
+                };
+                let pct = phase
+                    .progress_ratio()
+                    .map(|r| format!("{}%", (r * 100.0).round() as u32))
+                    .unwrap_or_else(|| "—".to_string());
+                (
+                    wf_icon_colored(IconName::Download, tokens::ICON_XS, pal.primary),
+                    pal.fg,
+                    format!("{} · {size_text}", self.t("update.modal.downloading")),
+                    pct,
+                    ratio,
+                    pal.primary,
+                )
+            }
+            UpdatePhase::Downloaded { .. } => (
+                wf_icon_colored(IconName::Check, tokens::ICON_XS, pal.green),
+                pal.green,
+                self.t("update.modal.downloaded").to_string(),
+                "100%".to_string(),
+                1.0,
+                pal.green,
+            ),
+            UpdatePhase::Error { message, .. } => (
+                wf_icon_colored(IconName::CircleAlert, tokens::ICON_XS, pal.red),
+                pal.red,
+                message.clone(),
+                "—".to_string(),
+                0.0,
+                pal.red,
+            ),
+            _ => (
+                wf_icon_colored(IconName::Download, tokens::ICON_XS, pal.muted),
+                pal.muted,
+                self.t("update.modal.ready_to_download").to_string(),
+                "—".to_string(),
+                0.0,
+                pal.primary,
+            ),
+        };
+
+        let download_cta_label = if is_error {
+            self.t("update.modal.retry_download")
+        } else {
+            self.t("update.modal.download_now")
+        };
+        let release_for_btn = release.clone();
+
+        modal_overlay("update-modal-backdrop", dark)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    this.update_modal_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                modal_card_auto("update-modal-card", ModalTier::Compact, pal)
+                    .child(
+                        modal_header_bar(pal)
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .child(header_icon)
+                                    .child(modal_title(self.t("update.modal.title"), pal))
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .child(pill_badge(badge_text, badge_fg, badge_bg, badge_bd)),
+                                    ),
+                            )
+                            .child(modal_close_btn("update-modal-close", pal).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.update_modal_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        v_flex()
+                            .p(tokens::SPACE_4)
+                            .gap(tokens::SPACE_3)
+                            .min_h_0()
+                            .when(!meta_line.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.muted)
+                                        .truncate()
+                                        .child(SharedString::from(meta_line)),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .rounded(tokens::RADIUS_LG)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .bg(pal.shell)
+                                    .child(
+                                        div()
+                                            .px(tokens::SPACE_3)
+                                            .pt(tokens::SPACE_2)
+                                            .pb(tokens::SPACE_1_5)
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child(self.t("update.modal.whats_new")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("update-notes-scroll")
+                                            .max_h(px(176.))
+                                            .overflow_y_scroll()
+                                            .px(tokens::SPACE_3)
+                                            .pb(tokens::SPACE_3)
+                                            .child(
+                                                v_flex()
+                                                    .gap(tokens::SPACE_1)
+                                                    .children(note_lines.into_iter().map(|line| {
+                                                        div()
+                                                            .text_size(tokens::FONT_COMPACT)
+                                                            .text_color(pal.fg)
+                                                            .child(SharedString::from(line))
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap(tokens::SPACE_1_5)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap(tokens::SPACE_2)
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(tokens::SPACE_1_5)
+                                                    .items_center()
+                                                    .child(status_icon)
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .text_size(tokens::FONT_COMPACT)
+                                                            .text_color(status_color)
+                                                            .truncate()
+                                                            .child(SharedString::from(status_text)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.muted)
+                                                    .child(SharedString::from(pct_text)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.))
+                                            .rounded(tokens::RADIUS_XS)
+                                            .bg(pal.bar_track)
+                                            .overflow_hidden()
+                                            .when(bar_ratio > 0.0, |track| {
+                                                track.child(
+                                                    div()
+                                                        .w(gpui_kit::relative(bar_ratio))
+                                                        .h_full()
+                                                        .rounded(tokens::RADIUS_XS)
+                                                        .bg(bar_color),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        modal_footer_bar(pal)
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .child(if is_downloading {
+                                        Button::new("update-modal-cancel-btn")
+                                            .ghost()
+                                            .small()
+                                            .label(self.t("update.modal.cancel_download"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.cancel_update_download(cx);
+                                            }))
+                                            .into_any_element()
+                                    } else if is_downloaded && verified_sha256 {
+                                        pill_badge(
+                                            self.t("update.modal.sha_verified"),
+                                            pal.green,
+                                            pal.green_bg,
+                                            pal.green_bd,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(self.t("update.modal.bg_hint"))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .child(
+                                        Button::new("update-modal-close-btn")
+                                            .outline()
+                                            .small()
+                                            .label(self.t("common.close"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.update_modal_open = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(is_downloaded, |el| {
+                                        el.child(
+                                            Button::new("update-modal-restart-btn")
+                                                .primary()
+                                                .small()
+                                                .label(self.t("update.modal.restart_install"))
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.trigger_restart_and_install(cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(!is_downloaded && !is_downloading, |el| {
+                                        el.child(
+                                            Button::new("update-modal-download-btn")
+                                                .primary()
+                                                .small()
+                                                .label(download_cta_label)
+                                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                                    this.start_update_download(
+                                                        release_for_btn.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let border = pal.border;
@@ -9571,7 +10325,8 @@ impl Render for WirefinApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_search_text(cx);
         self.poll_ai_pending();
-        if self.ai_in_flight {
+        self.poll_update_state();
+        if self.ai_in_flight || self.update_phase.is_busy() {
             window.request_animation_frame();
         }
         if self.capture_running {
@@ -9676,6 +10431,9 @@ impl Render for WirefinApp {
             })
             .when(self.sslkeylog_open, |this| {
                 this.child(self.render_sslkeylog_modal(cx))
+            })
+            .when(self.update_modal_open, |this| {
+                this.child(self.render_update_modal(cx))
             })
             // Always-available application & navigation actions
             .on_action(cx.listener(Self::on_toggle_theme))

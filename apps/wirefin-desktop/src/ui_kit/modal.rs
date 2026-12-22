@@ -129,7 +129,6 @@ pub fn modal_close_btn(id: impl Into<ElementId>, pal: UiPalette) -> Stateful<Div
 }
 
 /// Standardized `52px` modal footer bar (macOS order: secondary/cancel left, primary CTA right).
-#[allow(dead_code)]
 pub fn modal_footer_bar(pal: UiPalette) -> Div {
     h_flex()
         .h(tokens::MODAL_FOOTER_H)
