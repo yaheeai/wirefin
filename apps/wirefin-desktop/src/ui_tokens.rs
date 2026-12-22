@@ -125,6 +125,7 @@ pub struct UiPalette {
     pub fg: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
+    pub placeholder: Hsla,
     pub disabled: Hsla,
     pub brand: Hsla,
     pub primary: Hsla,
@@ -167,6 +168,7 @@ pub fn ui_palette(dark: bool) -> UiPalette {
             fg: hsla(220. / 360., 0.22, 0.93, 1.0),
             muted: hsla(220. / 360., 0.12, 0.62, 1.0),
             faint: hsla(220. / 360., 0.10, 0.45, 1.0),
+            placeholder: hsla(220. / 360., 0.10, 0.44, 1.0),
             disabled: hsla(220. / 360., 0.08, 0.36, 1.0),
             brand: hsla(160. / 360., 0.76, 0.44, 1.0),
             // Apple macOS system blue highlight
@@ -207,6 +209,7 @@ pub fn ui_palette(dark: bool) -> UiPalette {
             fg: hsla(224. / 360., 0.24, 0.14, 1.0),
             muted: hsla(220. / 360., 0.10, 0.42, 1.0),
             faint: hsla(220. / 360., 0.08, 0.56, 1.0),
+            placeholder: hsla(220. / 360., 0.08, 0.65, 1.0),
             disabled: hsla(220. / 360., 0.06, 0.68, 1.0),
             brand: hsla(160. / 360., 0.78, 0.36, 1.0),
             // Apple macOS system blue highlight
@@ -302,7 +305,14 @@ pub fn apply_wirefin_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mu
     Theme::change(mode, window, cx);
     let pal = ui_palette(mode.is_dark());
     let theme = Theme::global_mut(cx);
-    // Align gpui-kit menu / popover / control hover colors with Apple HIG blue-bg + white-fg
+    // Align gpui-kit menu / popover / input / control colors with Apple HIG & UiPalette
+    theme.colors.background = pal.surface;
+    theme.colors.foreground = pal.fg;
+    theme.colors.muted_foreground = pal.placeholder;
+    theme.colors.input = pal.border;
+    theme.colors.ring = pal.primary_bd;
+    theme.colors.caret = pal.primary;
+    theme.colors.selection = pal.primary_bg;
     theme.colors.accent = pal.primary;
     theme.colors.accent_foreground = pal.primary_fg;
     theme.tokens.accent = pal.primary.into();
@@ -374,17 +384,23 @@ mod tests {
             let pal = ui_palette(dark);
             assert_ne!(pal.workspace, pal.shell);
             assert_ne!(pal.fg, pal.muted);
+            assert_ne!(pal.muted, pal.placeholder);
             assert_ne!(pal.primary, pal.primary_fg);
         }
+        // Placeholder must be visually softer than secondary labels (`muted`) in both modes
+        assert!(ui_palette(false).placeholder.l > ui_palette(false).muted.l);
+        assert!(ui_palette(true).placeholder.l < ui_palette(true).muted.l);
     }
 
     #[test]
     fn desktop_views_comply_with_ui_design_spec() {
+        let app_src = include_str!("app.rs");
         let audited: &[(&str, &str)] = &[
-            ("app.rs", include_str!("app.rs")),
+            ("app.rs", app_src),
             ("ui_kit/badge.rs", include_str!("ui_kit/badge.rs")),
             ("ui_kit/button.rs", include_str!("ui_kit/button.rs")),
             ("ui_kit/icon.rs", include_str!("ui_kit/icon.rs")),
+            ("ui_kit/input.rs", include_str!("ui_kit/input.rs")),
             ("ui_kit/menu.rs", include_str!("ui_kit/menu.rs")),
             ("ui_kit/modal.rs", include_str!("ui_kit/modal.rs")),
             ("ui_kit/panel.rs", include_str!("ui_kit/panel.rs")),
@@ -406,6 +422,13 @@ mod tests {
                     "UI spec violation in {file}: forbidden pattern `{pattern}` found; use `ui_tokens` / `UiPalette` instead"
                 );
             }
+        }
+        // All business-view inputs must go through `ui_kit::input::{wf_input, wf_textarea}`
+        for raw_input in ["Input::new(", "Textarea::new("] {
+            assert!(
+                !app_src.contains(raw_input),
+                "UI spec violation in app.rs: raw `{raw_input}` found; use `ui_kit::input::wf_input` / `wf_textarea`"
+            );
         }
     }
 }

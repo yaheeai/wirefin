@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputState, TextareaState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
@@ -58,6 +58,7 @@ use crate::tls_decrypt::{
 use crate::ui_kit::badge::{kbd_cap, pill_badge, status_dot};
 use crate::ui_kit::button::{segmented_item, segmented_track, toolbar_icon_btn, toolbar_pill_btn};
 use crate::ui_kit::icon::{wf_icon, wf_icon_colored};
+use crate::ui_kit::input::{wf_input, wf_textarea};
 use crate::ui_kit::menu::{
     MenuItemStyle, compute_context_menu_placement, estimate_menu_height, menu_item_shell,
     menu_panel, menu_separator,
@@ -4331,7 +4332,11 @@ impl WirefinApp {
                             .border_1()
                             .border_color(border_col)
                             .bg(pal.surface)
-                            .child(Input::new(&self.search_input)),
+                            .child(
+                                wf_input(&self.search_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ),
                     )
                     .when_some(
                         match &df_status {
@@ -6963,7 +6968,7 @@ impl WirefinApp {
                                     .min_h(px(88.))
                                     .px(tokens::SPACE_0_5)
                                     .child(
-                                        Textarea::new(&self.ai_prompt_input)
+                                        wf_textarea(&self.ai_prompt_input)
                                             .appearance(false)
                                             .bordered(false),
                                     ),
@@ -7678,7 +7683,7 @@ impl WirefinApp {
                                                     .text_color(muted)
                                                     .child("Endpoint"),
                                             )
-                                            .child(Input::new(&self.ai_endpoint_input)),
+                                            .child(wf_input(&self.ai_endpoint_input)),
                                     )
                                     .child(
                                         h_flex()
@@ -7696,11 +7701,12 @@ impl WirefinApp {
                                                             .text_color(muted)
                                                             .child(crate::i18n::tr("凭证环境变量")),
                                                     )
-                                                    .child(Input::new(&self.ai_env_input)),
+                                                    .child(wf_input(&self.ai_env_input)),
                                             )
                                             .child(
                                                 Button::new("prov-save-fields")
                                                     .outline()
+                                                    .small()
                                                     .label(crate::i18n::tr("保存修改"))
                                                     .on_click(cx.listener(
                                                         move |this, _, _window, cx| {
@@ -8105,11 +8111,12 @@ impl WirefinApp {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(Input::new(&self.ai_model_input)),
+                                        .child(wf_input(&self.ai_model_input)),
                                 )
                                 .child(
                                     Button::new("prov-add-model")
                                         .outline()
+                                        .small()
                                         .label(crate::i18n::tr("添加模型"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let model_val = this
@@ -8620,7 +8627,7 @@ impl WirefinApp {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .child(Input::new(&self.update_feed_input).small()),
+                                                    .child(wf_input(&self.update_feed_input)),
                                             )
                                             .child(
                                                 Button::new("update-feed-save-btn")
@@ -9011,7 +9018,7 @@ impl WirefinApp {
                                             .child(crate::i18n::tr("BPF 捕获过滤器（libpcap 语法，开始抓包时生效）")),
                                     ),
                             )
-                            .child(Input::new(&self.bpf_filter_input).small())
+                            .child(wf_input(&self.bpf_filter_input))
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -10266,7 +10273,7 @@ impl WirefinApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.sslkeylog_input).small()),
+                                    .child(wf_input(&self.sslkeylog_input)),
                             )
                             .child(
                                 Button::new("sslkeylog-browse")
@@ -10471,7 +10478,7 @@ impl WirefinApp {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(Input::new(&self.sslkeylog_input).small()),
+                                        .child(wf_input(&self.sslkeylog_input)),
                                 )
                                 .child(
                                     Button::new("sslkeylog-browse")
@@ -10667,7 +10674,7 @@ impl WirefinApp {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(Input::new(&self.tlcp_keylog_input).small()),
+                                        .child(wf_input(&self.tlcp_keylog_input)),
                                 )
                                 .child(
                                     Button::new("tlcp-keylog-browse")
@@ -10887,13 +10894,13 @@ impl WirefinApp {
                                 div()
                                     .w(px(138.))
                                     .flex_shrink_0()
-                                    .child(Input::new(&self.sm2_endpoint_input).small()),
+                                    .child(wf_input(&self.sm2_endpoint_input)),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(Input::new(&self.sm2_keypath_input).small()),
+                                    .child(wf_input(&self.sm2_keypath_input)),
                             ),
                     )
                     .child(
