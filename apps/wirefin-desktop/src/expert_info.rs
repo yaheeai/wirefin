@@ -1,25 +1,41 @@
-//! Cross-flow Expert Information aggregator (Wireshark-style anomaly summary).
+//! Cross-flow Expert Information aggregator & unified single-packet diagnostics.
+//!
+//! Single source of truth shared by TIMEFLOW heat colors, Packet Inspector
+//! diagnostic banners, Frame Overview timing highlights, and the Expert Info modal.
 
-use wirefin_core::{Direction, FlowChain, FlowId, PacketId};
+use wirefin_core::{DecodedPacket, Direction, FlowChain, FlowId, PacketId};
 
-pub const HIGH_LATENCY_THRESHOLD_NS: u64 = 100_000_000; // 100 ms
+/// Industry-practice inter-packet latency thresholds:
+/// - `< 100ms`: Normal LAN/regional internet RTT & processing (no false warning)
+/// - `100ms .. 500ms`: Elevated latency (Amber / Warning — Nielsen 100ms / RAIL floor)
+/// - `>= 500ms`: Severe latency / stall (Red / Error — exceeds normal TCP RTO floor)
+pub const LATENCY_WARN_NS: u64 = 100_000_000;
+pub const LATENCY_ERR_NS: u64 = 500_000_000;
 pub const MAX_EXPERT_ITEMS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyLevel {
+    Normal,
+    Elevated,
+    Severe,
+}
+
+/// Classifies an inter-packet delta (`delta_prev_ns`) into Normal / Elevated / Severe.
+pub fn classify_latency(delta_prev_ns: u64) -> LatencyLevel {
+    if delta_prev_ns >= LATENCY_ERR_NS {
+        LatencyLevel::Severe
+    } else if delta_prev_ns >= LATENCY_WARN_NS {
+        LatencyLevel::Elevated
+    } else {
+        LatencyLevel::Normal
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExpertSeverity {
     Error,
     Warning,
     Note,
-}
-
-impl ExpertSeverity {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Error => crate::i18n::tr("错误"),
-            Self::Warning => crate::i18n::tr("警告"),
-            Self::Note => crate::i18n::tr("提示"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +61,14 @@ impl ExpertCategory {
             Self::HttpError => "HTTP",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacketFinding {
+    pub severity: ExpertSeverity,
+    pub category: ExpertCategory,
+    pub title: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +121,160 @@ fn extract_http_error_status(summary: &str) -> Option<u16> {
     None
 }
 
+/// Computes the packet's delta share of the flow's total duration (`0..=100`).
+pub fn latency_share_pct(delta_prev_ns: u64, flow_duration_ns: u64) -> Option<u32> {
+    if flow_duration_ns == 0 || delta_prev_ns == 0 {
+        return None;
+    }
+    let pct = ((delta_prev_ns as f64 / flow_duration_ns as f64) * 100.0).round() as u32;
+    Some(pct.min(100))
+}
+
+/// Evaluates a single packet for both protocol anomalies and inter-packet latency issues.
+///
+/// Ordered by severity (`Error` first, then `Warning`). Shared by TIMEFLOW row
+/// highlights, Packet Inspector banners, and Expert Info aggregation so every
+/// colored cue in TIMEFLOW has an identical explanation on the right.
+pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<PacketFinding> {
+    let mut findings = Vec::new();
+    let lower = pkt.summary.to_ascii_lowercase();
+
+    // 1. Protocol-level errors & warnings
+    if pkt.direction == Direction::Error
+        || lower.contains("[rst")
+        || lower.contains("timeout")
+        || lower.contains("unreachable")
+    {
+        let is_tls = lower.contains("tls") && (lower.contains("alert") || lower.contains("fatal"));
+        let is_dns = lower.contains("dns")
+            && (lower.contains("nxdomain")
+                || lower.contains("servfail")
+                || lower.contains("refused"));
+        let (category, title) = if is_tls {
+            (
+                ExpertCategory::TlsError,
+                crate::tr_fmt!("TLS 告警", "TLS Alert"),
+            )
+        } else if is_dns {
+            (
+                ExpertCategory::DnsError,
+                crate::tr_fmt!("DNS 错误", "DNS Error"),
+            )
+        } else if lower.contains("[rst") {
+            (
+                ExpertCategory::Rst,
+                crate::tr_fmt!("TCP RST 断开", "TCP Reset (RST)"),
+            )
+        } else {
+            (
+                ExpertCategory::Rst,
+                crate::tr_fmt!("异常报文", "Packet Error"),
+            )
+        };
+        findings.push(PacketFinding {
+            severity: ExpertSeverity::Error,
+            category,
+            title,
+            detail: pkt.summary.clone(),
+        });
+    } else if lower.contains("tls") && (lower.contains("alert") || lower.contains("fatal")) {
+        findings.push(PacketFinding {
+            severity: ExpertSeverity::Error,
+            category: ExpertCategory::TlsError,
+            title: crate::tr_fmt!("TLS 告警", "TLS Alert"),
+            detail: pkt.summary.clone(),
+        });
+    } else if lower.contains("dns")
+        && (lower.contains("nxdomain") || lower.contains("servfail") || lower.contains("refused"))
+    {
+        findings.push(PacketFinding {
+            severity: ExpertSeverity::Error,
+            category: ExpertCategory::DnsError,
+            title: crate::tr_fmt!("DNS 错误", "DNS Error"),
+            detail: pkt.summary.clone(),
+        });
+    } else if let Some(code) = extract_http_error_status(&pkt.summary) {
+        let is_5xx = code >= 500;
+        findings.push(PacketFinding {
+            severity: if is_5xx {
+                ExpertSeverity::Error
+            } else {
+                ExpertSeverity::Warning
+            },
+            category: ExpertCategory::HttpError,
+            title: if is_5xx {
+                crate::tr_fmt!("HTTP {code} 服务端错误", "HTTP {code} Server Error")
+            } else {
+                crate::tr_fmt!("HTTP {code} 客户端错误", "HTTP {code} Client Error")
+            },
+            detail: pkt.summary.clone(),
+        });
+    } else if pkt.direction == Direction::Retransmission
+        || lower.contains("retrans")
+        || lower.contains("dup ack")
+        || lower.contains("zero window")
+    {
+        let title = if lower.contains("zero window") {
+            crate::tr_fmt!("TCP 零窗口", "TCP Zero Window")
+        } else if lower.contains("dup ack") {
+            crate::tr_fmt!("TCP 重复 ACK", "TCP Duplicate ACK")
+        } else {
+            crate::tr_fmt!("TCP 重传", "TCP Retransmission")
+        };
+        findings.push(PacketFinding {
+            severity: ExpertSeverity::Warning,
+            category: ExpertCategory::Retransmission,
+            title,
+            detail: pkt.summary.clone(),
+        });
+    }
+
+    // 2. Inter-packet latency anomaly (identical thresholds as TIMEFLOW Δt bar)
+    let latency_level = classify_latency(pkt.delta_prev_ns);
+    if latency_level != LatencyLevel::Normal {
+        let ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
+        let wait_ctx = match pkt.direction {
+            Direction::Inbound => crate::tr_fmt!("等待远端响应", "waiting for remote response"),
+            Direction::Outbound => crate::tr_fmt!("本机发送间隔", "client send interval"),
+            _ => crate::tr_fmt!("包间隔耗时", "inter-packet gap"),
+        };
+        let detail = match latency_share_pct(pkt.delta_prev_ns, flow_duration_ns) {
+            Some(pct) if pct > 0 => crate::tr_fmt!(
+                "Δt +{ms:.1}ms · {wait_ctx}（占本会话 {pct}%）",
+                "Δt +{ms:.1}ms · {wait_ctx} ({pct}% of flow)"
+            ),
+            _ => format!("Δt +{ms:.1}ms · {wait_ctx}"),
+        };
+        let (severity, title) = match latency_level {
+            LatencyLevel::Severe => (
+                ExpertSeverity::Error,
+                crate::tr_fmt!("高延迟卡顿 (≥500ms)", "Severe Latency (≥500ms)"),
+            ),
+            LatencyLevel::Elevated => (
+                ExpertSeverity::Warning,
+                crate::tr_fmt!("延迟偏高 (≥100ms)", "Elevated Latency (≥100ms)"),
+            ),
+            LatencyLevel::Normal => unreachable!(),
+        };
+        findings.push(PacketFinding {
+            severity,
+            category: ExpertCategory::HighLatency,
+            title,
+            detail,
+        });
+    }
+
+    findings.sort_by_key(|f| f.severity);
+    findings
+}
+
+/// Returns the highest diagnostic severity (`Error` or `Warning`) for a packet, if any.
+pub fn highest_packet_severity(pkt: &DecodedPacket, flow_duration_ns: u64) -> Option<ExpertSeverity> {
+    diagnose_packet(pkt, flow_duration_ns)
+        .first()
+        .map(|f| f.severity)
+}
+
 pub fn collect_expert_info(flows: &[FlowChain]) -> ExpertSummary {
     let mut summary = ExpertSummary::default();
 
@@ -106,6 +284,7 @@ pub fn collect_expert_info(flows: &[FlowChain]) -> ExpertSummary {
         } else {
             flow.title.clone()
         };
+        let flow_dur_ns = flow.duration_ns();
 
         for stage in &flow.stages {
             if let Some(br) = &stage.break_event {
@@ -123,110 +302,21 @@ pub fn collect_expert_info(flows: &[FlowChain]) -> ExpertSummary {
             }
 
             for pkt in &stage.packets {
-                let lower = pkt.summary.to_ascii_lowercase();
-
-                if pkt.direction == Direction::Error || lower.contains("[rst") {
-                    let is_tls = lower.contains("tls") && lower.contains("alert");
-                    let is_dns = lower.contains("dns")
-                        && (lower.contains("nxdomain")
-                            || lower.contains("servfail")
-                            || lower.contains("refused"));
-                    let category = if is_tls {
-                        ExpertCategory::TlsError
-                    } else if is_dns {
-                        ExpertCategory::DnsError
+                for finding in diagnose_packet(pkt, flow_dur_ns) {
+                    let detail = if finding.category == ExpertCategory::HighLatency {
+                        format!("{} · {}", finding.detail, pkt.summary)
                     } else {
-                        ExpertCategory::Rst
+                        finding.detail
                     };
                     summary.push_item(ExpertItem {
-                        severity: ExpertSeverity::Error,
-                        category,
+                        severity: finding.severity,
+                        category: finding.category,
                         flow_id: flow.id,
                         flow_title: flow_title.clone(),
                         packet_id: Some(pkt.id),
                         frame_no: Some(pkt.frame_no),
                         rel_ns: pkt.rel_ns,
-                        detail: pkt.summary.clone(),
-                    });
-                    continue;
-                }
-
-                if lower.contains("tls") && (lower.contains("alert") || lower.contains("fatal")) {
-                    summary.push_item(ExpertItem {
-                        severity: ExpertSeverity::Error,
-                        category: ExpertCategory::TlsError,
-                        flow_id: flow.id,
-                        flow_title: flow_title.clone(),
-                        packet_id: Some(pkt.id),
-                        frame_no: Some(pkt.frame_no),
-                        rel_ns: pkt.rel_ns,
-                        detail: pkt.summary.clone(),
-                    });
-                    continue;
-                }
-
-                if lower.contains("dns")
-                    && (lower.contains("nxdomain")
-                        || lower.contains("servfail")
-                        || lower.contains("refused"))
-                {
-                    summary.push_item(ExpertItem {
-                        severity: ExpertSeverity::Error,
-                        category: ExpertCategory::DnsError,
-                        flow_id: flow.id,
-                        flow_title: flow_title.clone(),
-                        packet_id: Some(pkt.id),
-                        frame_no: Some(pkt.frame_no),
-                        rel_ns: pkt.rel_ns,
-                        detail: pkt.summary.clone(),
-                    });
-                    continue;
-                }
-
-                if let Some(code) = extract_http_error_status(&pkt.summary) {
-                    let sev = if code >= 500 {
-                        ExpertSeverity::Error
-                    } else {
-                        ExpertSeverity::Warning
-                    };
-                    summary.push_item(ExpertItem {
-                        severity: sev,
-                        category: ExpertCategory::HttpError,
-                        flow_id: flow.id,
-                        flow_title: flow_title.clone(),
-                        packet_id: Some(pkt.id),
-                        frame_no: Some(pkt.frame_no),
-                        rel_ns: pkt.rel_ns,
-                        detail: pkt.summary.clone(),
-                    });
-                    continue;
-                }
-
-                if pkt.direction == Direction::Retransmission {
-                    summary.push_item(ExpertItem {
-                        severity: ExpertSeverity::Warning,
-                        category: ExpertCategory::Retransmission,
-                        flow_id: flow.id,
-                        flow_title: flow_title.clone(),
-                        packet_id: Some(pkt.id),
-                        frame_no: Some(pkt.frame_no),
-                        rel_ns: pkt.rel_ns,
-                        detail: pkt.summary.clone(),
-                    });
-                    continue;
-                }
-
-                if pkt.delta_prev_ns >= HIGH_LATENCY_THRESHOLD_NS {
-                    let ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
-                    summary.push_item(ExpertItem {
-                        severity: ExpertSeverity::Note,
-                        category: ExpertCategory::HighLatency,
-                        flow_id: flow.id,
-                        flow_title: flow_title.clone(),
-                        packet_id: Some(pkt.id),
-                        frame_no: Some(pkt.frame_no),
-                        rel_ns: pkt.rel_ns,
-                        detail: format!("间隔 {ms:.1}ms · {}", pkt.summary),
+                        detail,
                     });
                 }
             }
@@ -251,6 +341,26 @@ pub fn collect_expert_info(flows: &[FlowChain]) -> ExpertSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use wirefin_core::PacketId;
+
+    fn dummy_pkt(dir: Direction, summary: &str, delta_ms: u64) -> DecodedPacket {
+        DecodedPacket {
+            id: PacketId(1),
+            frame_no: 1,
+            timestamp_ns: 0,
+            rel_ns: delta_ms * 1_000_000,
+            delta_prev_ns: delta_ms * 1_000_000,
+            wire_len: 128,
+            direction: dir,
+            pair_id: None,
+            summary: summary.to_string(),
+            layers: Vec::new(),
+            raw_bytes: Arc::from([]),
+            payload_preview: None,
+            curl: None,
+        }
+    }
 
     #[test]
     fn extracts_http_error_codes_only_for_4xx_5xx() {
@@ -270,5 +380,38 @@ mod tests {
         let s = collect_expert_info(&[]);
         assert_eq!(s.total_count(), 0);
         assert!(!s.truncated);
+    }
+
+    #[test]
+    fn normal_internet_latency_does_not_false_alarm() {
+        let pkt = dummy_pkt(Direction::Inbound, "TLS Application Data (1241B)", 39);
+        assert_eq!(classify_latency(pkt.delta_prev_ns), LatencyLevel::Normal);
+        assert!(diagnose_packet(&pkt, 94_000_000).is_empty());
+        assert_eq!(latency_share_pct(pkt.delta_prev_ns, 94_000_000), Some(41));
+    }
+
+    #[test]
+    fn elevated_and_severe_latency_produce_matching_findings() {
+        let slow = dummy_pkt(Direction::Inbound, "TLS Application Data (1241B)", 180);
+        let findings = diagnose_packet(&slow, 300_000_000);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, ExpertSeverity::Warning);
+        assert_eq!(findings[0].category, ExpertCategory::HighLatency);
+
+        let stalled = dummy_pkt(Direction::Inbound, "TLS Application Data (1241B)", 650);
+        let findings = diagnose_packet(&stalled, 800_000_000);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, ExpertSeverity::Error);
+        assert_eq!(findings[0].category, ExpertCategory::HighLatency);
+    }
+
+    #[test]
+    fn combines_protocol_and_latency_findings_sorted_by_severity() {
+        let pkt = dummy_pkt(Direction::Retransmission, "TCP [PSH, ACK] Retransmission", 600);
+        let findings = diagnose_packet(&pkt, 900_000_000);
+        assert_eq!(findings.len(), 2);
+        // Error (Severe Latency 600ms) sorts before Warning (Retransmission)
+        assert_eq!(findings[0].severity, ExpertSeverity::Error);
+        assert_eq!(findings[1].severity, ExpertSeverity::Warning);
     }
 }

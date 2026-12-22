@@ -42,7 +42,10 @@ use crate::app_menus::{
     TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
-use crate::expert_info::{ExpertSeverity, collect_expert_info};
+use crate::expert_info::{
+    ExpertSeverity, LatencyLevel, classify_latency, collect_expert_info, diagnose_packet,
+    highest_packet_severity, latency_share_pct,
+};
 use crate::i18n::{self, LanguagePreference, UiLang};
 use crate::settings::{AppSettings, ThemePreference};
 use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog};
@@ -3824,20 +3827,20 @@ impl WirefinApp {
                 } else {
                     (heat_ratio * heat_track_w).max(5.0)
                 };
-                let heat_color = match pkt.direction {
-                    Direction::Error => err_color,
-                    Direction::Retransmission => warn_color,
-                    _ if delta_ms >= 100.0 => err_color,
-                    _ if delta_ms >= 20.0 => warn_color,
-                    Direction::Outbound if delta_ms >= 1.0 => out_color,
-                    Direction::Inbound if delta_ms >= 1.0 => in_color,
-                    _ => pal.faint,
+                let pkt_sev = highest_packet_severity(pkt, flow.duration_ns());
+                let lat_level = classify_latency(pkt.delta_prev_ns);
+                let heat_color = match (pkt_sev, lat_level) {
+                    (Some(ExpertSeverity::Error), _) | (_, LatencyLevel::Severe) => err_color,
+                    (Some(ExpertSeverity::Warning), _) | (_, LatencyLevel::Elevated) => warn_color,
+                    _ => match pkt.direction {
+                        Direction::Outbound if delta_ms >= 1.0 => out_color,
+                        Direction::Inbound if delta_ms >= 1.0 => in_color,
+                        _ => pal.faint,
+                    },
                 };
-                let delta_text_color = match pkt.direction {
-                    Direction::Error => err_color,
-                    Direction::Retransmission => warn_color,
-                    _ if delta_ms >= 100.0 => err_color,
-                    _ if delta_ms >= 20.0 => warn_color,
+                let delta_text_color = match (pkt_sev, lat_level) {
+                    (Some(ExpertSeverity::Error), _) | (_, LatencyLevel::Severe) => err_color,
+                    (Some(ExpertSeverity::Warning), _) | (_, LatencyLevel::Elevated) => warn_color,
                     _ => muted,
                 };
                 let pair_btn = pkt.pair_id.and_then(|pair_id| {
@@ -4512,43 +4515,42 @@ impl WirefinApp {
             );
         }
 
-        // 报文级异常提示条（RST / TLS 告警 / 超时 / 重传 / HTTP 4xx-5xx / DNS 错误）
-        if let Some((is_err, reason)) = classify_packet_anomaly(pkt) {
-            let (a_fg, a_bg, a_bd) = if is_err {
-                (pal.red, pal.red_bg, pal.red_bd)
+        // 统一诊断提示条（与中栏 TIMEFLOW 和专家信息同源：RST / TLS / DNS / HTTP 4xx-5xx / 重传 / ≥100ms 延迟 / ≥500ms 卡顿）
+        let flow_dur_ns = self.current_flow().map(|f| f.duration_ns()).unwrap_or(0);
+        for finding in diagnose_packet(pkt, flow_dur_ns) {
+            let is_err = finding.severity == ExpertSeverity::Error;
+            let (a_fg, a_bg, a_bd, a_icon) = if is_err {
+                (pal.red, pal.red_bg, pal.red_bd, IconName::CircleAlert)
             } else {
-                (pal.amber, pal.amber_bg, pal.amber)
+                (pal.amber, pal.amber_bg, pal.amber_bd, IconName::TriangleAlert)
             };
             tree = tree.child(
                 h_flex()
-                    .px_3()
-                    .py(px(6.))
-                    .gap_2()
+                    .px(tokens::SPACE_3)
+                    .py(tokens::SPACE_1_5)
+                    .gap(tokens::SPACE_2)
                     .items_center()
                     .rounded(tokens::RADIUS_MD)
                     .border_1()
                     .border_color(a_bd)
                     .bg(a_bg)
+                    .child(wf_icon_colored(a_icon, tokens::ICON_SM, a_fg))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(tokens::FONT_COMPACT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(a_fg)
-                            .child(if is_err {
-                                crate::i18n::tr("⚠ 异常报文")
-                            } else {
-                                crate::i18n::tr("△ 告警报文")
-                            }),
+                            .child(SharedString::from(finding.title)),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_COMPACT)
                             .text_color(a_fg)
-                            .child(SharedString::from(reason)),
+                            .child(SharedString::from(finding.detail)),
                     ),
             );
         }
@@ -4676,7 +4678,17 @@ impl WirefinApp {
                         )
                     })
                 })
-                .child(
+                .child({
+                    let lat_level = classify_latency(pkt.delta_prev_ns);
+                    let (delta_col, delta_weight) = match lat_level {
+                        LatencyLevel::Severe => (pal.red, FontWeight::SEMIBOLD),
+                        LatencyLevel::Elevated => (pal.amber, FontWeight::SEMIBOLD),
+                        LatencyLevel::Normal => (pal.fg, FontWeight::NORMAL),
+                    };
+                    let share_tag = latency_share_pct(pkt.delta_prev_ns, flow_dur_ns)
+                        .filter(|&pct| pct >= 15)
+                        .map(|pct| crate::tr_fmt!("占 {pct}%", "{pct}% of flow"));
+
                     h_flex()
                         .gap_2()
                         .items_center()
@@ -4689,18 +4701,43 @@ impl WirefinApp {
                                 .child(crate::i18n::tr("时间")),
                         )
                         .child(
-                            div()
+                            h_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(tokens::SPACE_1_5)
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .text_color(pal.fg)
-                                .child(SharedString::from(format!(
-                                    "Δ0 {rel_ts_text} · Δt {delta_ts_text} · {abs_ts_text}"
-                                ))),
-                        ),
-                )
+                                .child(div().text_color(pal.fg).child(SharedString::from(format!(
+                                    "Δ0 {rel_ts_text}"
+                                ))))
+                                .child(div().text_color(pal.faint).child("·"))
+                                .child(
+                                    div()
+                                        .font_weight(delta_weight)
+                                        .text_color(delta_col)
+                                        .child(SharedString::from(format!("Δt {delta_ts_text}"))),
+                                )
+                                .when_some(share_tag, |el, tag| {
+                                    let (tag_fg, tag_bg, tag_bd) = match lat_level {
+                                        LatencyLevel::Severe => (pal.red, pal.red_bg, pal.red_bd),
+                                        LatencyLevel::Elevated => {
+                                            (pal.amber, pal.amber_bg, pal.amber_bd)
+                                        }
+                                        LatencyLevel::Normal => {
+                                            (pal.muted, pal.surface, pal.border)
+                                        }
+                                    };
+                                    el.child(
+                                        pill_badge(tag, tag_fg, tag_bg, tag_bd)
+                                            .font_family(mono.clone()),
+                                    )
+                                })
+                                .child(div().text_color(pal.faint).child("·"))
+                                .child(div().text_color(muted).child(SharedString::from(abs_ts_text))),
+                        )
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -9663,33 +9700,6 @@ impl Render for WirefinApp {
                     .on_action(cx.listener(Self::on_open_expert_info))
                     .on_action(cx.listener(Self::on_open_stats))
             })
-    }
-}
-
-fn classify_packet_anomaly(pkt: &DecodedPacket) -> Option<(bool, String)> {
-    match pkt.direction {
-        Direction::Error => Some((true, pkt.summary.clone())),
-        Direction::Retransmission => Some((false, crate::tr_fmt!("TCP 重传 · {}", "TCP Retransmission · {}", pkt.summary))),
-        _ => {
-            let lower = pkt.summary.to_ascii_lowercase();
-            if lower.contains("rst")
-                || lower.contains("alert")
-                || lower.contains("timeout")
-                || lower.contains("nxdomain")
-                || lower.contains("servfail")
-                || lower.contains("refused")
-                || lower.contains("unreachable")
-            {
-                Some((true, pkt.summary.clone()))
-            } else if lower.contains("retrans")
-                || lower.contains("dup ack")
-                || lower.contains("zero window")
-            {
-                Some((false, pkt.summary.clone()))
-            } else {
-                None
-            }
-        }
     }
 }
 
