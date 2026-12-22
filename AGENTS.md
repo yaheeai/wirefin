@@ -1,0 +1,41 @@
+---
+description: Wirefin workspace rules covering Git auto-commit with bilingual summaries, Rust toolchain & release builds, and macOS HIG desktop UI standards.
+---
+
+# Wirefin Project Rules / Wirefin 项目开发规范
+
+## 1. Git Workflow / Git 自动提交规范
+
+- **Auto-Commit Every Change**：每次改动并验证通过后，自动执行 `git add` 与 `git commit`（不等待用户再次提醒），保持工作树干净。
+- **Bilingual Commit Messages**：所有 commit 摘要与要点尽量使用**中英双语**格式，例如：
+  - `feat(desktop): <English summary> / <中文摘要>`
+  - `fix(capture): <English summary> / <中文摘要>`
+
+## 2. Rust Toolchain & Build Verification / 工具链与编译验证
+
+- 本项目要求 Rust `1.100+`（Edition 2024，`unsafe_code = "forbid"`）。当本机同时安装了 Homebrew Rust 与 `rustup` 时，必须显式使用 `rustup` stable 工具链运行 `cargo`、`RUSTC` 和 `RUSTDOC`：
+  ```bash
+  export RUSTC="$(rustup which --toolchain stable rustc)"
+  export RUSTDOC="$(rustup which --toolchain stable rustdoc)"
+  export CARGO="$(rustup which --toolchain stable cargo)"
+  "$CARGO" test --workspace
+  ```
+- **Desktop Release Sync**：每次修改 `apps/wirefin-desktop` 后，除跑全量 `cargo test --workspace` 外，**必须同步编译 `--release`**（`"$CARGO" build --release -p wirefin-desktop`），确保 `target/release/wirefin-desktop` 始终为最新可直接运行的客户端二进制。
+
+## 3. Desktop UI Design & Engineering Rules / 桌面端 UI 规范
+
+- 以 `docs/UI_DESIGN_SPEC.md` 作为唯一视觉与交互事实来源，新增任何页面、面板、菜单或弹窗均须复用：
+  - `apps/wirefin-desktop/src/ui_tokens.rs`（7 级整数 pt 字阶 `FONT_*`、同心倒角 `RADIUS_*`、4px 间距网格 `SPACE_*`、统一 `UiPalette` 与 `apply_wirefin_theme`）
+  - `apps/wirefin-desktop/src/ui_kit/`（`modal`、`menu`、`button`、`badge`、`panel`、`icon`）
+- **Hard Guardrails（单测自动拦截）**：
+  - 禁止在业务视图和 `ui_kit/` 中出现 `.text_xs()` / `.text_sm()` / `.text_base()` / `.text_lg()`、裸 `.text_size(px(...))`、裸 `.rounded(px(...))`、裸 `hsla(...)` 或旧 `tokens::TEXT_*`。
+  - 禁止使用 Emoji 或杂乱 Unicode 符号作为结构化控件图标；统一使用 `gpui_kit::assets::AllAssets` + `IconName` Lucide 矢量图标。
+  - 提交前须确保 `ui_tokens::tests::desktop_views_comply_with_ui_design_spec` 通过。
+- **Cross-Platform Menus & Highlight / 跨平台菜单与高亮**：
+  - 顶层应用菜单统一定义在 `apps/wirefin-desktop/src/app_menus.rs`：**macOS** 放在 Apple 系统原生顶部菜单栏（`cx.set_menus`，窗内 TitleBar 不放冗余文本菜单）；**Windows / Linux** 在窗内 TitleBar 左侧通过 `AppMenuBar`（读取 `GlobalState::app_menus`）锚定渲染，严禁写死下拉菜单坐标。
+  - 在 `bind_app_keys` 中，所有挂入应用菜单栏的动作必须先注册带 `cmd-`/`ctrl-` 修饰键的快捷键，再注册单键工作区快捷键（`a`/`t`/`/`），防止 macOS AppKit 拦截输入框内的字母输入。
+  - GPUI 自绘菜单与右键菜单悬停高亮统一采用 **Apple 系统蓝底白字**（`pal.primary` 背景 + `pal.primary_fg` 纯白前景，含图标与右侧快捷键同步反白）；危险项采用红底白字。
+  - 「文件」菜单仅保留打开与导出操作；清空捕获归入「捕获」菜单。
+- **Capture UX & i18n / 抓包交互与国际化**：
+  - 已绑定有效网卡且抓包权限就绪时，点击开始抓包按钮应直接启动抓包，不再二次弹出选口窗；网卡状态统一展示为 `UP` / `DOWN`。
+  - 任何词条增改须同时维护 `apps/wirefin-desktop/locales/zh-CN.json` 与 `en-US.json` 的 100% 键一致（确保 `i18n::tests::locale_dictionaries_have_full_key_parity` 通过）。
