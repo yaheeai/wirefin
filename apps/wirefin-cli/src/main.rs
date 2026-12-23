@@ -16,9 +16,9 @@ use wirefin_capture::{CaptureConfig, PacketSource, check_capture_permission};
 use wirefin_core::Severity;
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, McpClientKind, McpInstallOptions, McpServer,
-    McpTransportMode, detect_mcp_clients, install_mcp_for_client, render_claude_cli_commands,
-    render_mcp_json_snippet, resolve_wirefin_cli_path, run_http_blocking, uninstall_mcp_for_client,
-    validate_loopback_host,
+    McpTransportMode, detect_mcp_clients, install_mcp_for_client, load_mcp_settings,
+    render_claude_cli_commands, render_mcp_json_snippet, resolve_wirefin_cli_path,
+    run_http_blocking, uninstall_mcp_for_client, validate_loopback_host,
 };
 
 /// Wirefin — 会话链优先的网络抓包、全协议深度拆包与 AI/MCP 排障命令行工具。
@@ -748,8 +748,9 @@ fn run_mcp(
     file: Option<&PathBuf>,
     no_redact: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let local_cfg = load_mcp_settings();
     let mut server = McpServer::new();
-    server.redactor.enabled = !no_redact;
+    server.redactor.enabled = !no_redact && local_cfg.redact_secrets;
     if let Some(path) = file {
         let bytes = fs::read(path)?;
         let cap = read_capture_with_secrets(&bytes)?;
@@ -769,6 +770,13 @@ fn run_mcp(
         run_http_blocking(Arc::new(Mutex::new(server)), cfg)?;
         return Ok(());
     }
+
+    if !local_cfg.stdio_enabled {
+        return Err(
+            "Wirefin stdio MCP is disabled in settings (enable it in Settings -> MCP)".into(),
+        );
+    }
+    server.set_allow_live_capture(local_cfg.stdio_allow_capture);
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -856,7 +864,16 @@ fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
         McpAction::Status => {
             let bin = resolve_wirefin_cli_path();
             let perm = check_capture_permission();
+            let local_cfg = load_mcp_settings();
             println!("Wirefin CLI   : {bin}");
+            println!(
+                "stdio MCP     : {}",
+                if local_cfg.stdio_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
             println!(
                 "Live Capture  : {}",
                 if perm.is_ready() {
@@ -865,7 +882,15 @@ fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
                     perm.hint().unwrap_or("NEEDS BPF/CAPTURE PERMISSION")
                 }
             );
-            println!("Loopback HTTP : http://127.0.0.1:{DEFAULT_HTTP_PORT}/mcp (loopback-only)");
+            println!(
+                "Loopback HTTP : http://127.0.0.1:{}/mcp (loopback-only, {})",
+                local_cfg.http_port,
+                if local_cfg.http_autostart {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
             println!("\nAI Clients:");
             for st in detect_mcp_clients() {
                 let det = if st.detected { "detected" } else { "not found" };

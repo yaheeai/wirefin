@@ -163,12 +163,16 @@ pub struct McpInstallOptions {
     pub auth_token: Option<String>,
 }
 
-/// Persisted local Wirefin HTTP MCP settings (`~/.config/wirefin/mcp.json`).
+/// Persisted local Wirefin MCP settings (`~/.config/wirefin/mcp.json`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpLocalSettings {
     pub http_port: u16,
     pub http_autostart: bool,
     pub http_token: String,
+    pub stdio_enabled: bool,
+    pub stdio_allow_capture: bool,
+    pub redact_secrets: bool,
+    pub custom_cli_path: String,
 }
 
 impl Default for McpLocalSettings {
@@ -177,6 +181,10 @@ impl Default for McpLocalSettings {
             http_port: DEFAULT_HTTP_PORT,
             http_autostart: false,
             http_token: String::new(),
+            stdio_enabled: true,
+            stdio_allow_capture: true,
+            redact_secrets: true,
+            custom_cli_path: String::new(),
         }
     }
 }
@@ -213,6 +221,18 @@ pub fn load_mcp_settings_from(path: &Path) -> McpLocalSettings {
     if let Some(token) = val.get("http_token").and_then(Value::as_str) {
         settings.http_token = token.to_string();
     }
+    if let Some(stdio_enabled) = val.get("stdio_enabled").and_then(Value::as_bool) {
+        settings.stdio_enabled = stdio_enabled;
+    }
+    if let Some(allow_cap) = val.get("stdio_allow_capture").and_then(Value::as_bool) {
+        settings.stdio_allow_capture = allow_cap;
+    }
+    if let Some(redact) = val.get("redact_secrets").and_then(Value::as_bool) {
+        settings.redact_secrets = redact;
+    }
+    if let Some(cli_path) = val.get("custom_cli_path").and_then(Value::as_str) {
+        settings.custom_cli_path = cli_path.to_string();
+    }
     settings
 }
 
@@ -228,6 +248,10 @@ pub fn save_mcp_settings_to(path: &Path, settings: &McpLocalSettings) -> Result<
         "http_port": settings.http_port,
         "http_autostart": settings.http_autostart,
         "http_token": settings.http_token,
+        "stdio_enabled": settings.stdio_enabled,
+        "stdio_allow_capture": settings.stdio_allow_capture,
+        "redact_secrets": settings.redact_secrets,
+        "custom_cli_path": settings.custom_cli_path,
     });
     let pretty = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("failed to serialize MCP settings: {e}"))?;
@@ -345,6 +369,59 @@ pub fn uninstall_mcp_at(
         McpClientKind::Codex => uninstall_codex_toml(path, mode),
         _ => uninstall_json_client(path, mode),
     }
+}
+
+/// Renders the exact format snippet (JSON or TOML) for a specific client or generic JSON.
+pub fn render_client_config_preview(
+    kind: Option<McpClientKind>,
+    opts: &McpInstallOptions,
+) -> (&'static str, String) {
+    match kind {
+        Some(McpClientKind::Codex) => ("TOML", render_codex_toml_snippet(opts)),
+        Some(client) => {
+            let mut servers = Map::new();
+            if matches!(opts.mode, McpTransportMode::Stdio | McpTransportMode::Both) {
+                servers.insert(STDIO_SERVER_NAME.to_string(), build_stdio_json_entry(opts));
+            }
+            if matches!(opts.mode, McpTransportMode::Http | McpTransportMode::Both) {
+                servers.insert(
+                    HTTP_SERVER_NAME.to_string(),
+                    build_http_json_entry(client, opts),
+                );
+            }
+            let text = serde_json::to_string_pretty(&json!({ "mcpServers": servers }))
+                .unwrap_or_else(|_| "{}".to_string());
+            ("JSON", text)
+        }
+        None => ("JSON", render_mcp_json_snippet(opts)),
+    }
+}
+
+pub fn render_codex_toml_snippet(opts: &McpInstallOptions) -> String {
+    let mut out = String::new();
+    if matches!(opts.mode, McpTransportMode::Stdio | McpTransportMode::Both) {
+        out.push_str("[mcp_servers.wirefin]\n");
+        out.push_str(&format!(
+            "command = \"{}\"\n",
+            toml_escape(&opts.binary_path)
+        ));
+        out.push_str("args = [\"mcp\", \"--stdio\"]\n");
+    }
+    if matches!(opts.mode, McpTransportMode::Http | McpTransportMode::Both) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[mcp_servers.wirefin-live]\n");
+        out.push_str(&format!("url = \"{}\"\n", toml_escape(&opts.http_url)));
+        if let Some(tok) = normalized_token(&opts.auth_token) {
+            out.push_str("\n[mcp_servers.wirefin-live.http_headers]\n");
+            out.push_str(&format!(
+                "Authorization = \"Bearer {}\"\n",
+                toml_escape(tok)
+            ));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 pub fn render_mcp_json_snippet(opts: &McpInstallOptions) -> String {

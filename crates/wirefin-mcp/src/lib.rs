@@ -10,9 +10,9 @@ pub use installer::{
     McpClientKind, McpClientStatus, McpInstallOptions, McpLocalSettings, McpTransportMode,
     default_mcp_settings_path, detect_mcp_clients, detect_mcp_clients_in_home,
     generate_random_token, install_mcp_at, install_mcp_for_client, load_mcp_settings,
-    load_mcp_settings_from, render_claude_cli_commands, render_mcp_json_snippet,
-    resolve_wirefin_cli_path, save_mcp_settings, save_mcp_settings_to, uninstall_mcp_at,
-    uninstall_mcp_for_client,
+    load_mcp_settings_from, render_claude_cli_commands, render_client_config_preview,
+    render_codex_toml_snippet, render_mcp_json_snippet, resolve_wirefin_cli_path,
+    save_mcp_settings, save_mcp_settings_to, uninstall_mcp_at, uninstall_mcp_for_client,
 };
 pub use server::{LIVE_CAPTURE_TOOL_NAMES, McpServer, READONLY_TOOL_NAMES, TOOL_NAMES};
 
@@ -801,11 +801,32 @@ mod tests {
             http_port: 19999,
             http_autostart: true,
             http_token: "abc123def456".to_string(),
+            stdio_enabled: false,
+            stdio_allow_capture: false,
+            redact_secrets: false,
+            custom_cli_path: "/opt/bin/wirefin".to_string(),
         };
         save_mcp_settings_to(&cfg_path, &settings).unwrap();
         let loaded = load_mcp_settings_from(&cfg_path);
         assert_eq!(loaded, settings);
         assert_eq!(generate_random_token().len(), 32);
+
+        let opts = McpInstallOptions {
+            mode: McpTransportMode::Both,
+            binary_path: "/opt/bin/wirefin".to_string(),
+            http_url: "http://127.0.0.1:17890/mcp".to_string(),
+            auth_token: Some("tok".to_string()),
+        };
+        let (fmt_codex, body_codex) =
+            render_client_config_preview(Some(McpClientKind::Codex), &opts);
+        assert_eq!(fmt_codex, "TOML");
+        assert!(body_codex.contains("[mcp_servers.wirefin]"));
+        assert!(body_codex.contains("[mcp_servers.wirefin-live.http_headers]"));
+
+        let (fmt_agy, body_agy) =
+            render_client_config_preview(Some(McpClientKind::Antigravity), &opts);
+        assert_eq!(fmt_agy, "JSON");
+        assert!(body_agy.contains("\"serverUrl\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
