@@ -3747,9 +3747,107 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn set_language_preference(&mut self, pref: LanguagePreference, cx: &mut Context<Self>) {
+    fn refresh_input_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.app_settings.language.resolve();
+        self.search_input.update(cx, |inp, cx| {
+            inp.set_placeholder(
+                crate::i18n::tr("搜索 Host/端口，或 ip.addr == / tcp.port == 443"),
+                window,
+                cx,
+            );
+        });
+        self.ai_prov_name_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.prov.field.name_ph"), window, cx);
+        });
+        self.ai_endpoint_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.prov.field.base_url_ph"), window, cx);
+        });
+        self.ai_prov_models_url_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.prov.field.models_url_ph"), window, cx);
+        });
+        self.ai_prov_proxy_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.prov.field.proxy_ph"), window, cx);
+        });
+        self.ai_prov_api_key_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.prov.field.api_key_ph"), window, cx);
+        });
+        self.ai_env_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.prov.field.env_fallback_ph"), window, cx);
+        });
+        self.ai_prov_headers_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.prov.field.headers_ph"), window, cx);
+        });
+        self.ai_prompt_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.composer.placeholder"), window, cx);
+        });
+        self.ai_model_input.update(cx, |inp, cx| {
+            inp.set_placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）"), window, cx);
+        });
+        self.ai_custom_cli_input.update(cx, |inp, cx| {
+            inp.set_placeholder(i18n::t(lang, "ai.cli.add_placeholder"), window, cx);
+        });
+        self.bpf_filter_input.update(cx, |inp, cx| {
+            inp.set_placeholder(
+                crate::i18n::tr("例如: not port 5353 / tcp port 443 / host 1.2.3.4"),
+                window,
+                cx,
+            );
+        });
+        self.sslkeylog_input.update(cx, |inp, cx| {
+            inp.set_placeholder(
+                crate::i18n::tr("输入 SSLKEYLOGFILE 路径，例如 ~/sslkeys.log"),
+                window,
+                cx,
+            );
+        });
+        self.tlcp_keylog_input.update(cx, |inp, cx| {
+            inp.set_placeholder(
+                crate::i18n::tr("输入 TLCP 密钥日志路径（CLIENT_RANDOM）"),
+                window,
+                cx,
+            );
+        });
+        self.sm2_endpoint_input.update(cx, |inp, cx| {
+            inp.set_placeholder(crate::i18n::tr("*:443 或 10.0.0.1:443"), window, cx);
+        });
+        self.sm2_keypath_input.update(cx, |inp, cx| {
+            inp.set_placeholder(
+                crate::i18n::tr("SM2 加密私钥路径 (.pem / .key / .der)"),
+                window,
+                cx,
+            );
+        });
+        self.update_feed_input.update(cx, |inp, cx| {
+            inp.set_placeholder(
+                i18n::t(lang, "update.settings.feed_placeholder"),
+                window,
+                cx,
+            );
+        });
+        self.mcp_http_token_input.update(cx, |inp, cx| {
+            inp.set_placeholder(
+                crate::i18n::tr("留空则无需认证（仅限本机 127.0.0.1）"),
+                window,
+                cx,
+            );
+        });
+        self.mcp_cli_path_input.update(cx, |inp, cx| {
+            inp.set_placeholder(crate::i18n::tr("自动"), window, cx);
+        });
+    }
+
+    fn set_language_preference(
+        &mut self,
+        pref: LanguagePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.app_settings.language = pref;
         i18n::set_current_lang(pref.resolve());
+        self.refresh_input_placeholders(window, cx);
+        if self.flows.is_empty() && !self.capture_running {
+            self.source_label = crate::i18n::tr("就绪").to_string();
+        }
         let status_key = match (pref, pref.resolve()) {
             (LanguagePreference::Auto, UiLang::ZhCn) => "lang.status.auto_zh",
             (LanguagePreference::Auto, UiLang::EnUs) => "lang.status.auto_en",
@@ -15822,8 +15920,12 @@ impl WirefinApp {
                                     .border_color(if is_auto { pal.brand } else { border })
                                     .bg(card_bg)
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.set_language_preference(LanguagePreference::Auto, cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_language_preference(
+                                            LanguagePreference::Auto,
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                     .child(
                                         h_flex()
@@ -15874,9 +15976,10 @@ impl WirefinApp {
                                             .border_color(if is_zh { pal.brand } else { border })
                                             .bg(card_bg)
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.set_language_preference(
                                                     LanguagePreference::ZhCn,
+                                                    window,
                                                     cx,
                                                 );
                                             }))
@@ -15923,9 +16026,10 @@ impl WirefinApp {
                                             .border_color(if is_en { pal.brand } else { border })
                                             .bg(card_bg)
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.set_language_preference(
                                                     LanguagePreference::EnUs,
+                                                    window,
                                                     cx,
                                                 );
                                             }))

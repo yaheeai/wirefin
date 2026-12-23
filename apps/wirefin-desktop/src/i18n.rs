@@ -174,4 +174,52 @@ mod tests {
         set_current_lang(UiLang::ZhCn);
         assert_eq!(tr("保存修改"), "保存修改");
     }
+
+    #[test]
+    fn all_tr_chinese_phrases_have_english_translations() {
+        let map = zh_to_en_map();
+        let src = include_str!("app.rs");
+        let needle = "i18n::tr(";
+        let mut rest = src;
+        let mut missing = Vec::new();
+        while let Some(pos) = rest.find(needle) {
+            rest = &rest[pos + needle.len()..];
+            let trimmed = rest.trim_start();
+            let Some(after_open) = trimmed.strip_prefix('"') else {
+                continue;
+            };
+            let mut literal = String::new();
+            let mut chars = after_open.chars();
+            let mut escaped = false;
+            while let Some(ch) = chars.next() {
+                if escaped {
+                    match ch {
+                        'n' => literal.push('\n'),
+                        't' => literal.push('\t'),
+                        'r' => literal.push('\r'),
+                        '\\' => literal.push('\\'),
+                        '"' => literal.push('"'),
+                        other => literal.push(other),
+                    }
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                } else {
+                    literal.push(ch);
+                }
+            }
+            let has_cjk = literal
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            if has_cjk && !map.contains_key(&literal) && !missing.contains(&literal) {
+                missing.push(literal);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "Missing zh-to-en.json translations for i18n::tr(...) strings: {missing:#?}"
+        );
+    }
 }
