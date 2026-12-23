@@ -179,6 +179,7 @@
   "ai.tip.redact_on": "Secret Redaction: ON (masks Tokens / Cookies / Keys before sending; click to disable)",
   "ai.tip.redact_off": "Secret Redaction: OFF (raw credentials will be sent to AI; click to enable)",
   "ai.tip.context_preview": "Preview context digest sent to AI",
+  "ai.tip.send": "Send (Enter to send, Shift+Enter for newline)",
   "ai.history.title": "Conversation History",
   "ai.history.empty": "No saved conversations yet; chats are saved automatically",
   "ai.picker.no_models": "No models configured in Settings yet",

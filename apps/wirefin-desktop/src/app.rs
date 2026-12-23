@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::tooltip::Tooltip;
@@ -725,11 +725,24 @@ impl WirefinApp {
         let ai_prompt_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(4, 8)
+                .submit_on_enter(true)
                 .placeholder(i18n::t(initial_lang_for_ai, "ai.composer.placeholder"))
         });
         cx.observe(&ai_prompt_input, |_this, _, cx| {
             cx.notify();
         })
+        .detach();
+        cx.subscribe_in(
+            &ai_prompt_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary, shift } = *event
+                    && (!shift || secondary)
+                {
+                    this.submit_ai_prompt(window, cx, false);
+                }
+            },
+        )
         .detach();
         let ai_model_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）")));
@@ -1735,6 +1748,26 @@ impl WirefinApp {
         }
 
         parts.join("\n")
+    }
+
+    fn submit_ai_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        allow_empty_hint: bool,
+    ) {
+        if self.ai_in_flight {
+            return;
+        }
+        let q = self.ai_prompt_input.read(cx).value().to_string();
+        if q.trim().is_empty() && !allow_empty_hint {
+            return;
+        }
+        let digest = self.build_ai_context_digest(&q);
+        self.send_ai_question(q, digest, cx);
+        self.ai_prompt_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
     }
 
     fn send_ai_question(&mut self, question: String, digest_text: String, cx: &mut Context<Self>) {
@@ -8562,7 +8595,8 @@ impl WirefinApp {
                                                     ))
                                                     .child(wf_icon(IconName::Eye, tokens::ICON_SM))
                                             })
-                                            .child(
+                                            .child({
+                                                let tip = self.t("ai.tip.send");
                                                 div()
                                                     .id("ai-send")
                                                     .w(tokens::CLOSE_BTN_SIZE)
@@ -8582,29 +8616,19 @@ impl WirefinApp {
                                                     } else {
                                                         pal.primary_fg
                                                     })
+                                                    .tooltip(move |window, cx| {
+                                                        Tooltip::new(tip).build(window, cx)
+                                                    })
                                                     .on_click(cx.listener(
                                                         |this, _, window, cx| {
-                                                            let q = this
-                                                                .ai_prompt_input
-                                                                .read(cx)
-                                                                .value()
-                                                                .to_string();
-                                                            let digest =
-                                                                this.build_ai_context_digest(&q);
-                                                            this.send_ai_question(q, digest, cx);
-                                                            this.ai_prompt_input.update(
-                                                                cx,
-                                                                |inp, cx| {
-                                                                    inp.set_value("", window, cx);
-                                                                },
-                                                            );
+                                                            this.submit_ai_prompt(window, cx, true);
                                                         },
                                                     ))
                                                     .child(wf_icon(
                                                         IconName::ArrowUp,
                                                         tokens::ICON_SM,
-                                                    )),
-                                            ),
+                                                    ))
+                                            }),
                                     ),
                             ),
                     ),

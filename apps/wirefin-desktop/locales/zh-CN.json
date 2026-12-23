@@ -179,6 +179,7 @@
   "ai.tip.redact_on": "敏感信息脱敏：已开启（发送前自动隐藏 Token / Cookie / 密钥，点击关闭）",
   "ai.tip.redact_off": "敏感信息脱敏：已关闭（原始内容将直接发送给 AI，点击开启）",
   "ai.tip.context_preview": "预览发送给 AI 的上下文摘要",
+  "ai.tip.send": "发送（Enter 发送，Shift+Enter 换行）",
   "ai.history.title": "历史会话",
   "ai.history.empty": "暂无历史会话，开始提问后会自动保存",
   "ai.picker.no_models": "尚未在设置中配置可用模型",
