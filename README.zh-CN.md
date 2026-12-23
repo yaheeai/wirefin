@@ -31,7 +31,7 @@
 ## 核心能力
 
 - **会话链优先的双视图工作台**
-  - **左栏（会话与分组）**：支持平铺 / 按服务 / 按本机进程（macOS `libproc`）分组，自动关联前置 DNS 解析、置顶会话与 Display Filter 下拉补全（`ip.addr ==`、`tcp.port ==`、协议与异常筛选）。
+  - **左栏（会话与分组）**：支持平铺 / 按服务 / 按进程分组，自动关联前置 DNS 解析、置顶会话与 Display Filter 下拉补全（`ip.addr ==`、`tcp.port ==`、协议与异常筛选）。
   - **中栏（报文 / 事务双视图）**：支持在「报文时序」与「L7 事务」之间一键切换；以轻量括号轨道线聚合请求/响应、短箭头标示出入站方向、延迟分级着色（`<100ms` / `100–500ms` / `≥500ms`）与一键隐藏纯 ACK。
   - **右栏（L7→L1 深度拆包）**：协议分层树、结构化 JSON / SQL / Headers / Protobuf 载荷查看器，并与原始帧 / 重组流 / 解密明文多源 Hex+ASCII 字节联动。
   - **自由布局体验**：支持任意拖拽分屏、AI 助手独立悬浮窗口、深浅色主题与中英双语实时切换。
@@ -68,7 +68,7 @@
 
 前往 **GitHub Releases** 下载对应平台的安装包：
 
-- **macOS（Apple Silicon `aarch64-apple-darwin`）**：解压 `wirefin-v*-aarch64-apple-darwin.tar.gz`，将 `Wirefin.app` 拖入 `/Applications`，并可按需将 `wirefin` CLI 放入 `/usr/local/bin`。
+- **macOS（Apple Silicon `aarch64-apple-darwin` 与 Intel `x86_64-apple-darwin`）**：解压 `wirefin-v*-<arch>-apple-darwin.tar.gz`，将 `Wirefin.app` 拖入 `/Applications`，并可按需将 `wirefin` CLI 放入 `/usr/local/bin`。
   > **macOS 首次启动提示（未公证开源版）**
   > 开源早期预编译包采用本地 ad-hoc 签名，尚未接入 Apple Notarization 公证。若系统提示「已损坏，无法打开」或无法验证开发者，在终端执行一次即可放行：
   > ```bash
@@ -76,6 +76,7 @@
   > ```
   > 若需在 macOS 上免 `sudo` 实时抓包，按应用内引导配置 `ChmodBPF` 持久化权限即可。
 - **Windows（`x86_64-pc-windows-msvc`）**：解压 `wirefin-v*-x86_64-pc-windows-msvc.zip` 后运行 `wirefin-desktop.exe` 或 `wirefin.exe`。
+- **Linux（`x86_64-unknown-linux-gnu` 与 `aarch64-unknown-linux-gnu`）**：解压 `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz` 后运行 `./wirefin-desktop` 或 `./wirefin`。
 
 ### 方式二：从源码构建
 
@@ -194,7 +195,7 @@ crates/
   wirefin-core       统一领域模型、筛选与选区状态机
   wirefin-protocol   L1–L7 零拷贝解析、TCP 重组、HPACK/HTTP2、9 大 L7 协议与 TLS/TLCP 解密
   wirefin-analyzer   .pcap / .pcapng（含 DSB 密钥）读写、会话链聚合、阶段切分与断口诊断
-  wirefin-capture    跨平台抓包抽象（macOS 原生 libpcap + libproc 进程归因）
+  wirefin-capture    跨平台网络抓包与回放数据源抽象
   wirefin-ai         敏感凭据脱敏、多轮流式 HTTP/CLI 运行器、自主工具下钻协议与持久化
   wirefin-mcp        双模式 MCP Server（stdio + 仅回环 Streamable HTTP，16 工具）与跨客户端安装器
 apps/
@@ -212,15 +213,6 @@ fixtures/            内置确定性演示抓包样本（demo.pcapng）
 - [桌面端 UI 设计与工程规范](docs/UI_DESIGN_SPEC.md)
 - [技术架构与分阶段实施方案](docs/IMPLEMENTATION_PLAN.md)
 - [协议解析扩展指南](CONTRIBUTING_PROTOCOLS.md)
-
-## 里程碑路线图
-
-- [x] **M1**：Rust Workspace 骨架、GPUI 原生窗口、Apple HIG 规范与双端 CI
-- [x] **M2**：`L1–L7` 零拷贝解析、TCP 流重组、9 大企业级 L7 协议与 TLS/TLCP 解密二次拆包
-- [x] **M3**：GPUI 会话链工作台（分组/筛选/Display Filter、双视图时序与括号关联线、结构化载荷与多源 Hex、专家诊断与统计图表、拖拽分屏）
-- [x] **M4**：macOS 原生 `libpcap` + `libproc` 进程级实时抓包、桌面端一键抓包与 ChmodBPF 持久化授权
-- [x] **M5**：双模式 16 工具 MCP 服务（免启动 `stdio` + 仅回环 HTTP + 无头抓包 + 7 大客户端一键接入）与自主下钻流式 AI 助手
-- [ ] **M6**：500k 包性能压测、Windows Npcap 实时抓包后端、Linux 打包与跨平台 `.dmg` / `.msi` 自动发布
 
 ## 参与贡献
 

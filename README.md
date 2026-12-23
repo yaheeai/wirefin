@@ -31,7 +31,7 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 ## Key Capabilities
 
 - **Flow-Chain-First Dual-View Workbench**
-  - **Left Pane**: Group flows flat, by service, or by local process (macOS `libproc`), with automatic upstream DNS correlation, pinning, and display-filter autocomplete (`ip.addr ==`, `tcp.port ==`, protocol & error filters).
+  - **Left Pane**: Group flows flat, by service, or by process, with automatic upstream DNS correlation, pinning, and display-filter autocomplete (`ip.addr ==`, `tcp.port ==`, protocol & error filters).
   - **Center Pane**: Switch between **Packet Timeline** and **L7 Transaction** views with lightweight bracket rails grouping request/response pairs, directional arrows, latency color coding (`<100ms` / `100–500ms` / `≥500ms`), and one-click *Hide Pure ACK*.
   - **Right Pane**: L7→L1 protocol tree, structured JSON/SQL/Headers/Protobuf payload viewer, and synchronized Hex+ASCII across raw frames, reassembled TCP streams, and decrypted plaintext.
   - **Flexible Workspace**: Drag-and-drop split panes, pop-out floating AI window, full light/dark themes, and bilingual UI (English / Simplified Chinese).
@@ -68,7 +68,7 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 
 Download the latest archive for your platform from **GitHub Releases**:
 
-- **macOS (Apple Silicon `aarch64-apple-darwin`)**: Extract `wirefin-v*-aarch64-apple-darwin.tar.gz`, drag `Wirefin.app` into `/Applications`, and optionally install the CLI (`wirefin`) into `/usr/local/bin`.
+- **macOS (Apple Silicon `aarch64-apple-darwin` & Intel `x86_64-apple-darwin`)**: Extract `wirefin-v*-<arch>-apple-darwin.tar.gz`, drag `Wirefin.app` into `/Applications`, and optionally install the CLI (`wirefin`) into `/usr/local/bin`.
   > **macOS First-Launch Note (Unsigned Open-Source Build)**
   > Prebuilt open-source releases are currently ad-hoc signed without Apple notarization. If macOS Gatekeeper reports *"Wirefin is damaged and can't be opened"* or blocks launch, remove the quarantine attribute once:
   > ```bash
@@ -76,6 +76,7 @@ Download the latest archive for your platform from **GitHub Releases**:
   > ```
   > For live capture without `sudo` on macOS, install BPF permissions (`ChmodBPF` or `wirefin` in-app setup guide).
 - **Windows (`x86_64-pc-windows-msvc`)**: Extract `wirefin-v*-x86_64-pc-windows-msvc.zip` and run `wirefin-desktop.exe` or `wirefin.exe`.
+- **Linux (`x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu`)**: Extract `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz` and run `./wirefin-desktop` or `./wirefin`.
 
 ### Option 2: Build from Source
 
@@ -157,7 +158,7 @@ wirefin expert fixtures/demo.pcapng [--severity error] [--json]
 # Follow reassembled stream (json / text / hex)
 wirefin follow fixtures/demo.pcapng 2 --format json
 
-# List network interfaces & capture live traffic (macOS libpcap + libproc)
+# List network interfaces & capture live traffic
 wirefin interfaces
 wirefin capture --iface en0 --duration 10 --out live.pcapng
 ```
@@ -194,7 +195,7 @@ crates/
   wirefin-core       Domain models, display-filter & selection state machine
   wirefin-protocol   Zero-copy L1–L7 parsers, TCP reassembly, HPACK/HTTP2, 9 L7 dissectors, TLS/TLCP crypto
   wirefin-analyzer   .pcap / .pcapng (with DSB secrets) I/O, flow-chain aggregation, phase splitting & diagnostics
-  wirefin-capture    Cross-platform capture abstraction (macOS native libpcap + libproc attribution)
+  wirefin-capture    Cross-platform packet capture & replay abstraction
   wirefin-ai         Secret redaction, multi-turn streaming HTTP/CLI runners, tool-calling loop & session store
   wirefin-mcp        Dual-mode MCP Server (stdio + loopback-only Streamable HTTP, 16 tools) & client installer
 apps/
@@ -212,15 +213,6 @@ fixtures/            Deterministic sample capture (demo.pcapng)
 - [Desktop UI Design & Engineering Spec](docs/UI_DESIGN_SPEC.md)
 - [Architecture & Phased Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
 - [Protocol Dissector Contribution Guide](CONTRIBUTING_PROTOCOLS.md)
-
-## Roadmap
-
-- [x] **M1**: Rust workspace skeleton, native GPUI shell, Apple HIG design tokens & cross-platform CI
-- [x] **M2**: Zero-copy L1–L7 parsers, TCP stream reassembly, 9 enterprise L7 dissectors & TLS/TLCP decryption
-- [x] **M3**: GPUI flow-chain desktop workbench (grouping, display filter, dual timeline/transaction views, bracket rails, structured payload & multi-source Hex, expert diagnostics, draggable splits)
-- [x] **M4**: macOS native `libpcap` + `libproc` process-attributed live capture & persistent ChmodBPF setup
-- [x] **M5**: Dual-mode 16-tool MCP server (`stdio` + loopback-only HTTP + headless capture + 7-client installer) & autonomous tool-calling AI assistant
-- [ ] **M6**: 500k-packet stress benchmarks, Windows Npcap live-capture backend, Linux packaging & automated `.dmg` / `.msi` installers
 
 ## Contributing
 
