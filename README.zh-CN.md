@@ -66,7 +66,7 @@
 
 ### 方式一：下载预编译 Release
 
-前往 **GitHub Releases** 下载对应平台的安装包：
+前往 **[GitHub Releases](https://github.com/yaheeai/wirefin/releases)** 下载对应平台的安装包：
 
 - **macOS（Apple Silicon `aarch64-apple-darwin` 与 Intel `x86_64-apple-darwin`）**：解压 `wirefin-v*-<arch>-apple-darwin.tar.gz`，将 `Wirefin.app` 拖入 `/Applications`，并可按需将 `wirefin` CLI 放入 `/usr/local/bin`。
   > **macOS 首次启动提示（未公证开源版）**
@@ -83,7 +83,7 @@
 需要 **Rust `1.100+`**（Edition 2024）。若本机同时安装了 Homebrew Rust 与 `rustup`，请显式使用 `rustup` stable 工具链：
 
 ```bash
-git clone https://github.com/<owner>/wirefin.git
+git clone https://github.com/yaheeai/wirefin.git
 cd wirefin
 
 export RUSTC="$(rustup which --toolchain stable rustc)"
@@ -216,7 +216,11 @@ fixtures/            内置确定性演示抓包样本（demo.pcapng）
 
 ## 参与贡献
 
-欢迎提交 PR 与 Issue——特别是新增 L7 协议解析器、Windows/Linux 抓包后端与脱敏回归样本。扩展协议解析器请参考 [CONTRIBUTING_PROTOCOLS.md](CONTRIBUTING_PROTOCOLS.md)。
+欢迎提交 PR 与 Issue——特别是新增 L7 协议解析器、Windows/Linux 抓包后端与脱敏回归样本。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CONTRIBUTING_PROTOCOLS.md](CONTRIBUTING_PROTOCOLS.md)。
+
+## 安全反馈
+
+如发现协议解析异常、内存/拒绝服务问题或权限相关安全隐患，请勿公开提交 Issue，请参阅 [SECURITY.md](SECURITY.md) 私下报告。
 
 ## 开源许可
 

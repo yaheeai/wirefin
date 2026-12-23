@@ -66,7 +66,7 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 
 ### Option 1: Download Prebuilt Releases
 
-Download the latest archive for your platform from **GitHub Releases**:
+Download the latest archive for your platform from **[GitHub Releases](https://github.com/yaheeai/wirefin/releases)**:
 
 - **macOS (Apple Silicon `aarch64-apple-darwin` & Intel `x86_64-apple-darwin`)**: Extract `wirefin-v*-<arch>-apple-darwin.tar.gz`, drag `Wirefin.app` into `/Applications`, and optionally install the CLI (`wirefin`) into `/usr/local/bin`.
   > **macOS First-Launch Note (Unsigned Open-Source Build)**
@@ -83,7 +83,7 @@ Download the latest archive for your platform from **GitHub Releases**:
 Requires **Rust `1.100+`** (Edition 2024). If you have both Homebrew Rust and `rustup` installed on macOS, make sure to invoke the `rustup` stable toolchain:
 
 ```bash
-git clone https://github.com/<owner>/wirefin.git
+git clone https://github.com/yaheeai/wirefin.git
 cd wirefin
 
 export RUSTC="$(rustup which --toolchain stable rustc)"
@@ -216,7 +216,11 @@ fixtures/            Deterministic sample capture (demo.pcapng)
 
 ## Contributing
 
-Contributions are welcome — especially new L7 protocol dissectors, Windows/Linux capture backends, and real-world anonymized `.pcapng` regression fixtures. Please see [CONTRIBUTING_PROTOCOLS.md](CONTRIBUTING_PROTOCOLS.md) to get started with protocol plugins.
+Contributions are welcome — especially new L7 protocol dissectors, Windows/Linux capture backends, and real-world anonymized `.pcapng` regression fixtures. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CONTRIBUTING_PROTOCOLS.md](CONTRIBUTING_PROTOCOLS.md) to get started.
+
+## Security
+
+To report a security vulnerability (such as a parser crash or capture privilege issue), please see [SECURITY.md](SECURITY.md).
 
 ## License
 

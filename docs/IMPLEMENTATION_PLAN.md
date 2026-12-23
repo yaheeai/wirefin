@@ -1,7 +1,7 @@
 # Wirefin 技术架构与分阶段实施方案
 
-> **项目路径**：`/Users/xiaozhu/Documents/开发/wirefin`  
-> **参考原型**：[wirefin-prototype.html](file:///Users/xiaozhu/Documents/开发/wirefin/prototype/wirefin-prototype.html)（v7 定稿）  
+> **项目仓库**：`https://github.com/yaheeai/wirefin`  
+> **参考原型**：[wirefin-prototype.html](../prototype/wirefin-prototype.html)（v7 定稿）  
 > **目标平台**：macOS（Apple Silicon / Intel）与 Windows（x64 / ARM64），核心层天然兼容 Linux  
 > **技术栈**：Rust Workspace（Core-First） + GPUI & `gpui-component` + `rmcp`（Headless MCP）
 
@@ -62,7 +62,7 @@ flowchart TB
 ### 目录规划
 
 ```text
-/Users/xiaozhu/Documents/开发/wirefin/
+wirefin/
 ├── Cargo.toml                      # Rust Workspace 根配置与统一依赖版本锁
 ├── prototype/
 │   └── wirefin-prototype.html      # 交互原型蓝图 (v7 定稿)
@@ -232,7 +232,7 @@ pub struct FieldSpan {
 
 ### Milestone 1：Workspace 骨架 + 首个 GPUI 原生窗口与双端 CI
 - **范围**：
-  - 在 `/Users/xiaozhu/Documents/开发/wirefin` 初始化 Git 与 Rust Workspace（6 个核心 crate + 2 个 app）。
+  - 在仓库根目录初始化 Git 与 Rust Workspace（6 个核心 crate + 2 个 app）。
   - 锁定当前兼容的 `gpui` 与 `gpui-component` 版本，跑通本地 macOS 编译启动。
   - 实现极简深/浅双主题 Token、顶栏菜单骨架、可拖拽三栏布局与快捷键绑定（`/`、`T`、`A`、`⌘,`、`Esc`）。
   - 配置 `.github/workflows/ci.yml`，从第一天起在 `macos-latest` 与 `windows-latest` 上校验核心与桌面端编译。
@@ -294,7 +294,7 @@ pub struct FieldSpan {
 
 ## 确认与下一步
 
-请审阅这份实施方案（同步保存在 `/Users/xiaozhu/Documents/开发/wirefin/docs/IMPLEMENTATION_PLAN.md`）。如果你确认没有需要调整的地方，我将立刻执行 **Milestone 1**：初始化 `/Users/xiaozhu/Documents/开发/wirefin` 的 Git 仓库与 Rust Workspace 骨架，并验证本机 `gpui` + `gpui-component` 编译，跑通 Wirefin 的第一个原生桌面窗口！
+请审阅这份实施方案（同步保存在 `docs/IMPLEMENTATION_PLAN.md`）。如果你确认没有需要调整的地方，我将立刻执行 **Milestone 1**：初始化仓库的 Git 与 Rust Workspace 骨架，并验证本机 `gpui` + `gpui-component` 编译，跑通 Wirefin 的第一个原生桌面窗口！
 
 ---
 

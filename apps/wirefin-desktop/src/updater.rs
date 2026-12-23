@@ -375,16 +375,25 @@ pub fn parse_update_manifest(raw_json: &str) -> Result<UpdateReleaseInfo, String
     )
 }
 
+pub const DEFAULT_UPDATE_FEED_URL: &str =
+    "https://api.github.com/repos/yaheeai/wirefin/releases/latest";
+
 pub fn effective_feed_url(settings_url: &str) -> Option<String> {
     if let Ok(env_url) = std::env::var("WIREFIN_UPDATE_FEED_URL") {
         let trimmed = env_url.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "off" | "none" | "disabled" | "false"
+        ) {
+            return None;
+        }
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
     let trimmed = settings_url.trim();
     if trimmed.is_empty() {
-        None
+        Some(DEFAULT_UPDATE_FEED_URL.to_string())
     } else {
         Some(trimmed.to_string())
     }
@@ -983,5 +992,19 @@ mod tests {
             message: "bad feed".to_string(),
         };
         assert!(!err_no_release.has_actionable_update());
+    }
+
+    #[test]
+    fn effective_feed_url_defaults_to_github_releases() {
+        if std::env::var("WIREFIN_UPDATE_FEED_URL").is_err() {
+            assert_eq!(
+                effective_feed_url("").as_deref(),
+                Some(DEFAULT_UPDATE_FEED_URL)
+            );
+            assert_eq!(
+                effective_feed_url("https://custom.example.org/latest.json").as_deref(),
+                Some("https://custom.example.org/latest.json")
+            );
+        }
     }
 }

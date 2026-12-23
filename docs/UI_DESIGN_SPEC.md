@@ -25,7 +25,7 @@ Wirefin 是一款面向开发者的**高信息密度网络抓包与排障工作�
 
 ## 2. 现有代码库 UI 现状审计
 
-基于对当前桌面端（[app.rs](file:///Users/xiaozhu/Documents/开发/wirefin/apps/wirefin-desktop/src/app.rs) 共 10,613 行、[ui_tokens.rs](file:///Users/xiaozhu/Documents/开发/wirefin/apps/wirefin-desktop/src/ui_tokens.rs) 共 63 行、[main.rs](file:///Users/xiaozhu/Documents/开发/wirefin/apps/wirefin-desktop/src/main.rs)）的静态扫描，当前最突出的 6 类不统一问题如下：
+基于对当前桌面端（[app.rs](../apps/wirefin-desktop/src/app.rs) 共 10,613 行、[ui_tokens.rs](../apps/wirefin-desktop/src/ui_tokens.rs) 共 63 行、[main.rs](../apps/wirefin-desktop/src/main.rs)）的静态扫描，当前最突出的 6 类不统一问题如下：
 
 | 维度 | 现状实测问题 | 带来的直接缺陷 |
 | :--- | :--- | :--- |
@@ -264,7 +264,7 @@ $$R_{\text{inner}} = \max(R_{\text{outer}} - P_{\text{inset}},\ 3\text{px})$$
 ### 8.1 矢量图标规范
 
 - **统一来源**：`gpui_kit::component::Icon` + `gpui_kit::assets::IconName`（Lucide 线性图标）。
-  - **资源包注意点**：当前 [main.rs](file:///Users/xiaozhu/Documents/开发/wirefin/apps/wirefin-desktop/src/main.rs) 注册的是精简包 `gpui_kit::assets::Assets`（约 100 个常用组件图标，含 `Sun / Moon / Settings / Close / Palette / Globe / RefreshCw / Bot / Network / SquareTerminal / ChevronDown / Check / Copy / Search / Play / Pause / Square / ArrowUp / ArrowDown` 等）；若需使用全量 Lucide 图标（如 `Sparkles / Keyboard / Plug / Pin`），须在 `main.rs` 切换为 `gpui_kit::assets::AllAssets`（或使用 `icon_assets!` 按需打包），避免图标渲染为空白。
+  - **资源包注意点**：当前 [main.rs](../apps/wirefin-desktop/src/main.rs) 注册的是精简包 `gpui_kit::assets::Assets`（约 100 个常用组件图标，含 `Sun / Moon / Settings / Close / Palette / Globe / RefreshCw / Bot / Network / SquareTerminal / ChevronDown / Check / Copy / Search / Play / Pause / Square / ArrowUp / ArrowDown` 等）；若需使用全量 Lucide 图标（如 `Sparkles / Keyboard / Plug / Pin`），须在 `main.rs` 切换为 `gpui_kit::assets::AllAssets`（或使用 `icon_assets!` 按需打包），避免图标渲染为空白。
 - **4 档标准尺寸**：
   - `ICON_XS = 12px`：行内折叠箭头、下拉小箭头 `ChevronDown`、徽章内小图标
   - `ICON_SM = 14px`：按钮图标、菜单左槽图标、顶栏工具图标、表单前缀图标
@@ -475,15 +475,15 @@ pub mod tokens {
 规范定稿后，按以下 3 个独立可编译、可验收的阶段对现有桌面端执行改造，避免一次性大爆炸重构：
 
 - **阶段 A — 底座建设（低风险）**
-  - 扩充 [ui_tokens.rs](file:///Users/xiaozhu/Documents/开发/wirefin/apps/wirefin-desktop/src/ui_tokens.rs)（并迁入 `UiPalette` 与 `proto_colors`，补齐同心圆角与尺寸单测）。
-  - 在 [main.rs](file:///Users/xiaozhu/Documents/开发/wirefin/apps/wirefin-desktop/src/main.rs) 接入 `gpui_kit::component::Root`，为锚定下拉菜单、Popover 和二级弹层打通底层托管。
+  - 扩充 [ui_tokens.rs](../apps/wirefin-desktop/src/ui_tokens.rs)（并迁入 `UiPalette` 与 `proto_colors`，补齐同心圆角与尺寸单测）。
+  - 在 [main.rs](../apps/wirefin-desktop/src/main.rs) 接入 `gpui_kit::component::Root`，为锚定下拉菜单、Popover 和二级弹层打通底层托管。
   - 建立 `apps/wirefin-desktop/src/ui_kit/` 核心 6 个组件模块（`modal` / `menu` / `button` / `badge` / `panel` / `form`）。
 - **阶段 B — 高痛点体验统一（立竿见影）**
   - 重构顶栏与菜单系统：消除 `left(px(148./196./248.))` 魔法坐标，对齐顶栏按钮 `26px` 统一高度，用 Lucide 矢量图标替换所有 Unicode 符号，接入智能翻转右键菜单并补齐 Packet 右键菜单。
   - 将 7 个 Modal 全部切换至 `ModalShell`（补齐缺失的 `.occlude()` 与边距，清理 `rounded_t`/`rounded_bl` 补丁）。
   - 调整四栏挂载顺序为 `FLOWS → TIMEFLOW → Packet → AI`。
 - **阶段 C — 全量收敛与防退化**
-  - 清理 [app.rs](file:///Users/xiaozhu/Documents/开发/wirefin/apps/wirefin-desktop/src/app.rs) 残余裸字号、裸圆角与 85 处裸 `hsla(...)`，并逐步将主要视图拆入 `views/`。
+  - 清理 [app.rs](../apps/wirefin-desktop/src/app.rs) 残余裸字号、裸圆角与 85 处裸 `hsla(...)`，并逐步将主要视图拆入 `views/`。
   - 在深色/浅色 × 中文/英文 × 最小窗口 (`1040×640`) 4 组矩阵下完成全量视觉验收，开启 CI 规范守卫。
 
 ---

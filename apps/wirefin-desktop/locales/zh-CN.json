@@ -138,7 +138,7 @@
   "update.modal.restart_install": "重启安装",
   "update.modal.bg_hint": "关闭窗口后仍可在后台继续下载",
   "update.settings.feed_label": "更新源地址（JSON Manifest 或 GitHub/Gitea Releases API）",
-  "update.settings.feed_placeholder": "https://example.com/wirefin/latest.json",
+  "update.settings.feed_placeholder": "https://api.github.com/repos/yaheeai/wirefin/releases/latest",
   "update.settings.check_now": "检查更新",
   "update.settings.open_dialog": "打开更新弹窗",
 
