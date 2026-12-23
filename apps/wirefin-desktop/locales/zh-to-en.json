@@ -56,6 +56,8 @@
   "无需打开 Wirefin (stdio)": "Headless (stdio)",
   "命令路径": "Command Path",
   "自动": "Auto",
+  "本机已检测到": "Detected on this Mac",
+  "其他客户端": "Other Clients",
   "客户端配置": "Client Config",
   "通用 JSON": "Generic JSON",
   "复制配置": "Copy Config",

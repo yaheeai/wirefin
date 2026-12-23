@@ -194,7 +194,7 @@ enum McpAction {
         /// 注册模式：stdio（免启动，默认）| http（本地回环实时）| both（双模式共存）
         #[arg(long, default_value = "stdio")]
         mode: String,
-        /// 目标客户端：all（全部已检测到）| claude-code | cursor | codex | gemini | antigravity | claude-desktop
+        /// 目标客户端：all（全部已检测到）| dsh | claude-code | cursor | codex | gemini | antigravity | claude-desktop
         #[arg(long, default_value = "all")]
         client: String,
         /// 本地回环 HTTP MCP 端口（仅绑定 127.0.0.1）
@@ -212,7 +212,7 @@ enum McpAction {
         /// 移除模式：stdio | http | both（默认）
         #[arg(long, default_value = "both")]
         mode: String,
-        /// 目标客户端：all | claude-code | cursor | codex | gemini | antigravity | claude-desktop
+        /// 目标客户端：all | dsh | claude-code | cursor | codex | gemini | antigravity | claude-desktop
         #[arg(long, default_value = "all")]
         client: String,
     },
@@ -801,7 +801,7 @@ fn resolve_target_clients(client: &str) -> Result<Vec<McpClientKind>, Box<dyn st
     }
     let kind = McpClientKind::from_id(&key).ok_or_else(|| {
         format!(
-            "unknown client '{client}': expected all, claude-code, cursor, codex, gemini, antigravity, or claude-desktop"
+            "unknown client '{client}': expected all, dsh, claude-code, cursor, codex, gemini, antigravity, or claude-desktop"
         )
     })?;
     Ok(vec![kind])

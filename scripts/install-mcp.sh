@@ -24,7 +24,7 @@ Options:
   --http              Install loopback-only live HTTP MCP (http://127.0.0.1:<port>/mcp)
   --both              Install both `wirefin` (stdio) and `wirefin-live` (loopback HTTP)
   --mode <m>          Same as above: stdio | http | both
-  --client <name>     Target client: all (default) | claude-code | cursor | codex | gemini | antigravity | claude-desktop
+  --client <name>     Target client: all (default) | dsh | claude-code | cursor | codex | gemini | antigravity | claude-desktop
   --port <port>       Loopback HTTP MCP port (default: 17890, strictly bound to 127.0.0.1)
   --token <secret>    Optional Bearer token for loopback HTTP MCP
   --uninstall         Remove Wirefin MCP registration from detected client(s)

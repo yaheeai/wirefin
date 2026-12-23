@@ -41,6 +41,7 @@ impl McpTransportMode {
 /// Supported external AI MCP clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpClientKind {
+    DeepSeekHarness,
     ClaudeCode,
     Cursor,
     Codex,
@@ -50,7 +51,8 @@ pub enum McpClientKind {
 }
 
 impl McpClientKind {
-    pub const ALL: [McpClientKind; 6] = [
+    pub const ALL: [McpClientKind; 7] = [
+        Self::DeepSeekHarness,
         Self::ClaudeCode,
         Self::Cursor,
         Self::Codex,
@@ -61,6 +63,7 @@ impl McpClientKind {
 
     pub fn id(&self) -> &'static str {
         match self {
+            Self::DeepSeekHarness => "dsh",
             Self::ClaudeCode => "claude-code",
             Self::Cursor => "cursor",
             Self::Codex => "codex",
@@ -72,6 +75,7 @@ impl McpClientKind {
 
     pub fn display_name(&self) -> &'static str {
         match self {
+            Self::DeepSeekHarness => "DeepSeek Harness (DSH)",
             Self::ClaudeCode => "Claude Code",
             Self::Cursor => "Cursor",
             Self::Codex => "Codex",
@@ -83,6 +87,9 @@ impl McpClientKind {
 
     pub fn from_id(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "dsh" | "deepseek-harness" | "deepseek_harness" | "deepseek" => {
+                Some(Self::DeepSeekHarness)
+            }
             "claude-code" | "claude_code" | "claude" => Some(Self::ClaudeCode),
             "cursor" => Some(Self::Cursor),
             "codex" => Some(Self::Codex),
@@ -100,6 +107,11 @@ impl McpClientKind {
 
     pub fn config_path_in_home(&self, home: &Path) -> PathBuf {
         match self {
+            Self::DeepSeekHarness => home
+                .join(".dsh")
+                .join("profiles")
+                .join("desktop")
+                .join("cordis.patch.yml"),
             Self::ClaudeCode => home.join(".claude.json"),
             Self::Cursor => home.join(".cursor").join("mcp.json"),
             Self::Codex => home.join(".codex").join("config.toml"),
@@ -130,6 +142,7 @@ impl McpClientKind {
 
     fn detect_dir_in_home(&self, home: &Path) -> PathBuf {
         match self {
+            Self::DeepSeekHarness => home.join(".dsh"),
             Self::ClaudeCode => home.join(".claude"),
             Self::Cursor => home.join(".cursor"),
             Self::Codex => home.join(".codex"),
@@ -340,6 +353,7 @@ pub fn install_mcp_at(
 ) -> Result<(), String> {
     backup_if_exists(path)?;
     match kind {
+        McpClientKind::DeepSeekHarness => install_dsh_yaml(path, opts),
         McpClientKind::Codex => install_codex_toml(path, opts),
         _ => install_json_client(path, kind, opts),
     }
@@ -366,17 +380,19 @@ pub fn uninstall_mcp_at(
     }
     backup_if_exists(path)?;
     match kind {
+        McpClientKind::DeepSeekHarness => uninstall_dsh_yaml(path, mode),
         McpClientKind::Codex => uninstall_codex_toml(path, mode),
         _ => uninstall_json_client(path, mode),
     }
 }
 
-/// Renders the exact format snippet (JSON or TOML) for a specific client or generic JSON.
+/// Renders the exact format snippet (JSON, TOML, or YAML) for a specific client or generic JSON.
 pub fn render_client_config_preview(
     kind: Option<McpClientKind>,
     opts: &McpInstallOptions,
 ) -> (&'static str, String) {
     match kind {
+        Some(McpClientKind::DeepSeekHarness) => ("YAML", render_dsh_yaml_snippet(opts)),
         Some(McpClientKind::Codex) => ("TOML", render_codex_toml_snippet(opts)),
         Some(client) => {
             let mut servers = Map::new();
@@ -395,6 +411,17 @@ pub fn render_client_config_preview(
         }
         None => ("JSON", render_mcp_json_snippet(opts)),
     }
+}
+
+pub fn render_dsh_yaml_snippet(opts: &McpInstallOptions) -> String {
+    let mut blocks = Vec::new();
+    if matches!(opts.mode, McpTransportMode::Stdio | McpTransportMode::Both) {
+        blocks.push(build_dsh_stdio_yaml(opts));
+    }
+    if matches!(opts.mode, McpTransportMode::Http | McpTransportMode::Both) {
+        blocks.push(build_dsh_http_yaml(opts));
+    }
+    blocks.join("\n")
 }
 
 pub fn render_codex_toml_snippet(opts: &McpInstallOptions) -> String {
@@ -566,6 +593,23 @@ fn inspect_installed_state(path: &Path, kind: McpClientKind) -> (bool, bool) {
         return (false, false);
     };
     match kind {
+        McpClientKind::DeepSeekHarness => {
+            let mut stdio = false;
+            let mut http = false;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                let after_dash = trimmed.strip_prefix('-').map(str::trim).unwrap_or(trimmed);
+                if let Some(rest) = after_dash.strip_prefix("id:") {
+                    let val = rest.trim().trim_matches('"').trim_matches('\'');
+                    if val == "mcp-wirefin" {
+                        stdio = true;
+                    } else if val == "mcp-wirefin-live" {
+                        http = true;
+                    }
+                }
+            }
+            (stdio, http)
+        }
         McpClientKind::Codex => {
             let mut stdio = false;
             let mut http = false;
@@ -711,6 +755,117 @@ fn strip_codex_sections(content: &str, remove_stdio: bool, remove_http: bool) ->
         out.push('\n');
     }
     out
+}
+
+const DSH_STDIO_BEGIN: &str = "# wirefin-mcp:stdio:begin";
+const DSH_STDIO_END: &str = "# wirefin-mcp:stdio:end";
+const DSH_HTTP_BEGIN: &str = "# wirefin-mcp:http:begin";
+const DSH_HTTP_END: &str = "# wirefin-mcp:http:end";
+
+fn yaml_quote(s: &str) -> String {
+    format!("\"{}\"", toml_escape(s))
+}
+
+fn build_dsh_stdio_yaml(opts: &McpInstallOptions) -> String {
+    format!(
+        "- insert:\n    - id: mcp-wirefin\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: wirefin\n        transport: stdio\n        command: {}\n        args: [\"mcp\", \"--stdio\"]",
+        yaml_quote(&opts.binary_path)
+    )
+}
+
+fn build_dsh_http_yaml(opts: &McpInstallOptions) -> String {
+    let mut out = format!(
+        "- insert:\n    - id: mcp-wirefin-live\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: wirefin-live\n        transport: streamable-http\n        url: {}",
+        yaml_quote(&opts.http_url)
+    );
+    if let Some(tok) = normalized_token(&opts.auth_token) {
+        out.push_str(&format!(
+            "\n        headers:\n          Authorization: {}",
+            yaml_quote(&format!("Bearer {tok}"))
+        ));
+    }
+    out
+}
+
+fn strip_dsh_marked_blocks(content: &str, remove_stdio: bool, remove_http: bool) -> String {
+    let mut out = String::new();
+    let mut skipping_end: Option<&str> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(end_marker) = skipping_end {
+            if trimmed == end_marker {
+                skipping_end = None;
+            }
+            continue;
+        }
+        if remove_stdio && trimmed == DSH_STDIO_BEGIN {
+            skipping_end = Some(DSH_STDIO_END);
+            continue;
+        }
+        if remove_http && trimmed == DSH_HTTP_BEGIN {
+            skipping_end = Some(DSH_HTTP_END);
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    while out.ends_with("\n\n\n") {
+        out.pop();
+    }
+    if out.trim().is_empty() {
+        String::new()
+    } else {
+        out
+    }
+}
+
+fn install_dsh_yaml(path: &Path, opts: &McpInstallOptions) -> Result<(), String> {
+    let existing = if path.exists() {
+        fs::read_to_string(path)
+            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?
+    } else {
+        String::new()
+    };
+
+    let write_stdio = matches!(opts.mode, McpTransportMode::Stdio | McpTransportMode::Both);
+    let write_http = matches!(opts.mode, McpTransportMode::Http | McpTransportMode::Both);
+    let mut out = strip_dsh_marked_blocks(&existing, write_stdio, write_http);
+
+    if write_stdio {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(DSH_STDIO_BEGIN);
+        out.push('\n');
+        out.push_str(&build_dsh_stdio_yaml(opts));
+        out.push('\n');
+        out.push_str(DSH_STDIO_END);
+        out.push('\n');
+    }
+    if write_http {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(DSH_HTTP_BEGIN);
+        out.push('\n');
+        out.push_str(&build_dsh_http_yaml(opts));
+        out.push('\n');
+        out.push_str(DSH_HTTP_END);
+        out.push('\n');
+    }
+
+    atomic_write_text(path, &out)
+}
+
+fn uninstall_dsh_yaml(path: &Path, mode: McpTransportMode) -> Result<(), String> {
+    let existing = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let remove_stdio = matches!(mode, McpTransportMode::Stdio | McpTransportMode::Both);
+    let remove_http = matches!(mode, McpTransportMode::Http | McpTransportMode::Both);
+    let out = strip_dsh_marked_blocks(&existing, remove_stdio, remove_http);
+    atomic_write_text(path, &out)
 }
 
 fn toml_escape(s: &str) -> String {

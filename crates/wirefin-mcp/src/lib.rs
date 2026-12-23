@@ -11,8 +11,9 @@ pub use installer::{
     default_mcp_settings_path, detect_mcp_clients, detect_mcp_clients_in_home,
     generate_random_token, install_mcp_at, install_mcp_for_client, load_mcp_settings,
     load_mcp_settings_from, render_claude_cli_commands, render_client_config_preview,
-    render_codex_toml_snippet, render_mcp_json_snippet, resolve_wirefin_cli_path,
-    save_mcp_settings, save_mcp_settings_to, uninstall_mcp_at, uninstall_mcp_for_client,
+    render_codex_toml_snippet, render_dsh_yaml_snippet, render_mcp_json_snippet,
+    resolve_wirefin_cli_path, save_mcp_settings, save_mcp_settings_to, uninstall_mcp_at,
+    uninstall_mcp_for_client,
 };
 pub use server::{LIVE_CAPTURE_TOOL_NAMES, McpServer, READONLY_TOOL_NAMES, TOOL_NAMES};
 
@@ -827,6 +828,46 @@ mod tests {
             render_client_config_preview(Some(McpClientKind::Antigravity), &opts);
         assert_eq!(fmt_agy, "JSON");
         assert!(body_agy.contains("\"serverUrl\""));
+
+        let (fmt_dsh, body_dsh) =
+            render_client_config_preview(Some(McpClientKind::DeepSeekHarness), &opts);
+        assert_eq!(fmt_dsh, "YAML");
+        assert!(body_dsh.contains("id: mcp-wirefin"));
+        assert!(body_dsh.contains("transport: stdio"));
+        assert!(body_dsh.contains("id: mcp-wirefin-live"));
+        assert!(body_dsh.contains("transport: streamable-http"));
+        assert!(body_dsh.contains("Authorization: \"Bearer tok\""));
+
+        let dsh_path = dir.join(".dsh/profiles/desktop/cordis.patch.yml");
+        std::fs::create_dir_all(dsh_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &dsh_path,
+            "- insert:\n    - id: mcp-dbx\n      name: '@deepseek-ai/dsh-mcp-client'\n",
+        )
+        .unwrap();
+        install_mcp_at(&dsh_path, McpClientKind::DeepSeekHarness, &opts).unwrap();
+        // Idempotent re-install must not duplicate entries
+        install_mcp_at(&dsh_path, McpClientKind::DeepSeekHarness, &opts).unwrap();
+        let dsh_text = std::fs::read_to_string(&dsh_path).unwrap();
+        assert!(dsh_text.contains("id: mcp-dbx"));
+        assert_eq!(dsh_text.matches("id: mcp-wirefin\n").count(), 1);
+        assert_eq!(dsh_text.matches("id: mcp-wirefin-live\n").count(), 1);
+
+        let statuses = detect_mcp_clients_in_home(&dir);
+        let dsh_st = statuses
+            .iter()
+            .find(|s| s.kind == McpClientKind::DeepSeekHarness)
+            .unwrap();
+        assert!(dsh_st.detected);
+        assert!(dsh_st.stdio_installed);
+        assert!(dsh_st.http_installed);
+
+        uninstall_mcp_at(&dsh_path, McpClientKind::DeepSeekHarness, McpTransportMode::Both)
+            .unwrap();
+        let after = std::fs::read_to_string(&dsh_path).unwrap();
+        assert!(after.contains("id: mcp-dbx"));
+        assert!(!after.contains("mcp-wirefin"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

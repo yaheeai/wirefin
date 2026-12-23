@@ -5534,7 +5534,13 @@ impl WirefinApp {
             .border_1()
             .border_color(pal.border_strong)
             .bg(pal.elevated);
-        for st in &self.mcp_clients {
+
+        let detected_clients: Vec<&McpClientStatus> =
+            self.mcp_clients.iter().filter(|s| s.detected).collect();
+        let other_clients: Vec<&McpClientStatus> =
+            self.mcp_clients.iter().filter(|s| !s.detected).collect();
+
+        let render_client_option = |st: &McpClientStatus| {
             let kind = st.kind;
             let active = selected_client == Some(kind);
             let installed = st.stdio_installed || st.http_installed;
@@ -5545,62 +5551,108 @@ impl WirefinApp {
                 (false, true) => Some("http"),
                 (false, false) => None,
             };
-            client_menu = client_menu.child(
-                h_flex()
-                    .id(SharedString::from(format!("mcp-pick-{}", kind.id())))
-                    .h(tokens::MENU_ITEM_H)
-                    .px(tokens::MENU_ITEM_PX)
-                    .justify_between()
-                    .items_center()
-                    .rounded(tokens::RADIUS_MD)
-                    .cursor_pointer()
-                    .bg(if active { pal.primary } else { pal.transparent })
-                    .text_color(if active { pal.primary_fg } else { pal.fg })
-                    .hover(|s| s.bg(pal.primary).text_color(pal.primary_fg))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.mcp_selected_client = Some(kind);
-                        this.mcp_client_dropdown_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(tokens::SPACE_2)
-                            .child(
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(if active {
-                                        pal.primary_fg
-                                    } else if installed {
-                                        pal.green
-                                    } else if detected {
-                                        pal.primary
-                                    } else {
-                                        pal.muted.opacity(0.35)
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .child(kind.display_name()),
-                            ),
-                    )
-                    .when_some(badge, |el, b| {
-                        el.child(
+            let g: SharedString = SharedString::from(format!("mcp-pick-grp-{}", kind.id()));
+            let normal_dot = if active {
+                pal.primary_fg
+            } else if installed {
+                pal.green
+            } else if detected {
+                pal.primary
+            } else {
+                pal.muted.opacity(0.4)
+            };
+            let normal_fg = if active { pal.primary_fg } else { pal.fg };
+            let normal_badge = if active { pal.primary_fg } else { pal.green };
+
+            h_flex()
+                .id(SharedString::from(format!("mcp-pick-{}", kind.id())))
+                .group(g.clone())
+                .h(tokens::MENU_ITEM_H)
+                .px(tokens::MENU_ITEM_PX)
+                .justify_between()
+                .items_center()
+                .rounded(tokens::RADIUS_MD)
+                .cursor_pointer()
+                .bg(if active { pal.primary } else { pal.transparent })
+                .hover(move |s| s.bg(pal.primary))
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.mcp_selected_client = Some(kind);
+                    this.mcp_client_dropdown_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(tokens::SPACE_2)
+                        .child(
                             div()
-                                .text_size(tokens::FONT_MICRO)
-                                .text_color(if active { pal.primary_fg } else { pal.green })
-                                .child(b),
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(normal_dot)
+                                .group_hover(g.clone(), move |s| s.bg(pal.primary_fg)),
                         )
-                    }),
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_COMPACT)
+                                .text_color(normal_fg)
+                                .group_hover(g.clone(), move |s| s.text_color(pal.primary_fg))
+                                .child(kind.display_name()),
+                        ),
+                )
+                .when_some(badge, move |el, b| {
+                    let g_b = g.clone();
+                    el.child(
+                        div()
+                            .text_size(tokens::FONT_MICRO)
+                            .text_color(normal_badge)
+                            .group_hover(g_b, move |s| s.text_color(pal.primary_fg))
+                            .child(b),
+                    )
+                })
+        };
+
+        if !detected_clients.is_empty() {
+            client_menu = client_menu.child(
+                div()
+                    .px(tokens::MENU_ITEM_PX)
+                    .py(px(3.))
+                    .text_size(tokens::FONT_MICRO)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.muted)
+                    .child(crate::i18n::tr("本机已检测到")),
+            );
+            for st in detected_clients {
+                client_menu = client_menu.child(render_client_option(st));
+            }
+            client_menu = client_menu.child(
+                div()
+                    .my(px(2.))
+                    .h(px(1.))
+                    .w_full()
+                    .bg(pal.border),
             );
         }
+
+        client_menu = client_menu.child(
+            div()
+                .px(tokens::MENU_ITEM_PX)
+                .py(px(3.))
+                .text_size(tokens::FONT_MICRO)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.muted)
+                .child(crate::i18n::tr("其他客户端")),
+        );
+        for st in other_clients {
+            client_menu = client_menu.child(render_client_option(st));
+        }
+
         let generic_active = selected_client.is_none();
+        let generic_grp: SharedString = "mcp-pick-grp-generic".into();
         client_menu = client_menu.child(
             h_flex()
                 .id("mcp-pick-generic")
+                .group(generic_grp.clone())
                 .h(tokens::MENU_ITEM_H)
                 .px(tokens::MENU_ITEM_PX)
                 .items_center()
@@ -5612,12 +5664,7 @@ impl WirefinApp {
                 } else {
                     pal.transparent
                 })
-                .text_color(if generic_active {
-                    pal.primary_fg
-                } else {
-                    pal.fg
-                })
-                .hover(|s| s.bg(pal.primary).text_color(pal.primary_fg))
+                .hover(move |s| s.bg(pal.primary))
                 .on_click(cx.listener(|this, _, _window, cx| {
                     this.mcp_selected_client = None;
                     this.mcp_client_dropdown_open = false;
@@ -5631,12 +5678,19 @@ impl WirefinApp {
                         .bg(if generic_active {
                             pal.primary_fg
                         } else {
-                            pal.muted.opacity(0.35)
-                        }),
+                            pal.muted.opacity(0.4)
+                        })
+                        .group_hover(generic_grp.clone(), move |s| s.bg(pal.primary_fg)),
                 )
                 .child(
                     div()
                         .text_size(tokens::FONT_COMPACT)
+                        .text_color(if generic_active {
+                            pal.primary_fg
+                        } else {
+                            pal.fg
+                        })
+                        .group_hover(generic_grp, move |s| s.text_color(pal.primary_fg))
                         .child(crate::i18n::tr("通用 JSON")),
                 ),
         );
