@@ -215,7 +215,11 @@ impl FlowDeepAnalysis {
                 || msg.was_chunked
                 || msg.content_encoding.is_some();
             if is_multi_or_decrypted {
-                let role = if msg.is_request { "Request" } else { "Response" };
+                let role = if msg.is_request {
+                    "Request"
+                } else {
+                    "Response"
+                };
                 let title = if self.is_decrypted_stream {
                     format!("{} {} (已解密)", msg.version.label(), role)
                 } else {
@@ -291,7 +295,11 @@ impl FlowDeepAnalysis {
                         desc.push_str(" (chunked)");
                     }
                     if let Some(ref enc) = msg.content_encoding {
-                        desc.push_str(&format!(" [{enc} {} B → {} B]", msg.raw_body_len, msg.decoded_body_bytes.len()));
+                        desc.push_str(&format!(
+                            " [{enc} {} B → {} B]",
+                            msg.raw_body_len,
+                            msg.decoded_body_bytes.len()
+                        ));
                     }
                     fields.push(FieldSpan {
                         name: "Decoded Body".to_string(),
@@ -427,8 +435,8 @@ impl FlowDeepAnalysis {
         }
 
         let tx_status_u16 = tx.status_text.parse::<u16>().ok();
-        let tx_status_label = (!tx.status_text.is_empty() && tx.status_text != "…")
-            .then(|| tx.status_text.clone());
+        let tx_status_label =
+            (!tx.status_text.is_empty() && tx.status_text != "…").then(|| tx.status_text.clone());
 
         PacketPayloadInspect {
             title: format!("{} · {}", side.label, side.summary),
@@ -447,8 +455,14 @@ impl FlowDeepAnalysis {
             tx_status: tx_status_u16,
             tx_status_label,
             tx_duration_ns: tx.duration_ns,
-            req_first_pkt: tx.request.as_ref().and_then(|r| r.packet_ids.first().copied()),
-            resp_first_pkt: tx.response.as_ref().and_then(|r| r.packet_ids.first().copied()),
+            req_first_pkt: tx
+                .request
+                .as_ref()
+                .and_then(|r| r.packet_ids.first().copied()),
+            resp_first_pkt: tx
+                .response
+                .as_ref()
+                .and_then(|r| r.packet_ids.first().copied()),
         }
     }
 
@@ -545,7 +559,10 @@ impl FlowDeepAnalysis {
         }
         let slice = &pkt.raw_bytes[start..end];
         let payload = decode_payload(slice, None);
-        if matches!(payload, DecodedPayload::Empty | DecodedPayload::Binary { .. }) {
+        if matches!(
+            payload,
+            DecodedPayload::Empty | DecodedPayload::Binary { .. }
+        ) {
             return None;
         }
         Some(PacketPayloadInspect {
@@ -710,7 +727,8 @@ pub fn analyze_flow_deep(
 
     // Cleartext TCP stream reassembly + multi-protocol L7 dissection
     let tcp_streams = reassemble_tcp_flow(flow);
-    let dissected = dissect_protocol_streams(&tcp_streams.outbound, &tcp_streams.inbound, "http", false);
+    let dissected =
+        dissect_protocol_streams(&tcp_streams.outbound, &tcp_streams.inbound, "http", false);
 
     FlowDeepAnalysis {
         decrypted_cipher: None,
@@ -884,7 +902,10 @@ pub fn find_correlated_dns_flow(flows: &[FlowChain], target: &FlowChain) -> Opti
         return None;
     }
     let target_ip = target.key.server.ip.to_string();
-    let target_host = target.service_name.trim_end_matches('.').to_ascii_lowercase();
+    let target_host = target
+        .service_name
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let has_domain = !target_host.is_empty() && target_host != target_ip;
     const MAX_DNS_LOOKBACK_NS: u64 = 300_000_000_000; // 5 min
     const MAX_DNS_AFTER_NS: u64 = 2_000_000_000; // 2 s clock tolerance
@@ -1240,7 +1261,8 @@ mod tests {
         assert!(is_pure_tcp_ack(&ack_pkt));
 
         // 1514B bulk TCP [ACK] carrying encrypted TLS continuation bytes MUST NOT be treated as pure ACK
-        let mut bulk_ack_pkt = make_flow_packet(13, Direction::Outbound, 100, 54321, 443, &[0xfe; 1448]);
+        let mut bulk_ack_pkt =
+            make_flow_packet(13, Direction::Outbound, 100, 54321, 443, &[0xfe; 1448]);
         bulk_ack_pkt.summary = "TCP 54321 -> 443 [ACK]".to_string();
         assert!(!is_pure_tcp_ack(&bulk_ack_pkt));
 
@@ -1253,7 +1275,10 @@ mod tests {
         https_flow.start_ns = 25_000_000;
 
         let flows = vec![dns_flow, https_flow];
-        assert_eq!(find_correlated_dns_flow(&flows, &flows[1]), Some(FlowId(10)));
+        assert_eq!(
+            find_correlated_dns_flow(&flows, &flows[1]),
+            Some(FlowId(10))
+        );
         assert_eq!(find_flows_using_dns(&flows, &flows[0]), vec![FlowId(20)]);
 
         let (src, dst, from_client) = packet_endpoints(&flows[1], &flows[1].stages[0].packets[1]);
@@ -1282,7 +1307,11 @@ mod tests {
             .packet_payload_for(&redis_flow.stages[0].packets[1])
             .expect("redis json reply");
         assert!(matches!(inspect.payload, DecodedPayload::Json { .. }));
-        assert!(deep.extra_layers_for_packet(PacketId(1)).iter().any(|l| l.title.contains("Redis")));
+        assert!(
+            deep.extra_layers_for_packet(PacketId(1))
+                .iter()
+                .any(|l| l.title.contains("Redis"))
+        );
 
         // 2. Oracle TNS CONNECT -> ACCEPT
         let desc = b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=ORCLPDB1)))";

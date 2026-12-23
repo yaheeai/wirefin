@@ -5,9 +5,7 @@ use std::io::Read;
 
 use flate2::read::DeflateDecoder;
 
-use crate::payload::{
-    DecodedPayload, MAX_DECOMPRESSED_BYTES, ReassembledStream, decode_payload,
-};
+use crate::payload::{DecodedPayload, MAX_DECOMPRESSED_BYTES, ReassembledStream, decode_payload};
 use crate::transaction::{
     ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,
 };
@@ -82,7 +80,13 @@ pub fn dissect_websocket_streams(
     events.extend(parse_direction(outbound, out_offset, false));
     events.extend(parse_direction(inbound, in_offset, true));
 
-    events.sort_by_key(|ev| (ev.timestamp_ns.unwrap_or(u64::MAX), ev.stream_start, ev.is_inbound));
+    events.sort_by_key(|ev| {
+        (
+            ev.timestamp_ns.unwrap_or(u64::MAX),
+            ev.stream_start,
+            ev.is_inbound,
+        )
+    });
 
     events
         .into_iter()
@@ -334,12 +338,26 @@ fn build_ws_transaction(index: usize, ev: WsEvent) -> ProtocolTransaction {
             if matches!(p, DecodedPayload::Json { .. }) {
                 badges.push("JSON".to_string());
             }
-            ("TEXT".to_string(), target, "OK".to_string(), TxSeverity::Ok, None, p)
+            (
+                "TEXT".to_string(),
+                target,
+                "OK".to_string(),
+                TxSeverity::Ok,
+                None,
+                p,
+            )
         }
         2 => {
             let p = decode_payload(&decoded_bytes, Some("application/octet-stream"));
             let target = format!("{} bytes", decoded_bytes.len());
-            ("BINARY".to_string(), target, "OK".to_string(), TxSeverity::Ok, None, p)
+            (
+                "BINARY".to_string(),
+                target,
+                "OK".to_string(),
+                TxSeverity::Ok,
+                None,
+                p,
+            )
         }
         9 => {
             let preview = String::from_utf8_lossy(&decoded_bytes);
@@ -349,7 +367,14 @@ fn build_ws_transaction(index: usize, ev: WsEvent) -> ProtocolTransaction {
                 truncate_preview(preview.trim(), 64)
             };
             let p = decode_payload(&decoded_bytes, Some("text/plain"));
-            ("PING".to_string(), target, "OK".to_string(), TxSeverity::Ok, None, p)
+            (
+                "PING".to_string(),
+                target,
+                "OK".to_string(),
+                TxSeverity::Ok,
+                None,
+                p,
+            )
         }
         10 => {
             let preview = String::from_utf8_lossy(&decoded_bytes);
@@ -359,7 +384,14 @@ fn build_ws_transaction(index: usize, ev: WsEvent) -> ProtocolTransaction {
                 truncate_preview(preview.trim(), 64)
             };
             let p = decode_payload(&decoded_bytes, Some("text/plain"));
-            ("PONG".to_string(), target, "OK".to_string(), TxSeverity::Ok, None, p)
+            (
+                "PONG".to_string(),
+                target,
+                "OK".to_string(),
+                TxSeverity::Ok,
+                None,
+                p,
+            )
         }
         8 => {
             let (code, reason) = if decoded_bytes.len() >= 2 {
@@ -476,7 +508,13 @@ mod tests {
     use super::*;
     use crate::payload::StreamSegment;
 
-    fn build_ws_frame(fin: bool, rsv1: bool, opcode: u8, mask: Option<[u8; 4]>, payload: &[u8]) -> Vec<u8> {
+    fn build_ws_frame(
+        fin: bool,
+        rsv1: bool,
+        opcode: u8,
+        mask: Option<[u8; 4]>,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         let mut b0 = opcode & 0x0f;
         if fin {
@@ -540,7 +578,13 @@ mod tests {
     fn dissects_masked_fragmented_compressed_and_close_frames() {
         // Outbound: fragmented masked JSON text frame.
         let mut out_bytes = build_ws_frame(false, false, 1, Some([1, 2, 3, 4]), br#"{"cmd":"#);
-        out_bytes.extend_from_slice(&build_ws_frame(true, false, 0, Some([5, 6, 7, 8]), br#""ping"}"#));
+        out_bytes.extend_from_slice(&build_ws_frame(
+            true,
+            false,
+            0,
+            Some([5, 6, 7, 8]),
+            br#""ping"}"#,
+        ));
         let out_stream = make_stream(Direction::Outbound, out_bytes, 1_000, 1);
 
         // Inbound: permessage-deflate text frame + abnormal close 1011.
@@ -578,6 +622,12 @@ mod tests {
         assert_eq!(txs[2].operation, "CLOSE");
         assert_eq!(txs[2].severity, TxSeverity::Error);
         assert!(txs[2].status_text.contains("1011"));
-        assert!(txs[2].error_detail.as_deref().unwrap().contains("server crash"));
+        assert!(
+            txs[2]
+                .error_detail
+                .as_deref()
+                .unwrap()
+                .contains("server crash")
+        );
     }
 }

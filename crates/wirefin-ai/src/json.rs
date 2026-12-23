@@ -183,8 +183,7 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| "truncated unicode escape".to_string())?;
-        let hex_str =
-            std::str::from_utf8(hex).map_err(|_| "invalid unicode escape".to_string())?;
+        let hex_str = std::str::from_utf8(hex).map_err(|_| "invalid unicode escape".to_string())?;
         let code = u16::from_str_radix(hex_str, 16)
             .map_err(|_| "invalid hex in unicode escape".to_string())?;
         self.pos += 4;
@@ -224,8 +223,7 @@ impl<'a> Parser<'a> {
                                     && (0xDC00..=0xDFFF).contains(&low)
                                 {
                                     let combined = 0x10000
-                                        + (((code as u32 - 0xD800) << 10)
-                                            | (low as u32 - 0xDC00));
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                                     out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
                                     continue;
                                 }

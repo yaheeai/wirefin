@@ -14,15 +14,17 @@ const PROTO_V3_CODE: [u8; 4] = [0x00, 0x03, 0x00, 0x00];
 const MAX_DATAROWS: usize = 100;
 
 const SQL_KEYWORDS: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SET",
-    "SHOW", "CREATE", "DROP", "ALTER", "TRUNCATE", "EXPLAIN", "WITH", "GRANT", "REVOKE", "COPY",
-    "VACUUM", "ANALYZE", "DO", "LISTEN", "NOTIFY", "DECLARE", "FETCH", "CLOSE", "PREPARE",
-    "EXECUTE",
+    "SELECT", "INSERT", "UPDATE", "DELETE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SET", "SHOW",
+    "CREATE", "DROP", "ALTER", "TRUNCATE", "EXPLAIN", "WITH", "GRANT", "REVOKE", "COPY", "VACUUM",
+    "ANALYZE", "DO", "LISTEN", "NOTIFY", "DECLARE", "FETCH", "CLOSE", "PREPARE", "EXECUTE",
 ];
 
 #[derive(Debug, Clone)]
 enum PgClientMsg {
-    SslRequest { start: usize, end: usize },
+    SslRequest {
+        start: usize,
+        end: usize,
+    },
     Startup {
         params: Vec<(String, String)>,
         start: usize,
@@ -104,13 +106,42 @@ pub fn looks_like_postgres_packet(payload: &[u8], src_port: u16, dst_port: u16) 
     let body = &payload[5..1 + msg_len];
     let on_pg_port = src_port == PG_PORT || dst_port == PG_PORT;
     if on_pg_port {
-        return matches!(tag, b'Q' | b'P' | b'B' | b'E' | b'S' | b'X' | b'D' | b'R' | b'Z' | b'T' | b'C' | b'K' | b'N' | b'1' | b'2' | b'3' | b'n' | b't');
+        return matches!(
+            tag,
+            b'Q' | b'P'
+                | b'B'
+                | b'E'
+                | b'S'
+                | b'X'
+                | b'D'
+                | b'R'
+                | b'Z'
+                | b'T'
+                | b'C'
+                | b'K'
+                | b'N'
+                | b'1'
+                | b'2'
+                | b'3'
+                | b'n'
+                | b't'
+        );
     }
     match tag {
-        b'Q' => !body.is_empty() && body.ends_with(&[0]) && body.iter().take(body.len() - 1).all(|b| *b >= 0x09),
+        b'Q' => {
+            !body.is_empty()
+                && body.ends_with(&[0])
+                && body.iter().take(body.len() - 1).all(|b| *b >= 0x09)
+        }
         b'Z' => msg_len == 5 && matches!(body.first(), Some(b'I' | b'T' | b'E')),
         b'R' => msg_len >= 8 && u32::from_be_bytes([body[0], body[1], body[2], body[3]]) <= 12,
-        b'C' => !body.is_empty() && body.ends_with(&[0]) && body[..body.len() - 1].iter().all(|b| (0x20..=0x7e).contains(b)),
+        b'C' => {
+            !body.is_empty()
+                && body.ends_with(&[0])
+                && body[..body.len() - 1]
+                    .iter()
+                    .all(|b| (0x20..=0x7e).contains(b))
+        }
         b'E' => body.iter().any(|&b| matches!(b, b'S' | b'C' | b'M')) && body.ends_with(&[0]),
         _ => false,
     }
@@ -125,7 +156,10 @@ fn is_pg_startup_message(buf: &[u8]) -> bool {
         return false;
     }
     let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    len >= 12 && len <= buf.len() && buf[4..8] == PROTO_V3_CODE && buf[8..len].windows(5).any(|w| w == b"user\0")
+    len >= 12
+        && len <= buf.len()
+        && buf[4..8] == PROTO_V3_CODE
+        && buf[8..len].windows(5).any(|w| w == b"user\0")
 }
 
 fn looks_like_pg_typed(buf: &[u8], allowed: &[u8]) -> bool {
@@ -206,12 +240,20 @@ pub fn dissect_postgres_streams(
                     packet_ids: inbound.packet_ids_for_range(0, 1),
                     stream_range: (0, 1),
                 });
-                (st, sev, None, r_side, usize::from(ssl_reply.is_some()), inbound.first_timestamp_for_range(0, 1))
+                (
+                    st,
+                    sev,
+                    None,
+                    r_side,
+                    usize::from(ssl_reply.is_some()),
+                    inbound.first_timestamp_for_range(0, 1),
+                )
             } else if ctx.is_terminate {
                 ("closed".to_string(), TxSeverity::Ok, None, None, 0, None)
             } else if let Some(grp) = server_groups.get(srv_idx) {
                 srv_idx += 1;
-                let (st, sev, err, payload, rmeta) = build_server_outcome(grp, ctx.operation == "Startup");
+                let (st, sev, err, payload, rmeta) =
+                    build_server_outcome(grp, ctx.operation == "Startup");
                 let byte_len = grp.end.saturating_sub(grp.start);
                 let ts = inbound.first_timestamp_for_range(grp.start, grp.end);
                 let raw_text = payload.formatted_text();
@@ -268,7 +310,8 @@ fn parse_pg_client_msgs(data: &[u8]) -> Vec<PgClientMsg> {
         pos = 8;
     }
     if is_pg_startup_message(&data[pos..]) {
-        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let len =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let params = parse_startup_params(&data[pos + 8..pos + len]);
         msgs.push(PgClientMsg::Startup {
             params,
@@ -280,7 +323,8 @@ fn parse_pg_client_msgs(data: &[u8]) -> Vec<PgClientMsg> {
 
     while pos + 5 <= data.len() {
         let tag = data[pos];
-        let len = u32::from_be_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]]) as usize;
+        let len = u32::from_be_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]])
+            as usize;
         if len < 4 || pos + 1 + len > data.len() {
             break;
         }
@@ -475,7 +519,8 @@ fn parse_pg_server_msgs(data: &[u8], base_offset: usize) -> Vec<PgServerMsg> {
     let mut pos = 0;
     while pos + 5 <= data.len() {
         let tag = data[pos];
-        let len = u32::from_be_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]]) as usize;
+        let len = u32::from_be_bytes([data[pos + 1], data[pos + 2], data[pos + 3], data[pos + 4]])
+            as usize;
         if len < 4 || pos + 1 + len > data.len() {
             break;
         }
@@ -558,7 +603,9 @@ fn group_server_msgs(msgs: &[PgServerMsg]) -> Vec<PgServerGroup> {
             }
             b'S' => {
                 let mut p = 0;
-                if let (Some(k), Some(v)) = (read_cstr(&m.payload, &mut p), read_cstr(&m.payload, &mut p)) {
+                if let (Some(k), Some(v)) =
+                    (read_cstr(&m.payload, &mut p), read_cstr(&m.payload, &mut p))
+                {
                     g.params.push((k, v));
                 }
             }
@@ -578,10 +625,19 @@ fn group_server_msgs(msgs: &[PgServerMsg]) -> Vec<PgServerGroup> {
 fn build_server_outcome(
     grp: &PgServerGroup,
     is_startup: bool,
-) -> (String, TxSeverity, Option<String>, DecodedPayload, Vec<(String, String)>) {
+) -> (
+    String,
+    TxSeverity,
+    Option<String>,
+    DecodedPayload,
+    Vec<(String, String)>,
+) {
     let mut meta = Vec::new();
     for (k, v) in &grp.params {
-        if matches!(k.as_str(), "server_version" | "server_encoding" | "TimeZone") {
+        if matches!(
+            k.as_str(),
+            "server_version" | "server_encoding" | "TimeZone"
+        ) {
             meta.push((k.clone(), v.clone()));
         }
     }
@@ -640,18 +696,27 @@ fn build_server_outcome(
     }
 
     if let Some(ref tag) = grp.command_tag {
-        return (tag.clone(), TxSeverity::Ok, None, DecodedPayload::Empty, meta);
+        return (
+            tag.clone(),
+            TxSeverity::Ok,
+            None,
+            DecodedPayload::Empty,
+            meta,
+        );
     }
 
     if is_startup {
-        let st = grp
-            .auth_desc
-            .clone()
-            .unwrap_or_else(|| "Ready".to_string());
+        let st = grp.auth_desc.clone().unwrap_or_else(|| "Ready".to_string());
         return (st, TxSeverity::Ok, None, DecodedPayload::Empty, meta);
     }
 
-    ("OK".to_string(), TxSeverity::Ok, None, DecodedPayload::Empty, meta)
+    (
+        "OK".to_string(),
+        TxSeverity::Ok,
+        None,
+        DecodedPayload::Empty,
+        meta,
+    )
 }
 
 fn parse_startup_params(payload: &[u8]) -> Vec<(String, String)> {
@@ -936,7 +1001,13 @@ mod tests {
 
         assert_eq!(txs[4].status_text, "ERR 42P01");
         assert_eq!(txs[4].severity, TxSeverity::Error);
-        assert!(txs[4].error_detail.as_deref().unwrap().contains("nonexistent"));
+        assert!(
+            txs[4]
+                .error_detail
+                .as_deref()
+                .unwrap()
+                .contains("nonexistent")
+        );
 
         assert_eq!(txs[5].operation, "Terminate");
         assert_eq!(txs[5].status_text, "closed");

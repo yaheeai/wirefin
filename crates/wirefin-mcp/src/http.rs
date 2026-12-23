@@ -163,7 +163,10 @@ impl Drop for HttpMcpHandle {
 }
 
 /// Starts the loopback HTTP MCP server and blocks until the listener thread terminates.
-pub fn run_http_blocking(server: Arc<Mutex<McpServer>>, config: HttpMcpConfig) -> Result<(), String> {
+pub fn run_http_blocking(
+    server: Arc<Mutex<McpServer>>,
+    config: HttpMcpConfig,
+) -> Result<(), String> {
     let mut handle = HttpMcpHandle::start(server, config)?;
     eprintln!(
         "wirefin-mcp HTTP server listening on {} (health: {})",
@@ -251,11 +254,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedRequest>, Pa
         let mut line = String::new();
         let n = reader.read_line(&mut line).map_err(|_| ParseError::Io)?;
         if n == 0 {
-            return Err(ParseError::BadRequest("unexpected EOF in headers".to_string()));
+            return Err(ParseError::BadRequest(
+                "unexpected EOF in headers".to_string(),
+            ));
         }
         header_bytes += n;
         if header_bytes > MAX_HEADER_BYTES {
-            return Err(ParseError::BadRequest("headers exceed 32 KiB limit".to_string()));
+            return Err(ParseError::BadRequest(
+                "headers exceed 32 KiB limit".to_string(),
+            ));
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -300,16 +307,15 @@ fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, ParseError> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).map_err(|_| ParseError::Io)?;
+        let n = reader
+            .read_line(&mut size_line)
+            .map_err(|_| ParseError::Io)?;
         if n == 0 {
-            return Err(ParseError::BadRequest("unexpected EOF in chunk size".to_string()));
+            return Err(ParseError::BadRequest(
+                "unexpected EOF in chunk size".to_string(),
+            ));
         }
-        let hex_part = size_line
-            .trim()
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex_part, 16)
             .map_err(|_| ParseError::BadRequest("invalid chunk size".to_string()))?;
         if size == 0 {
@@ -529,7 +535,10 @@ fn handle_connection(
                     crate::server::READONLY_TOOL_NAMES.len()
                 };
                 (
-                    guard.source_label.clone().unwrap_or_else(|| "none".to_string()),
+                    guard
+                        .source_label
+                        .clone()
+                        .unwrap_or_else(|| "none".to_string()),
                     guard.flows.len(),
                     packets,
                     tools,
@@ -748,9 +757,8 @@ fn write_empty_response(
     reason: &str,
     extra_headers: &[(&str, &str)],
 ) -> io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n"
-    );
+    let mut head =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n");
     for (k, v) in extra_headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }

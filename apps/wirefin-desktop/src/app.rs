@@ -34,9 +34,10 @@ use wirefin_ai::{
     run_http_request_stream, save_settings, strip_wirefin_tool_calls, sync_installed_cli_agents,
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
+#[cfg(target_os = "macos")]
+use wirefin_capture::{CaptureConfig, DEFAULT_MAX_BATCH_SIZE, PacketSource};
 use wirefin_capture::{
-    CaptureConfig, DEFAULT_MAX_BATCH_SIZE, InterfaceInfo, PacketSource, PermissionState,
-    check_capture_permission, default_interfaces,
+    InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
 };
 use wirefin_core::{
     AppProto, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange,
@@ -46,9 +47,8 @@ use wirefin_core::{
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, McpClientKind, McpClientStatus,
     McpInstallOptions, McpLocalSettings, McpServer, McpTransportMode, detect_mcp_clients,
-    generate_random_token, install_mcp_for_client, load_mcp_settings,
-    render_client_config_preview, resolve_wirefin_cli_path, save_mcp_settings,
-    uninstall_mcp_for_client,
+    generate_random_token, install_mcp_for_client, load_mcp_settings, render_client_config_preview,
+    resolve_wirefin_cli_path, save_mcp_settings, uninstall_mcp_for_client,
 };
 use wirefin_protocol::{DecodedPayload, ReassembledStream, StreamSegment, TxSeverity};
 
@@ -70,7 +70,9 @@ use crate::flow_dissect::{
     summarize_flow_meta,
 };
 use crate::i18n::{self, LanguagePreference, UiLang};
-use crate::layout_tree::{DropZone, FloatingRect, LayoutNode, PaneKind, SplitAxis, compute_drop_zone};
+use crate::layout_tree::{
+    DropZone, FloatingRect, LayoutNode, PaneKind, SplitAxis, compute_drop_zone,
+};
 use crate::settings::{AppSettings, Sm2KeyBinding, ThemePreference};
 use crate::sm2_decrypt::{Sm2PrivateKey, load_sm2_private_key_file};
 use crate::sslkeylog::{SslKeyLog, find_flow_client_random, load_sslkeylog, parse_sslkeylog_text};
@@ -195,7 +197,10 @@ fn format_session_age(updated_at: u64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AiAttachment {
     Flow(FlowId),
-    Packet { flow_id: FlowId, packet_id: PacketId },
+    Packet {
+        flow_id: FlowId,
+        packet_id: PacketId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -238,7 +243,11 @@ impl Render for AiDragPreview {
                 .border_color(pal.primary_bd)
                 .bg(pal.surface)
                 .shadow_md()
-                .child(wf_icon_colored(IconName::Layers, tokens::ICON_XS, pal.primary))
+                .child(wf_icon_colored(
+                    IconName::Layers,
+                    tokens::ICON_XS,
+                    pal.primary,
+                ))
                 .child(
                     div()
                         .font_family(mono)
@@ -268,7 +277,11 @@ impl Render for AiDragPreview {
                 .border_color(pal.violet_bd)
                 .bg(pal.surface)
                 .shadow_md()
-                .child(wf_icon_colored(IconName::FileText, tokens::ICON_XS, pal.violet))
+                .child(wf_icon_colored(
+                    IconName::FileText,
+                    tokens::ICON_XS,
+                    pal.violet,
+                ))
                 .child(
                     div()
                         .font_family(mono)
@@ -388,7 +401,11 @@ impl Render for FloatDragOverlay {
         };
         let pal = ui_palette(cx.theme().mode.is_dark());
         let mono = cx.theme().mono_font_family.clone();
-        let dim_label = format!("{} × {}", rect.width.round() as i32, rect.height.round() as i32);
+        let dim_label = format!(
+            "{} × {}",
+            rect.width.round() as i32,
+            rect.height.round() as i32
+        );
 
         let mut shield = div()
             .id("ai-float-drag-shield")
@@ -563,10 +580,7 @@ impl Render for WirefinShell {
         div()
             .relative()
             .size_full()
-            .child(
-                AnyView::from(self.app.clone())
-                    .cached(StyleRefinement::default().size_full()),
-            )
+            .child(AnyView::from(self.app.clone()).cached(StyleRefinement::default().size_full()))
             .child(self.float_overlay.clone())
     }
 }
@@ -779,8 +793,9 @@ impl WirefinApp {
         })
         .detach();
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(crate::i18n::tr("搜索 Host/端口，或 ip.addr == / tcp.port == 443"))
+            InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "搜索 Host/端口，或 ip.addr == / tcp.port == 443",
+            ))
         });
         cx.observe(&search_input, |this, inp, cx| {
             let next = inp.read(cx).value().to_string();
@@ -816,11 +831,12 @@ impl WirefinApp {
                 .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.api_key_ph"))
         });
         let ai_env_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.env_fallback_ph"))
+            InputState::new(window, cx).placeholder(i18n::t(
+                initial_lang_for_ai,
+                "ai.prov.field.env_fallback_ph",
+            ))
         });
-        let ai_prov_timeout_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("60"));
+        let ai_prov_timeout_input = cx.new(|cx| InputState::new(window, cx).placeholder("60"));
         let ai_prov_headers_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.headers_ph"))
@@ -847,33 +863,44 @@ impl WirefinApp {
             },
         )
         .detach();
-        let ai_model_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）")));
+        let ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::tr("输入模型 ID（如 gpt-4.1）"))
+        });
         let ai_custom_cli_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(i18n::t(initial_lang_for_ai, "ai.cli.add_placeholder"))
         });
         let bpf_filter_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder(crate::i18n::tr("例如: not port 5353 / tcp port 443 / host 1.2.3.4"));
+            let mut s = InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "例如: not port 5353 / tcp port 443 / host 1.2.3.4",
+            ));
             s.set_value("not port 5353", window, cx);
             s
         });
-        let saved_tls_keylog = initial_settings.decryption.tls_keylog_path.trim().to_string();
+        let saved_tls_keylog = initial_settings
+            .decryption
+            .tls_keylog_path
+            .trim()
+            .to_string();
         let default_keylog = if !saved_tls_keylog.is_empty() {
             saved_tls_keylog.clone()
         } else {
             std::env::var("SSLKEYLOGFILE").unwrap_or_default()
         };
         let sslkeylog_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder(crate::i18n::tr("输入 SSLKEYLOGFILE 路径，例如 ~/sslkeys.log"));
+            let mut s = InputState::new(window, cx).placeholder(crate::i18n::tr(
+                "输入 SSLKEYLOGFILE 路径，例如 ~/sslkeys.log",
+            ));
             if !default_keylog.is_empty() {
                 s.set_value(default_keylog.clone(), window, cx);
             }
             s
         });
-        let saved_tlcp_keylog = initial_settings.decryption.tlcp_keylog_path.trim().to_string();
+        let saved_tlcp_keylog = initial_settings
+            .decryption
+            .tlcp_keylog_path
+            .trim()
+            .to_string();
         let tlcp_keylog_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
                 .placeholder(crate::i18n::tr("输入 TLCP 密钥日志路径（CLIENT_RANDOM）"));
@@ -883,8 +910,8 @@ impl WirefinApp {
             s
         });
         let sm2_endpoint_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder(crate::i18n::tr("*:443 或 10.0.0.1:443"));
+            let mut s =
+                InputState::new(window, cx).placeholder(crate::i18n::tr("*:443 或 10.0.0.1:443"));
             s.set_value("*:443", window, cx);
             s
         });
@@ -1279,10 +1306,7 @@ impl WirefinApp {
                 let _ = save_mcp_settings(&self.mcp_local_settings);
                 self.mcp_status_msg = Some((
                     true,
-                    crate::tr_fmt!(
-                        "HTTP MCP 已开启：{url}",
-                        "HTTP MCP enabled: {url}"
-                    ),
+                    crate::tr_fmt!("HTTP MCP 已开启：{url}", "HTTP MCP enabled: {url}"),
                 ));
             }
             Err(err) => {
@@ -1306,10 +1330,7 @@ impl WirefinApp {
         }
         self.mcp_local_settings.http_autostart = false;
         let _ = save_mcp_settings(&self.mcp_local_settings);
-        self.mcp_status_msg = Some((
-            true,
-            crate::i18n::tr("HTTP MCP 已关闭").to_string(),
-        ));
+        self.mcp_status_msg = Some((true, crate::i18n::tr("HTTP MCP 已关闭").to_string()));
         cx.notify();
     }
 
@@ -1746,7 +1767,10 @@ impl WirefinApp {
     fn persist_ai_settings(&mut self) {
         if let Some(path) = default_settings_path() {
             if let Err(err) = save_settings(&path, &self.ai_settings) {
-                self.settings_status = Some(crate::tr_fmt!("配置保存失败：{err}", "Failed to save settings: {err}"));
+                self.settings_status = Some(crate::tr_fmt!(
+                    "配置保存失败：{err}",
+                    "Failed to save settings: {err}"
+                ));
             }
         }
     }
@@ -1892,7 +1916,12 @@ impl WirefinApp {
             self.ai_stream_msg_idx = None;
         }
         self.sync_active_ai_session();
-        if let Some(session) = self.ai_sessions.iter().find(|s| s.id == session_id).cloned() {
+        if let Some(session) = self
+            .ai_sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .cloned()
+        {
             self.ai_messages = session.messages;
             self.ai_collapsed_thinking.clear();
             self.active_ai_session_id = Some(session.id);
@@ -1992,10 +2021,7 @@ impl WirefinApp {
         self.app_settings.update_feed_url = url;
         match self.app_settings.save() {
             Ok(_) => {
-                self.update_status = crate::tr_fmt!(
-                    "已保存更新源配置",
-                    "Saved update feed URL"
-                );
+                self.update_status = crate::tr_fmt!("已保存更新源配置", "Saved update feed URL");
             }
             Err(err) => {
                 self.update_status = crate::tr_fmt!(
@@ -2033,10 +2059,7 @@ impl WirefinApp {
         if let Ok(mut guard) = self.update_shared.lock() {
             *guard = UpdatePhase::Checking;
         }
-        self.update_status = crate::tr_fmt!(
-            "正在检查更新…",
-            "Checking for updates…"
-        );
+        self.update_status = crate::tr_fmt!("正在检查更新…", "Checking for updates…");
         let shared = Arc::clone(&self.update_shared);
         let current_ver = APP_VERSION.to_string();
         std::thread::spawn(move || {
@@ -2478,7 +2501,12 @@ impl WirefinApp {
                 overview.push_str(&format!(
                     "Error/Warn Flows ({}): {}\n",
                     err_flows.len(),
-                    err_flows.iter().take(6).cloned().collect::<Vec<_>>().join("; ")
+                    err_flows
+                        .iter()
+                        .take(6)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ));
             }
             let top_slow: Vec<String> = slow_flows
@@ -2625,8 +2653,10 @@ impl WirefinApp {
                         meta: crate::i18n::tr("CLI 未就绪").to_string(),
                         thinking: String::new(),
                         thinking_ms: None,
-                        text: crate::i18n::tr("未检测到已启用的本机 AI CLI，请在设置中扫描或启用。")
-                            .to_string(),
+                        text: crate::i18n::tr(
+                            "未检测到已启用的本机 AI CLI，请在设置中扫描或启用。",
+                        )
+                        .to_string(),
                     });
                     self.sync_active_ai_session();
                     cx.notify();
@@ -2652,7 +2682,11 @@ impl WirefinApp {
                 }
                 let mut history_block = String::new();
                 for turn in prior_turns.iter().rev().take(4).rev() {
-                    let who = if turn.role == "user" { "用户" } else { "助手" };
+                    let who = if turn.role == "user" {
+                        "用户"
+                    } else {
+                        "助手"
+                    };
                     history_block.push_str(&format!("[{who}]: {}\n", turn.content));
                 }
                 let cli_sys = "你是 Wirefin 网络与协议深度排障助手。请基于提供的脱敏抓包上下文、解码事务与专家异常，给出精准到会话号、帧号、URL/SQL/错误码与耗时的根因分析与排查建议；语言清晰自然，不要堆砌多余装饰线。";
@@ -2752,8 +2786,7 @@ impl WirefinApp {
                                             .thinking_started_at
                                             .get_or_insert_with(Instant::now);
                                         st.thinking.push_str(&t);
-                                        st.thinking_ms =
-                                            Some(started.elapsed().as_millis() as u64);
+                                        st.thinking_ms = Some(started.elapsed().as_millis() as u64);
                                     }
                                     AiStreamChunk::Content(c) => {
                                         round_raw.push_str(&c);
@@ -2774,9 +2807,8 @@ impl WirefinApp {
                                                     }
                                                     st.thinking.push_str(trimmed);
                                                     st.thinking.push('\n');
-                                                    st.thinking_ms = Some(
-                                                        started.elapsed().as_millis() as u64,
-                                                    );
+                                                    st.thinking_ms =
+                                                        Some(started.elapsed().as_millis() as u64);
                                                 }
                                             }
                                         } else if !visible.is_empty() {
@@ -2841,9 +2873,8 @@ impl WirefinApp {
                         };
                         for call in &calls {
                             if let Ok(mut st) = stream.lock() {
-                                let started = *st
-                                    .thinking_started_at
-                                    .get_or_insert_with(Instant::now);
+                                let started =
+                                    *st.thinking_started_at.get_or_insert_with(Instant::now);
                                 if !st.thinking.is_empty() && !st.thinking.ends_with('\n') {
                                     st.thinking.push('\n');
                                 }
@@ -3043,7 +3074,8 @@ impl WirefinApp {
                 self.sync_live_mcp_snapshot();
             }
             Err(err) => {
-                self.source_label = crate::tr_fmt!("打开失败 · {path} ({err})", "Open failed · {path} ({err})");
+                self.source_label =
+                    crate::tr_fmt!("打开失败 · {path} ({err})", "Open failed · {path} ({err})");
             }
         }
         cx.notify();
@@ -3169,12 +3201,20 @@ impl WirefinApp {
             self.toggled_layers.clear();
             self.filter.clear_all();
             self.selection = SelectionState::new();
-            self.source_label = crate::tr_fmt!("实时抓包 · {} (等待报文…)", "Live capture · {} (waiting…)", self.selected_iface);
+            self.source_label = crate::tr_fmt!(
+                "实时抓包 · {} (等待报文…)",
+                "Live capture · {} (waiting…)",
+                self.selected_iface
+            );
             self.capture_thread = Some(handle);
             self.capture_running = true;
             self.last_capture_flush = Instant::now();
             self.last_captured_len = 0;
-            self.update_status = crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", self.selected_iface);
+            self.update_status = crate::tr_fmt!(
+                "正在 {} 上实时抓包…",
+                "Capturing live on {}…",
+                self.selected_iface
+            );
             // Periodic 400ms UI flush task (replaces 120fps animation-frame busy spin)
             cx.spawn(async move |this, cx| {
                 loop {
@@ -3244,7 +3284,11 @@ impl WirefinApp {
         self.invalidate_deep_flow_cache();
         self.refresh_expert_counts();
         self.last_captured_len = pkt_count;
-        self.source_label = crate::tr_fmt!("实时抓包 · {} ({pkt_count} pkts)", "Live capture · {} ({pkt_count} pkts)", self.selected_iface);
+        self.source_label = crate::tr_fmt!(
+            "实时抓包 · {} ({pkt_count} pkts)",
+            "Live capture · {} ({pkt_count} pkts)",
+            self.selected_iface
+        );
         self.sync_live_mcp_snapshot();
         if let Some(fid) = prev_flow
             && self.flows.iter().any(|f| f.id == fid)
@@ -3255,7 +3299,11 @@ impl WirefinApp {
             self.selection = SelectionState::new();
             self.selection.selected_flow = self.flows.first().map(|f| f.id);
         }
-        self.update_status = crate::tr_fmt!("已分析 {} 条实时会话（{pkt_count} pkts）", "Analyzed {} live flows ({pkt_count} pkts)", self.flows.len());
+        self.update_status = crate::tr_fmt!(
+            "已分析 {} 条实时会话（{pkt_count} pkts）",
+            "Analyzed {} live flows ({pkt_count} pkts)",
+            self.flows.len()
+        );
     }
 
     fn flush_captured_packets_live(&mut self) -> bool {
@@ -3300,7 +3348,8 @@ impl WirefinApp {
     }
 
     fn current_menu_state(&self) -> AppMenuState {
-        let has_filtered_flows = !self.flows.is_empty() && !self.compute_visible_flows().0.is_empty();
+        let has_filtered_flows =
+            !self.flows.is_empty() && !self.compute_visible_flows().0.is_empty();
         AppMenuState {
             lang: self.lang(),
             capture_running: self.capture_running,
@@ -3419,7 +3468,8 @@ impl WirefinApp {
             Ok(Some(path)) => path,
             Ok(None) => return,
             Err(err) => {
-                self.update_status = crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
+                self.update_status =
+                    crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
                 cx.notify();
                 return;
             }
@@ -3427,7 +3477,11 @@ impl WirefinApp {
         let bytes = write_pcapng(&raw_packets);
         let res = fs::write(&target_path, bytes);
         self.update_status = match res {
-            Ok(()) => crate::tr_fmt!("已导出 {target_path} ({} pkts)", "Exported {target_path} ({} pkts)", raw_packets.len()),
+            Ok(()) => crate::tr_fmt!(
+                "已导出 {target_path} ({} pkts)",
+                "Exported {target_path} ({} pkts)",
+                raw_packets.len()
+            ),
             Err(err) => crate::tr_fmt!("导出失败：{err}", "Export failed: {err}"),
         };
         cx.notify();
@@ -3471,7 +3525,8 @@ impl WirefinApp {
             Ok(Some(path)) => path,
             Ok(None) => return,
             Err(err) => {
-                self.update_status = crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
+                self.update_status =
+                    crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
                 cx.notify();
                 return;
             }
@@ -3530,7 +3585,11 @@ impl WirefinApp {
             self.update_status = crate::i18n::tr("当前会话没有可复制的文本载荷").to_string();
         } else {
             self.update_status = match copy_text_to_clipboard(&out) {
-                Ok(()) => crate::tr_fmt!("已复制载荷文本（{} 字符）", "Copied payload text ({} chars)", out.len()),
+                Ok(()) => crate::tr_fmt!(
+                    "已复制载荷文本（{} 字符）",
+                    "Copied payload text ({} chars)",
+                    out.len()
+                ),
                 Err(e) => e,
             };
         }
@@ -3575,7 +3634,11 @@ impl WirefinApp {
             self.update_status = crate::i18n::tr("当前会话没有可复制的 Hex 数据").to_string();
         } else {
             self.update_status = match copy_text_to_clipboard(&out) {
-                Ok(()) => crate::tr_fmt!("已复制 Hex 流（{} 字符）", "Copied hex stream ({} chars)", out.len()),
+                Ok(()) => crate::tr_fmt!(
+                    "已复制 Hex 流（{} 字符）",
+                    "Copied hex stream ({} chars)",
+                    out.len()
+                ),
                 Err(e) => e,
             };
         }
@@ -3824,6 +3887,9 @@ impl WirefinApp {
         } else if self.ai_prov_preset_menu_open {
             self.ai_prov_preset_menu_open = false;
             cx.notify();
+        } else if self.mcp_client_dropdown_open {
+            self.mcp_client_dropdown_open = false;
+            cx.notify();
         } else if self.ai_prov_modal_open {
             self.ai_prov_modal_open = false;
             self.ai_prov_modal_status = None;
@@ -3879,12 +3945,7 @@ impl WirefinApp {
         }
     }
 
-    fn on_close_capture(
-        &mut self,
-        _: &CloseCapture,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_close_capture(&mut self, _: &CloseCapture, _window: &mut Window, cx: &mut Context<Self>) {
         self.close_capture(cx);
     }
 
@@ -3930,10 +3991,8 @@ impl WirefinApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.capture_perm = check_capture_permission();
-        self.capture_ifaces = load_capture_interfaces();
         self.iface_picker_open = true;
-        cx.notify();
+        self.refresh_capture_probe(cx);
     }
 
     fn on_toggle_all_stages(
@@ -4084,7 +4143,13 @@ impl WirefinApp {
 
         #[cfg(not(target_os = "macos"))]
         let left_area = left_area
-            .child(div().w(px(1.)).h(px(14.)).mx(tokens::SPACE_1).bg(pal.border))
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(tokens::SPACE_1)
+                    .bg(pal.border),
+            )
             .child(self.app_menu_bar.clone());
 
         let update_pill = match &self.update_phase {
@@ -4141,19 +4206,33 @@ impl WirefinApp {
                     .pr(tokens::SPACE_3)
                     .gap(tokens::SPACE_1)
                     .items_center()
-                    .when_some(update_pill, |el, (icon, label, active, fg, bg, bd, start_dl)| {
-                        el.child(
-                            toolbar_pill_btn("update-toggle", icon, label, active, fg, bg, bd, pal)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.update_modal_open = true;
-                                    if let Some(release) = start_dl.clone() {
-                                        this.start_update_download(release, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
+                    .when_some(
+                        update_pill,
+                        |el, (icon, label, active, fg, bg, bd, start_dl)| {
+                            el.child(
+                                toolbar_pill_btn(
+                                    "update-toggle",
+                                    icon,
+                                    label,
+                                    active,
+                                    fg,
+                                    bg,
+                                    bd,
+                                    pal,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _window, cx| {
+                                        this.update_modal_open = true;
+                                        if let Some(release) = start_dl.clone() {
+                                            this.start_update_download(release, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            )
+                        },
+                    )
                     .child(
                         toolbar_pill_btn(
                             "ai-toggle",
@@ -4333,18 +4412,15 @@ impl WirefinApp {
             }
         }
 
-        let is_encrypted_proto = matches!(flow.app_proto, AppProto::Https | AppProto::Tls)
-            || Self::flow_is_tlcp(flow);
+        let is_encrypted_proto =
+            matches!(flow.app_proto, AppProto::Https | AppProto::Tls) || Self::flow_is_tlcp(flow);
         let flow_id_for_key = flow.id;
         let tls_badge = deep
             .decrypted_cipher
             .map(|cipher| format!(" · 已解密 ({cipher})"))
             .unwrap_or_default();
         let tx_badge = if tx_count > 0 {
-            let p_lbl = deep
-                .detected_protocol
-                .map(|p| p.label())
-                .unwrap_or("协议");
+            let p_lbl = deep.detected_protocol.map(|p| p.label()).unwrap_or("协议");
             format!(" · {tx_count} 条 {p_lbl} 事务")
         } else {
             String::new()
@@ -4377,26 +4453,19 @@ impl WirefinApp {
         if json_mode {
             if deep.protocol_txs.is_empty() {
                 body = body.child(
-                    v_flex()
-                        .py_8()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(pal.muted)
-                                .child(self.t("fs.no_tx")),
-                        ),
+                    v_flex().py_8().items_center().gap_2().child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.muted)
+                            .child(self.t("fs.no_tx")),
+                    ),
                 );
             } else {
                 for (ti, tx) in deep.protocol_txs.iter().enumerate() {
                     let tx_json = tx.to_pretty_json();
                     let tx_json_copy = tx_json.clone();
                     let tx_curl = tx.curl.clone();
-                    let dur_label = tx
-                        .duration_ns
-                        .map(format_duration_ns)
-                        .unwrap_or_default();
+                    let dur_label = tx.duration_ns.map(format_duration_ns).unwrap_or_default();
                     let display_json = clip_string_chars(&tx_json, 24_000);
                     let fenced = format!("```json\n{display_json}\n```");
                     let (p_fg, p_bg, p_bd) = match tx.severity {
@@ -4435,12 +4504,7 @@ impl WirefinApp {
                                             .min_w_0()
                                             .gap(tokens::SPACE_1_5)
                                             .items_center()
-                                            .child(pill_badge(
-                                                tx.kind.label(),
-                                                p_fg,
-                                                p_bg,
-                                                p_bd,
-                                            ))
+                                            .child(pill_badge(tx.kind.label(), p_fg, p_bg, p_bd))
                                             .child(
                                                 div()
                                                     .min_w_0()
@@ -4519,18 +4583,15 @@ impl WirefinApp {
                         div()
                             .text_size(tokens::FONT_COMPACT)
                             .text_color(pal.muted)
-                            .child(crate::i18n::tr("可点击右上角「Hex」切换为原始十六进制报文流查看。")),
+                            .child(crate::i18n::tr(
+                                "可点击右上角「Hex」切换为原始十六进制报文流查看。",
+                            )),
                     ),
             );
         } else {
             for (pid, frame_no, rel_ns, dir, wire_len, content) in chunks {
                 let (tag, fg_c, bg_c, bd_c) = match dir {
-                    Direction::Outbound => (
-                        "Client → Server",
-                        pal.blue,
-                        pal.blue_bg,
-                        pal.blue_bd,
-                    ),
+                    Direction::Outbound => ("Client → Server", pal.blue, pal.blue_bg, pal.blue_bd),
                     Direction::Inbound => {
                         ("Server → Client", pal.green, pal.green_bg, pal.green_bd)
                     }
@@ -4776,7 +4837,8 @@ impl WirefinApp {
         let anchor = self.flow_ctx_pos.unwrap_or(point(px(180.), px(120.)));
         let est_w = px(256.);
         let est_h = estimate_menu_height(13, 5);
-        let placement = compute_context_menu_placement(anchor, window.viewport_size(), est_w, est_h);
+        let placement =
+            compute_context_menu_placement(anchor, window.viewport_size(), est_w, est_h);
 
         let icon_style = |icon: IconName| MenuItemStyle {
             icon: Some(icon),
@@ -4999,16 +5061,13 @@ impl WirefinApp {
         v_flex()
             .gap_4()
             .child(
-                v_flex()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .text_size(tokens::FONT_SUBHEAD)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.fg)
-                            .child(self.t("view.theme.heading")),
-                    )
-
+                v_flex().gap(px(3.)).child(
+                    div()
+                        .text_size(tokens::FONT_SUBHEAD)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.fg)
+                        .child(self.t("view.theme.heading")),
+                ),
             )
             .child(
                 v_flex()
@@ -5379,12 +5438,15 @@ impl WirefinApp {
                                             .text_color(pal.fg)
                                             .child(crate::i18n::tr("时间轴显示格式")),
                                     )
-                                    .child(div().text_size(tokens::FONT_COMPACT).text_color(pal.muted).child(
-                                        SharedString::from(format!(
-                                            "当前：{}",
-                                            time_mode_label(self.time_mode)
-                                        )),
-                                    )),
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(pal.muted)
+                                            .child(SharedString::from(format!(
+                                                "当前：{}",
+                                                time_mode_label(self.time_mode)
+                                            ))),
+                                    ),
                             )
                             .child(
                                 Button::new("view-cycle-time")
@@ -5462,9 +5524,8 @@ impl WirefinApp {
         let install_mode = self.mcp_install_mode;
         let selected_client = self.mcp_selected_client;
 
-        let selected_status = selected_client.and_then(|kind| {
-            self.mcp_clients.iter().find(|s| s.kind == kind).cloned()
-        });
+        let selected_status = selected_client
+            .and_then(|kind| self.mcp_clients.iter().find(|s| s.kind == kind).cloned());
         let selected_any_installed = selected_status
             .as_ref()
             .is_some_and(|s| s.stdio_installed || s.http_installed);
@@ -5512,7 +5573,11 @@ impl WirefinApp {
                 .py(px(4.))
                 .rounded(tokens::RADIUS_MD)
                 .cursor_pointer()
-                .bg(if active { pal.elevated } else { pal.transparent })
+                .bg(if active {
+                    pal.elevated
+                } else {
+                    pal.transparent
+                })
                 .text_size(tokens::FONT_CAPTION)
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
@@ -5533,7 +5598,10 @@ impl WirefinApp {
             .rounded(tokens::RADIUS_POPOVER)
             .border_1()
             .border_color(pal.border_strong)
-            .bg(pal.elevated);
+            .bg(pal.elevated)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
 
         let detected_clients: Vec<&McpClientStatus> =
             self.mcp_clients.iter().filter(|s| s.detected).collect();
@@ -5625,13 +5693,7 @@ impl WirefinApp {
             for st in detected_clients {
                 client_menu = client_menu.child(render_client_option(st));
             }
-            client_menu = client_menu.child(
-                div()
-                    .my(px(2.))
-                    .h(px(1.))
-                    .w_full()
-                    .bg(pal.border),
-            );
+            client_menu = client_menu.child(div().my(px(2.)).h(px(1.)).w_full().bg(pal.border));
         }
 
         client_menu = client_menu.child(
@@ -6122,6 +6184,9 @@ impl WirefinApp {
                                             })
                                             .bg(pal.workspace)
                                             .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.mcp_client_dropdown_open =
                                                     !this.mcp_client_dropdown_open;
@@ -6525,41 +6590,188 @@ impl WirefinApp {
 
     fn render_shortcuts_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
+        #[cfg(target_os = "macos")]
+        let (
+            k_open,
+            k_cap,
+            k_iface,
+            k_exp_flow,
+            k_exp_flt,
+            k_clear,
+            k_search,
+            k_stages,
+            k_time,
+            k_theme,
+            k_layout,
+            k_follow,
+            k_expert,
+            k_stats,
+            k_trend,
+            k_keys,
+            k_mcp,
+            k_ai,
+            k_ai_float,
+            k_ai_send,
+            k_settings,
+            k_help,
+            k_quit,
+        ) = (
+            "⌘O",
+            "⌘R",
+            "⌘I",
+            "⌘⇧E",
+            "⌘⌥E",
+            "⌘⇧W",
+            "⌘F  /  /",
+            "⌘⇧S",
+            "⌘⇧D",
+            "⌘⇧T  /  T",
+            "⌘⇧0",
+            "⌘⇧F",
+            "⌘⇧X",
+            "⌘⇧G",
+            "⌘⇧L",
+            "⌘⇧K",
+            "⌘⇧M",
+            "⌘⇧A  /  A",
+            "⌘⌥A",
+            "Enter  /  ⇧Enter",
+            "⌘,",
+            "⌘/",
+            "⌘Q",
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (
+            k_open,
+            k_cap,
+            k_iface,
+            k_exp_flow,
+            k_exp_flt,
+            k_clear,
+            k_search,
+            k_stages,
+            k_time,
+            k_theme,
+            k_layout,
+            k_follow,
+            k_expert,
+            k_stats,
+            k_trend,
+            k_keys,
+            k_mcp,
+            k_ai,
+            k_ai_float,
+            k_ai_send,
+            k_settings,
+            k_help,
+            k_quit,
+        ) = (
+            "Ctrl+O",
+            "Ctrl+R",
+            "Ctrl+I",
+            "Ctrl+Shift+E",
+            "Ctrl+Alt+E",
+            "Ctrl+Shift+W",
+            "Ctrl+F  /  /",
+            "Ctrl+Shift+S",
+            "Ctrl+Shift+D",
+            "Ctrl+Shift+T  /  T",
+            "Ctrl+Shift+0",
+            "Ctrl+Shift+F",
+            "Ctrl+Shift+X",
+            "Ctrl+Shift+G",
+            "Ctrl+Shift+L",
+            "Ctrl+Shift+K",
+            "Ctrl+Shift+M",
+            "Ctrl+Shift+A  /  A",
+            "Ctrl+Alt+A",
+            "Enter  /  Shift+Enter",
+            "Ctrl+,",
+            "Ctrl+/",
+            "Ctrl+Q",
+        );
+
+        let group_card = |title: &'static str, rows: Vec<(&'static str, &'static str)>| {
+            let mut card = v_flex()
+                .p(tokens::SPACE_3)
+                .gap(tokens::SPACE_2)
+                .rounded(tokens::RADIUS_LG)
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.surface);
+            for (keys, desc) in rows {
+                card = card.child(Self::shortcut_row(keys, desc, cx));
+            }
+            v_flex()
+                .gap(tokens::SPACE_1_5)
+                .child(
+                    div()
+                        .text_size(tokens::FONT_CAPTION)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.muted)
+                        .child(title),
+                )
+                .child(card)
+        };
 
         v_flex()
-            .gap_4()
+            .gap(tokens::SPACE_4)
+            .max_w(px(620.))
             .child(
-                v_flex()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .text_size(tokens::FONT_SUBHEAD)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.fg)
-                            .child(crate::i18n::tr("键盘快捷键")),
-                    )
-
+                div()
+                    .text_size(tokens::FONT_TITLE)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.fg)
+                    .child(crate::i18n::tr("键盘快捷键")),
             )
-            .child(
-                v_flex()
-                    .max_w(px(520.))
-                    .p(px(14.))
-                    .gap_2()
-                    .rounded(tokens::RADIUS_LG)
-                    .border_1()
-                    .border_color(pal.border)
-                    .bg(pal.surface)
-                    .child(Self::shortcut_row("/", crate::i18n::tr("聚焦过滤搜索"), cx))
-                    .child(Self::shortcut_row("P", crate::i18n::tr("置顶 / 取消置顶当前会话"), cx))
-                    .child(Self::shortcut_row("T", crate::i18n::tr("切换深浅色主题"), cx))
-                    .child(Self::shortcut_row("A", crate::i18n::tr("显示 / 收起 AI 助手面板"), cx))
-                    .child(Self::shortcut_row("⌘, / Ctrl+,", crate::i18n::tr("打开系统设置"), cx))
-                    .child(Self::shortcut_row(
+            .child(group_card(
+                crate::i18n::tr("文件与捕获"),
+                vec![
+                    (k_open, crate::i18n::tr("打开抓包文件 (.pcap / .pcapng)")),
+                    (k_cap, crate::i18n::tr("开始 / 停止实时抓包")),
+                    (k_iface, crate::i18n::tr("选择网卡与 BPF 过滤")),
+                    (k_exp_flow, crate::i18n::tr("导出当前会话 (.pcapng)")),
+                    (k_exp_flt, crate::i18n::tr("导出已筛选会话 (.pcapng)")),
+                    (k_clear, crate::i18n::tr("清空当前捕获")),
+                ],
+            ))
+            .child(group_card(
+                crate::i18n::tr("视图与导航"),
+                vec![
+                    (k_search, crate::i18n::tr("聚焦过滤搜索")),
+                    ("P", crate::i18n::tr("置顶 / 取消置顶当前会话")),
+                    (k_stages, crate::i18n::tr("折叠 / 展开全部阶段")),
+                    (k_time, crate::i18n::tr("切换时间轴显示格式")),
+                    (k_theme, crate::i18n::tr("切换深浅色主题")),
+                    (k_layout, crate::i18n::tr("重置工作区布局")),
+                ],
+            ))
+            .child(group_card(
+                crate::i18n::tr("深度分析工具"),
+                vec![
+                    (k_follow, crate::i18n::tr("追踪流 (Follow Stream)")),
+                    (k_expert, crate::i18n::tr("专家异常信息")),
+                    (k_stats, crate::i18n::tr("协议与端点统计")),
+                    (k_trend, crate::i18n::tr("TCP 趋势图")),
+                    (k_keys, crate::i18n::tr("导入解密密钥 (TLS / TLCP)")),
+                    (k_mcp, crate::i18n::tr("MCP 服务设置")),
+                ],
+            ))
+            .child(group_card(
+                crate::i18n::tr("AI 助手与系统"),
+                vec![
+                    (k_ai, crate::i18n::tr("显示 / 收起 AI 助手面板")),
+                    (k_ai_float, crate::i18n::tr("切换 AI 悬浮 / 停靠窗口")),
+                    (k_ai_send, crate::i18n::tr("AI 对话发送消息 / 换行")),
+                    (k_settings, crate::i18n::tr("打开系统设置")),
+                    (k_help, crate::i18n::tr("键盘快捷键一览")),
+                    (
                         "Esc",
-                        crate::i18n::tr("关闭菜单 / 弹窗 / 清除 Hex 锁定 / 收起包详情"),
-                        cx,
-                    )),
-            )
+                        crate::i18n::tr("关闭菜单 / 下拉 / 弹窗 / 清除 Hex 锁定 / 收起包详情"),
+                    ),
+                    (k_quit, crate::i18n::tr("退出 Wirefin")),
+                ],
+            ))
     }
 
     fn render_flows(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6587,7 +6799,10 @@ impl WirefinApp {
         let (linked_dns_id, linked_flow_ids): (Option<FlowId>, BTreeSet<FlowId>) =
             if let Some(cur) = self.current_flow() {
                 if cur.app_proto == AppProto::Dns {
-                    (None, find_flows_using_dns(&self.flows, cur).into_iter().collect())
+                    (
+                        None,
+                        find_flows_using_dns(&self.flows, cur).into_iter().collect(),
+                    )
                 } else {
                     (find_correlated_dns_flow(&self.flows, cur), BTreeSet::new())
                 }
@@ -6742,11 +6957,9 @@ impl WirefinApp {
                                         .rounded(tokens::RADIUS_SM)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(pal.surface_hover))
-                                        .on_click(cx.listener(
-                                            move |this, _, _window, cx| {
-                                                this.toggle_pin(fid, cx);
-                                            },
-                                        ))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.toggle_pin(fid, cx);
+                                        }))
                                         .child({
                                             let pin_color = if pinned { pal.brand } else { muted };
                                             wf_icon_colored(
@@ -6887,26 +7100,29 @@ impl WirefinApp {
                 }
             }));
         if flows.is_empty() {
-            list =
-                list.child(
-                    v_flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .p_6()
-                        .child(
-                            div()
-                                .text_size(tokens::FONT_BODY)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(crate::i18n::tr("没有匹配的会话")),
-                        )
-                        .child(
-                            div().text_size(tokens::FONT_COMPACT).text_color(muted).text_center().child(
-                                crate::i18n::tr("当前筛选条件下无匹配会话，请点击「清除筛选」或切回「全部」。"),
-                            ),
-                        ),
-                );
+            list = list.child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_6()
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_BODY)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(crate::i18n::tr("没有匹配的会话")),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(muted)
+                            .text_center()
+                            .child(crate::i18n::tr(
+                                "当前筛选条件下无匹配会话，请点击「清除筛选」或切回「全部」。",
+                            )),
+                    ),
+            );
         } else if self.flow_group_mode == "flat" {
             let flow_limit = self.flows_render_limit.max(60);
             let total_visible_flows = flows.len();
@@ -6926,11 +7142,14 @@ impl WirefinApp {
                         .border_t_1()
                         .border_color(border)
                         .bg(pal.shell)
-                        .child(div().text_size(tokens::FONT_COMPACT).text_color(muted).child(SharedString::from(
-                            format!(
-                                "已显示 {flow_limit} / {total_visible_flows} · 向下滚动自动展开"
-                            ),
-                        )))
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_COMPACT)
+                                .text_color(muted)
+                                .child(SharedString::from(format!(
+                                    "已显示 {flow_limit} / {total_visible_flows} · 向下滚动自动展开"
+                                ))),
+                        )
                         .child(
                             h_flex()
                                 .gap_1()
@@ -7158,7 +7377,13 @@ impl WirefinApp {
                                 .set_offset(point(px(0.), -(max_y * ratio)));
                             this.select_flow(target_id, cx);
                         }))
-                        .child(div().w(dot_sz).h(dot_sz).rounded(tokens::RADIUS_XS).bg(dot_bg))
+                        .child(
+                            div()
+                                .w(dot_sz)
+                                .h(dot_sz)
+                                .rounded(tokens::RADIUS_XS)
+                                .bg(dot_bg),
+                        )
                         .when(is_hovered, |el| {
                             el.child(
                                 div()
@@ -7212,12 +7437,15 @@ impl WirefinApp {
                                     cx.notify();
                                 }),
                             )
-                            .on_drag(PaneDragPayload(PaneKind::Flows), |payload, cursor_offset, _, cx| {
-                                cx.new(|_| PaneDragPreview {
-                                    pane: payload.0,
-                                    cursor_offset,
-                                })
-                            })
+                            .on_drag(
+                                PaneDragPayload(PaneKind::Flows),
+                                |payload, cursor_offset, _, cx| {
+                                    cx.new(|_| PaneDragPreview {
+                                        pane: payload.0,
+                                        cursor_offset,
+                                    })
+                                },
+                            )
                             .child(wf_icon_colored(
                                 IconName::GripVertical,
                                 tokens::ICON_XS,
@@ -7338,10 +7566,12 @@ impl WirefinApp {
                                 .flex_1()
                                 .flex()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.flow_group_mode = "flat";
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.flow_group_mode = "flat";
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 segmented_item(
@@ -7353,10 +7583,12 @@ impl WirefinApp {
                                 .flex_1()
                                 .flex()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.flow_group_mode = "service";
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.flow_group_mode = "service";
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 segmented_item(
@@ -7368,10 +7600,12 @@ impl WirefinApp {
                                 .flex_1()
                                 .flex()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.flow_group_mode = "process";
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.flow_group_mode = "process";
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     )
                     .when(self.filter.has_active_chips(), |el| {
@@ -7465,17 +7699,9 @@ impl WirefinApp {
                 FontWeight::MEDIUM
             })
             .text_color(if active { pal.fg } else { pal.muted })
-            .bg(if active {
-                pal.surface
-            } else {
-                pal.transparent
-            })
+            .bg(if active { pal.surface } else { pal.transparent })
             .border_1()
-            .border_color(if active {
-                pal.border
-            } else {
-                pal.transparent
-            })
+            .border_color(if active { pal.border } else { pal.transparent })
             .when(active, |el| el.shadow_xs())
             .when(!active, |el| {
                 el.hover(move |s| s.text_color(pal.fg).bg(pal.surface_hover))
@@ -7512,10 +7738,8 @@ impl WirefinApp {
         } else {
             self.df_sug_index.min(suggestions.len() - 1)
         };
-        let kb_suggestions: Vec<String> = suggestions
-            .iter()
-            .map(|s| s.insert_text.clone())
-            .collect();
+        let kb_suggestions: Vec<String> =
+            suggestions.iter().map(|s| s.insert_text.clone()).collect();
 
         let border_col = match &df_status {
             DisplayFilterStatus::Expr(_) => pal.green,
@@ -7560,16 +7784,8 @@ impl WirefinApp {
             } else {
                 kind_color
             };
-            let desc_fg = if is_active {
-                pal.primary_fg
-            } else {
-                pal.muted
-            };
-            let tag_fg = if is_active {
-                pal.primary_fg
-            } else {
-                pal.faint
-            };
+            let desc_fg = if is_active { pal.primary_fg } else { pal.muted };
+            let tag_fg = if is_active { pal.primary_fg } else { pal.faint };
 
             dropdown_rows = dropdown_rows.child(
                 h_flex()
@@ -7662,50 +7878,47 @@ impl WirefinApp {
                     .border_1()
                     .border_color(border_col)
                     .bg(pal.surface)
-                    .capture_key_down(cx.listener(
-                        move |this, ev: &KeyDownEvent, window, cx| {
-                            if !show_dropdown || kb_suggestions.is_empty() {
-                                return;
+                    .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                        if !show_dropdown || kb_suggestions.is_empty() {
+                            return;
+                        }
+                        let key = ev.keystroke.key.as_str();
+                        match key {
+                            "down" => {
+                                this.df_sug_index = (this.df_sug_index + 1) % kb_suggestions.len();
+                                cx.stop_propagation();
+                                cx.notify();
                             }
-                            let key = ev.keystroke.key.as_str();
-                            match key {
-                                "down" => {
-                                    this.df_sug_index =
-                                        (this.df_sug_index + 1) % kb_suggestions.len();
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                                "up" => {
-                                    this.df_sug_index = if this.df_sug_index == 0 {
-                                        kb_suggestions.len() - 1
-                                    } else {
-                                        this.df_sug_index - 1
-                                    };
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                                "tab" | "enter" => {
-                                    let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
-                                    let next_val = kb_suggestions[pick].clone();
-                                    this.filter.search_text = next_val.clone();
-                                    this.df_sug_index = 0;
-                                    this.df_sug_dismissed = false;
-                                    this.search_input.update(cx, |input, cx| {
-                                        input.set_value(next_val, window, cx);
-                                    });
-                                    this.reconcile_selection();
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                                "escape" => {
-                                    this.df_sug_dismissed = true;
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                                _ => {}
+                            "up" => {
+                                this.df_sug_index = if this.df_sug_index == 0 {
+                                    kb_suggestions.len() - 1
+                                } else {
+                                    this.df_sug_index - 1
+                                };
+                                cx.stop_propagation();
+                                cx.notify();
                             }
-                        },
-                    ))
+                            "tab" | "enter" => {
+                                let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
+                                let next_val = kb_suggestions[pick].clone();
+                                this.filter.search_text = next_val.clone();
+                                this.df_sug_index = 0;
+                                this.df_sug_dismissed = false;
+                                this.search_input.update(cx, |input, cx| {
+                                    input.set_value(next_val, window, cx);
+                                });
+                                this.reconcile_selection();
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            "escape" => {
+                                this.df_sug_dismissed = true;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            _ => {}
+                        }
+                    }))
                     .child(
                         wf_input(&self.search_input)
                             .appearance(false)
@@ -7754,9 +7967,7 @@ impl WirefinApp {
                         pal.green,
                         pal.green_bg,
                     )),
-                    DisplayFilterStatus::Invalid(err) => {
-                        Some((err.clone(), pal.red, pal.red_bg))
-                    }
+                    DisplayFilterStatus::Invalid(err) => Some((err.clone(), pal.red, pal.red_bg)),
                     _ => None,
                 },
                 |el, (msg, fg_col, bg_col)| {
@@ -7821,12 +8032,15 @@ impl WirefinApp {
                                 cx.notify();
                             }),
                         )
-                        .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, cursor_offset, _, cx| {
-                            cx.new(|_| PaneDragPreview {
-                                pane: payload.0,
-                                cursor_offset,
-                            })
-                        })
+                        .on_drag(
+                            PaneDragPayload(PaneKind::Timeflow),
+                            |payload, cursor_offset, _, cx| {
+                                cx.new(|_| PaneDragPreview {
+                                    pane: payload.0,
+                                    cursor_offset,
+                                })
+                            },
+                        )
                         .child(Self::panel_header(
                             "TIMEFLOW",
                             crate::i18n::tr("阶段时序"),
@@ -7850,7 +8064,9 @@ impl WirefinApp {
                             div()
                                 .text_size(tokens::FONT_COMPACT)
                                 .text_color(muted)
-                                .child(crate::i18n::tr("左栏点击会话链即可查看双向时序与中断断口。")),
+                                .child(crate::i18n::tr(
+                                    "左栏点击会话链即可查看双向时序与中断断口。",
+                                )),
                         ),
                 );
         };
@@ -7859,12 +8075,12 @@ impl WirefinApp {
         let service_name = flow.service_name.clone();
         let deep = self.current_flow_deep();
         let tx_count = deep.map(|d| d.protocol_txs.len()).unwrap_or(0);
-        let active_tf_mode: &'static str = if self.timeflow_view_mode == "transactions" && tx_count > 0
-        {
-            "transactions"
-        } else {
-            "packets"
-        };
+        let active_tf_mode: &'static str =
+            if self.timeflow_view_mode == "transactions" && tx_count > 0 {
+                "transactions"
+            } else {
+                "packets"
+            };
         let flow_summary = format!(
             "{} · {} · {} pkts",
             flow.app_proto.label(),
@@ -7981,9 +8197,7 @@ impl WirefinApp {
                         "DELETE" | "DROP" | "CLOSE" | "ABORT" | "DEL" => {
                             (err_color, pal.red_bg, pal.red_bd)
                         }
-                        "gRPC" | "TEXT" | "BINARY" => {
-                            (pal.violet, pal.violet_bg, pal.violet_bd)
-                        }
+                        "gRPC" | "TEXT" | "BINARY" => (pal.violet, pal.violet_bg, pal.violet_bd),
                         _ => (pal.blue, pal.blue_bg, pal.blue_bd),
                     };
                     let st_label = if tx.status_text.is_empty() {
@@ -8070,12 +8284,12 @@ impl WirefinApp {
                                     .text_color(muted)
                                     .child(SharedString::from(tx_id_label)),
                             )
-                            .child(
-                                div()
-                                    .w(px(64.))
-                                    .flex_shrink_0()
-                                    .child(pill_badge(op.to_string(), m_fg, m_bg, m_bd)),
-                            )
+                            .child(div().w(px(64.)).flex_shrink_0().child(pill_badge(
+                                op.to_string(),
+                                m_fg,
+                                m_bg,
+                                m_bd,
+                            )))
                             .child(
                                 div()
                                     .flex_1()
@@ -8150,694 +8364,710 @@ impl WirefinApp {
                 }
             }
         } else {
-        for stage in &flow.stages {
-            let sid = stage.id;
-            let collapsed = self.collapsed_stages.contains(&sid);
-            let chevron = if collapsed { "▸" } else { "▾" };
-            let st_title = stage.title.clone();
-            let hidden_ack_in_stage = if self.timeflow_hide_pure_ack {
-                stage.packets.iter().filter(|p| is_pure_tcp_ack(p)).count()
-            } else {
-                0
-            };
-            let st_meta = if hidden_ack_in_stage > 0 {
-                format!(
-                    "{} · {} pkts ({})",
-                    format_duration_ns(stage.duration_ns()),
-                    stage.packets.len().saturating_sub(hidden_ack_in_stage),
-                    self.t("timeflow.ack_hidden")
-                        .replace("{0}", &hidden_ack_in_stage.to_string())
-                )
-            } else {
-                format!(
-                    "{} · {} pkts",
-                    format_duration_ns(stage.duration_ns()),
-                    stage.packets.len()
-                )
-            };
-            let st_start_ns = stage.packets.first().map(|p| p.rel_ns).unwrap_or(0);
-            let st_end_ns = stage
-                .packets
-                .last()
-                .map(|p| p.rel_ns)
-                .unwrap_or(st_start_ns);
-            let st_start_r = (st_start_ns as f32 / total_ns as f32).clamp(0.0, 1.0);
-            let st_end_r = (st_end_ns as f32 / total_ns as f32).clamp(st_start_r, 1.0);
-            let st_seg_w = ((st_end_r - st_start_r) * wf_col_w).max(6.0);
-            let st_left_px = (st_start_r * wf_col_w).min(wf_col_w - st_seg_w).max(0.0);
-            let mut st_err_cnt = 0usize;
-            let mut st_retrans_cnt = 0usize;
-            for p in &stage.packets {
-                match p.direction {
-                    Direction::Error => st_err_cnt += 1,
-                    Direction::Retransmission => st_retrans_cnt += 1,
-                    _ => {}
+            for stage in &flow.stages {
+                let sid = stage.id;
+                let collapsed = self.collapsed_stages.contains(&sid);
+                let chevron = if collapsed { "▸" } else { "▾" };
+                let st_title = stage.title.clone();
+                let hidden_ack_in_stage = if self.timeflow_hide_pure_ack {
+                    stage.packets.iter().filter(|p| is_pure_tcp_ack(p)).count()
+                } else {
+                    0
+                };
+                let st_meta = if hidden_ack_in_stage > 0 {
+                    format!(
+                        "{} · {} pkts ({})",
+                        format_duration_ns(stage.duration_ns()),
+                        stage.packets.len().saturating_sub(hidden_ack_in_stage),
+                        self.t("timeflow.ack_hidden")
+                            .replace("{0}", &hidden_ack_in_stage.to_string())
+                    )
+                } else {
+                    format!(
+                        "{} · {} pkts",
+                        format_duration_ns(stage.duration_ns()),
+                        stage.packets.len()
+                    )
+                };
+                let st_start_ns = stage.packets.first().map(|p| p.rel_ns).unwrap_or(0);
+                let st_end_ns = stage
+                    .packets
+                    .last()
+                    .map(|p| p.rel_ns)
+                    .unwrap_or(st_start_ns);
+                let st_start_r = (st_start_ns as f32 / total_ns as f32).clamp(0.0, 1.0);
+                let st_end_r = (st_end_ns as f32 / total_ns as f32).clamp(st_start_r, 1.0);
+                let st_seg_w = ((st_end_r - st_start_r) * wf_col_w).max(6.0);
+                let st_left_px = (st_start_r * wf_col_w).min(wf_col_w - st_seg_w).max(0.0);
+                let mut st_err_cnt = 0usize;
+                let mut st_retrans_cnt = 0usize;
+                for p in &stage.packets {
+                    match p.direction {
+                        Direction::Error => st_err_cnt += 1,
+                        Direction::Retransmission => st_retrans_cnt += 1,
+                        _ => {}
+                    }
                 }
-            }
-            let st_has_break = stage.break_event.is_some();
-            let st_has_err = st_has_break || st_err_cnt > 0;
-            let st_has_warn = !st_has_err && st_retrans_cnt > 0;
-            let st_bar_color = if st_has_err {
-                err_color
-            } else if st_retrans_cnt > 0 {
-                warn_color
-            } else {
-                pal.brand
-            };
-            let st_row_bg = if st_has_err {
-                pal.red_bg
-            } else if st_has_warn {
-                pal.amber_bg
-            } else {
-                pal.shell
-            };
+                let st_has_break = stage.break_event.is_some();
+                let st_has_err = st_has_break || st_err_cnt > 0;
+                let st_has_warn = !st_has_err && st_retrans_cnt > 0;
+                let st_bar_color = if st_has_err {
+                    err_color
+                } else if st_retrans_cnt > 0 {
+                    warn_color
+                } else {
+                    pal.brand
+                };
+                let st_row_bg = if st_has_err {
+                    pal.red_bg
+                } else if st_has_warn {
+                    pal.amber_bg
+                } else {
+                    pal.shell
+                };
 
-            timeline = timeline.child(
-                h_flex()
-                    .id(("stage-hdr", sid.0))
-                    .h(px(30.))
-                    .px_4()
-                    .gap_3()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(st_row_bg)
-                    .hover(|s| s.bg(pal.surface_hover))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.toggle_stage(sid, cx);
-                    }))
-                    .child(
+                timeline = timeline.child(
+                    h_flex()
+                        .id(("stage-hdr", sid.0))
+                        .h(px(30.))
+                        .px_4()
+                        .gap_3()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(st_row_bg)
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.toggle_stage(sid, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .text_color(muted)
+                                                .child(chevron),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if st_has_err {
+                                                    err_color
+                                                } else if st_has_warn {
+                                                    warn_color
+                                                } else {
+                                                    pal.fg
+                                                })
+                                                .child(SharedString::from(st_title)),
+                                        )
+                                        .when(st_has_break, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .border_1()
+                                                    .border_color(pal.red_bd)
+                                                    .bg(pal.red_bg)
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_color(err_color)
+                                                    .child(crate::i18n::tr("✕ 断口")),
+                                            )
+                                        })
+                                        .when(st_err_cnt > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .border_1()
+                                                    .border_color(pal.red_bd)
+                                                    .bg(pal.red_bg)
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_color(err_color)
+                                                    .child(SharedString::from(format!(
+                                                        "✕ {st_err_cnt} 异常"
+                                                    ))),
+                                            )
+                                        })
+                                        .when(st_retrans_cnt > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .border_1()
+                                                    .border_color(pal.border_strong)
+                                                    .bg(pal.amber_bg)
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_color(warn_color)
+                                                    .child(SharedString::from(format!(
+                                                        "↻ {st_retrans_cnt} 重传"
+                                                    ))),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .child(SharedString::from(st_meta)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .w(px(wf_col_w))
+                                .h(px(8.))
+                                .flex_shrink_0()
+                                .rounded(tokens::RADIUS_SM)
+                                .bg(bar_track_bg)
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(st_left_px))
+                                        .w(px(st_seg_w))
+                                        .h(px(8.))
+                                        .rounded(tokens::RADIUS_SM)
+                                        .bg(st_bar_color),
+                                ),
+                        ),
+                );
+
+                if collapsed {
+                    continue;
+                }
+
+                let total_in_stage = stage.packets.len();
+                let visible_slice = if total_in_stage > pkt_limit {
+                    if self.capture_running {
+                        &stage.packets[total_in_stage - pkt_limit..]
+                    } else {
+                        &stage.packets[..pkt_limit]
+                    }
+                } else {
+                    &stage.packets[..]
+                };
+
+                let visible_pkts: Vec<&DecodedPacket> = visible_slice
+                    .iter()
+                    .filter(|p| !self.timeflow_hide_pure_ack || !is_pure_tcp_ack(p))
+                    .collect();
+
+                // Compute Request → Response bracket rail span for this stage
+                let mut bracket_start: Option<usize> = None;
+                let mut bracket_end: Option<usize> = None;
+                for (ri, pkt) in visible_pkts.iter().enumerate() {
+                    if let Some(role) = deep.and_then(|d| d.packet_tx_role(pkt.id)) {
+                        match role {
+                            PacketTxRole::RequestHead { .. } => {
+                                if bracket_start.is_none() {
+                                    bracket_start = Some(ri);
+                                }
+                            }
+                            PacketTxRole::ResponseHead { .. }
+                            | PacketTxRole::ResponseCont { .. } => {
+                                bracket_end = Some(ri);
+                            }
+                            PacketTxRole::RequestCont { .. } => {}
+                        }
+                    }
+                }
+                // Fallback to pair_id correlation (TCP 3-way handshake / TLS handshake / DNS / single-packet HTTP)
+                if bracket_start.is_none() || bracket_end.is_none() {
+                    let mut pair_first: HashMap<u64, usize> = HashMap::new();
+                    let mut active_pair: Option<u64> = None;
+                    for (ri, pkt) in visible_pkts.iter().enumerate() {
+                        if let Some(pr) = pkt.pair_id {
+                            if let Some(target_pr) = active_pair {
+                                if pr == target_pr {
+                                    bracket_end = Some(ri);
+                                }
+                            } else if let Some(&first_i) = pair_first.get(&pr) {
+                                active_pair = Some(pr);
+                                bracket_start = Some(first_i);
+                                bracket_end = Some(ri);
+                            } else {
+                                pair_first.insert(pr, ri);
+                            }
+                        }
+                    }
+                }
+                let bracket_span = match (bracket_start, bracket_end) {
+                    (Some(s), Some(e)) if s < e => Some((s, e)),
+                    _ => None,
+                };
+                let bracket_active = bracket_span.is_some_and(|(s, e)| {
+                    visible_pkts[s..=e]
+                        .iter()
+                        .any(|p| selected_pkt_id == Some(p.id))
+                });
+                let bracket_line_col = if !bracket_active {
+                    pal.border_strong
+                } else if st_has_err {
+                    err_color
+                } else if st_has_warn {
+                    warn_color
+                } else {
+                    pal.blue
+                };
+
+                for (ri, pkt) in visible_pkts.iter().enumerate() {
+                    let pid = pkt.id;
+                    let is_selected = selected_pkt_id == Some(pid);
+                    let is_paired =
+                        selected_pair.is_some() && pkt.pair_id == selected_pair && !is_selected;
+                    let is_ack = is_pure_tcp_ack(pkt);
+                    let tx_role = deep.and_then(|d| d.packet_tx_role(pid));
+                    let is_cont = matches!(
+                        tx_role,
+                        Some(PacketTxRole::RequestCont { .. } | PacketTxRole::ResponseCont { .. })
+                    );
+                    let (pkt_src, pkt_dst, _) = packet_endpoints(flow, pkt);
+                    let route_tip = format!("{pkt_src} → {pkt_dst}");
+                    let display_summary = match tx_role {
+                        Some(PacketTxRole::RequestCont { tx_index })
+                            if pkt.summary.starts_with("TCP ") =>
+                        {
+                            format!(
+                                "↪ HTTP #{} {} ({}B)",
+                                tx_index + 1,
+                                self.t("timeflow.cont.req"),
+                                pkt.wire_len
+                            )
+                        }
+                        Some(PacketTxRole::ResponseCont { tx_index })
+                            if pkt.summary.starts_with("TCP ") =>
+                        {
+                            format!(
+                                "↪ HTTP #{} {} ({}B)",
+                                tx_index + 1,
+                                self.t("timeflow.cont.resp"),
+                                pkt.wire_len
+                            )
+                        }
+                        _ => pkt.summary.clone(),
+                    };
+                    let ts_text = format_timestamp(
+                        pkt.timestamp_ns,
+                        pkt.rel_ns,
+                        pkt.delta_prev_ns,
+                        self.time_mode,
+                    );
+                    let glyph_color = match pkt.direction {
+                        Direction::Outbound => out_color,
+                        Direction::Inbound => in_color,
+                        Direction::Error => err_color,
+                        Direction::Retransmission => warn_color,
+                    };
+                    let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
+                    let delta_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
+                    let heat_track_w: f32 = 58.0;
+                    let heat_ratio = if pkt.delta_prev_ns == 0 {
+                        0.0_f32
+                    } else {
+                        let num = (1.0 + delta_ms * 10.0).log10();
+                        let den = (1.0 + max_delta_ms * 10.0).log10();
+                        (num / den).clamp(0.06, 1.0) as f32
+                    };
+                    let heat_w = if pkt.delta_prev_ns == 0 {
+                        4.0
+                    } else {
+                        (heat_ratio * heat_track_w).max(5.0)
+                    };
+                    let pkt_sev = highest_packet_severity(pkt, flow.duration_ns());
+                    let lat_level = classify_latency(pkt.delta_prev_ns);
+                    let heat_color = match (pkt_sev, lat_level) {
+                        (Some(ExpertSeverity::Error), _) | (_, LatencyLevel::Severe) => err_color,
+                        (Some(ExpertSeverity::Warning), _) | (_, LatencyLevel::Elevated) => {
+                            warn_color
+                        }
+                        _ => match pkt.direction {
+                            Direction::Outbound if delta_ms >= 1.0 => out_color,
+                            Direction::Inbound if delta_ms >= 1.0 => in_color,
+                            _ => pal.faint,
+                        },
+                    };
+                    let delta_text_color = match (pkt_sev, lat_level) {
+                        (Some(ExpertSeverity::Error), _) | (_, LatencyLevel::Severe) => err_color,
+                        (Some(ExpertSeverity::Warning), _) | (_, LatencyLevel::Elevated) => {
+                            warn_color
+                        }
+                        _ => muted,
+                    };
+                    let pair_btn = pkt.pair_id.and_then(|pair_id| {
+                        peer_map
+                            .get(&pair_id)
+                            .and_then(|list| list.iter().copied().find(|(id, _)| *id != pid))
+                    });
+                    let row_bg = if is_selected {
+                        active_bg
+                    } else if is_paired {
+                        pair_bg
+                    } else {
+                        match pkt.direction {
+                            Direction::Error => pal.red_bg,
+                            Direction::Retransmission => pal.amber_bg,
+                            _ => bg,
+                        }
+                    };
+
+                    // Build lightweight 12px hairline bracket rail (┌ / │ / ├ / └, no circles)
+                    let mut rail_cell = div().relative().w(px(12.)).h_full().flex_shrink_0();
+                    if let Some((bs, be)) = bracket_span {
+                        if ri == bs {
+                            rail_cell = rail_cell
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .top(px(14.))
+                                        .bottom_0()
+                                        .w(px(1.5))
+                                        .bg(bracket_line_col),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .top(px(14.))
+                                        .w(px(6.))
+                                        .h(px(1.5))
+                                        .bg(bracket_line_col),
+                                );
+                        } else if ri == be {
+                            rail_cell = rail_cell
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .top_0()
+                                        .h(px(15.5))
+                                        .w(px(1.5))
+                                        .bg(bracket_line_col),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .top(px(14.))
+                                        .w(px(6.))
+                                        .h(px(1.5))
+                                        .bg(bracket_line_col),
+                                );
+                        } else if ri > bs && ri < be {
+                            rail_cell = rail_cell
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(4.))
+                                        .top_0()
+                                        .bottom_0()
+                                        .w(px(1.5))
+                                        .bg(bracket_line_col),
+                                )
+                                .when(is_cont, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(5.5))
+                                            .top(px(14.))
+                                            .w(px(4.5))
+                                            .h(px(1.5))
+                                            .bg(bracket_line_col),
+                                    )
+                                });
+                        }
+                    }
+
+                    let drag_flow_id = flow.id;
+                    let drag_frame_no = pkt.frame_no;
+                    let drag_summary = display_summary.clone();
+                    let summary_color = if is_ack {
+                        pal.faint
+                    } else if is_cont {
+                        muted
+                    } else {
+                        pal.fg
+                    };
+                    timeline = timeline.child(
                         h_flex()
-                            .flex_1()
-                            .min_w_0()
+                            .id(("pkt-row", pid.0))
+                            .h(px(30.))
+                            .pl_2()
+                            .pr_6()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(row_bg)
+                            .hover(|s| {
+                                if is_selected {
+                                    s.bg(active_bg)
+                                } else {
+                                    s.bg(pal.surface_hover)
+                                }
+                            })
+                            .cursor_pointer()
+                            .on_drag(
+                                AiDragPayload::Packet {
+                                    flow_id: drag_flow_id,
+                                    packet_id: pid,
+                                    frame_no: drag_frame_no,
+                                    summary: drag_summary,
+                                },
+                                move |payload, cursor_offset, _window, cx| {
+                                    cx.new(|_| AiDragPreview {
+                                        payload: payload.clone(),
+                                        dark,
+                                        cursor_offset,
+                                    })
+                                },
+                            )
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.select_packet(pid, cx);
+                            }))
+                            .child(rail_cell)
+                            .child(
+                                div()
+                                    .w(px(48.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(if is_ack { pal.faint } else { muted })
+                                    .child(SharedString::from(format!("#{}", pkt.frame_no))),
+                            )
+                            .child(
+                                div()
+                                    .w(px(68.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(if is_ack { pal.faint } else { muted })
+                                    .child(SharedString::from(ts_text)),
+                            )
+                            .child(
+                                div()
+                                    .id(("pkt-dir", pid.0))
+                                    .w(px(24.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(if is_ack { pal.faint } else { glyph_color })
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(route_tip.clone()).build(window, cx)
+                                    })
+                                    .child(pkt.direction.glyph()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(48.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(if is_ack { pal.faint } else { muted })
+                                    .text_right()
+                                    .child(SharedString::from(format!("{}B", pkt.wire_len))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(summary_color)
+                                    .child(SharedString::from(display_summary)),
+                            )
+                            .when_some(pair_btn, |el, (peer_id, peer_no)| {
+                                el.child(
+                                    div()
+                                        .id(("pair-jump", pid.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(tokens::RADIUS_SM)
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.select_packet(peer_id, cx);
+                                        }))
+                                        .child(SharedString::from(format!("↔ #{peer_no}"))),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .w(px(wf_col_w))
+                                    .flex_shrink_0()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(56.))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_right()
+                                            .text_color(delta_text_color)
+                                            .child(SharedString::from(delta_text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(heat_track_w))
+                                            .h(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded(tokens::RADIUS_XS)
+                                            .bg(bar_track_bg)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .w(px(heat_w))
+                                                    .h(px(6.))
+                                                    .rounded(tokens::RADIUS_XS)
+                                                    .bg(heat_color),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+
+                if total_in_stage > pkt_limit {
+                    let hidden = total_in_stage - pkt_limit;
+                    let hint = if self.capture_running {
+                        format!(
+                            "仅渲染最新 {pkt_limit} / 共 {total_in_stage} 个包（已折叠更早的 {hidden} 个包以保证流畅）"
+                        )
+                    } else {
+                        format!(
+                            "已显示 {pkt_limit} / 共 {total_in_stage} 个包（剩余 {hidden} 个包未展开）"
+                        )
+                    };
+                    timeline = timeline.child(
+                        h_flex()
+                            .id(("stage-more", sid.0))
+                            .h(px(32.))
+                            .px_4()
                             .justify_between()
                             .items_center()
-                            .gap_2()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(pal.shell)
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(muted)
+                                    .child(SharedString::from(hint)),
+                            )
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .min_w_0()
-                                    .items_center()
-                                    .child(div().text_size(tokens::FONT_COMPACT).text_color(muted).child(chevron))
                                     .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(tokens::FONT_COMPACT)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if st_has_err {
-                                                err_color
-                                            } else if st_has_warn {
-                                                warn_color
-                                            } else {
-                                                pal.fg
-                                            })
-                                            .child(SharedString::from(st_title)),
+                                        Button::new(("stage-load-more", sid.0))
+                                            .outline()
+                                            .small()
+                                            .label(crate::i18n::tr("加载更多 (+200)"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.timeflow_pkt_limit =
+                                                    this.timeflow_pkt_limit.saturating_add(200);
+                                                cx.notify();
+                                            })),
                                     )
-                                    .when(st_has_break, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(tokens::RADIUS_SM)
-                                                .border_1()
-                                                .border_color(pal.red_bd)
-                                                .bg(pal.red_bg)
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .text_color(err_color)
-                                                .child(crate::i18n::tr("✕ 断口")),
-                                        )
-                                    })
-                                    .when(st_err_cnt > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(tokens::RADIUS_SM)
-                                                .border_1()
-                                                .border_color(pal.red_bd)
-                                                .bg(pal.red_bg)
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .text_color(err_color)
-                                                .child(SharedString::from(format!(
-                                                    "✕ {st_err_cnt} 异常"
-                                                ))),
-                                        )
-                                    })
-                                    .when(st_retrans_cnt > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(tokens::RADIUS_SM)
-                                                .border_1()
-                                                .border_color(pal.border_strong)
-                                                .bg(pal.amber_bg)
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .text_color(warn_color)
-                                                .child(SharedString::from(format!(
-                                                    "↻ {st_retrans_cnt} 重传"
-                                                ))),
-                                        )
-                                    }),
-                            )
+                                    .child(
+                                        Button::new(("stage-load-all", sid.0))
+                                            .ghost()
+                                            .small()
+                                            .label(crate::i18n::tr("显示全部"))
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.timeflow_pkt_limit = total_in_stage;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+
+                if let Some(ref brk) = stage.break_event {
+                    let brk_ts = format_timestamp(
+                        brk.timestamp_ns,
+                        brk.rel_ns,
+                        0,
+                        TimeDisplayMode::RelativeToFlow,
+                    );
+                    timeline = timeline.child(
+                        h_flex()
+                            .h(px(28.))
+                            .px_4()
+                            .gap_3()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(pal.red_bg)
                             .child(
                                 div()
-                                    .flex_shrink_0()
+                                    .w(px(34.))
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
-                                    .text_color(muted)
-                                    .child(SharedString::from(st_meta)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(wf_col_w))
-                            .h(px(8.))
-                            .flex_shrink_0()
-                            .rounded(tokens::RADIUS_SM)
-                            .bg(bar_track_bg)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left(px(st_left_px))
-                                    .w(px(st_seg_w))
-                                    .h(px(8.))
-                                    .rounded(tokens::RADIUS_SM)
-                                    .bg(st_bar_color),
-                            ),
-                    ),
-            );
-
-            if collapsed {
-                continue;
-            }
-
-            let total_in_stage = stage.packets.len();
-            let visible_slice = if total_in_stage > pkt_limit {
-                if self.capture_running {
-                    &stage.packets[total_in_stage - pkt_limit..]
-                } else {
-                    &stage.packets[..pkt_limit]
-                }
-            } else {
-                &stage.packets[..]
-            };
-
-            let visible_pkts: Vec<&DecodedPacket> = visible_slice
-                .iter()
-                .filter(|p| !self.timeflow_hide_pure_ack || !is_pure_tcp_ack(p))
-                .collect();
-
-            // Compute Request → Response bracket rail span for this stage
-            let mut bracket_start: Option<usize> = None;
-            let mut bracket_end: Option<usize> = None;
-            for (ri, pkt) in visible_pkts.iter().enumerate() {
-                if let Some(role) = deep.and_then(|d| d.packet_tx_role(pkt.id)) {
-                    match role {
-                        PacketTxRole::RequestHead { .. } => {
-                            if bracket_start.is_none() {
-                                bracket_start = Some(ri);
-                            }
-                        }
-                        PacketTxRole::ResponseHead { .. } | PacketTxRole::ResponseCont { .. } => {
-                            bracket_end = Some(ri);
-                        }
-                        PacketTxRole::RequestCont { .. } => {}
-                    }
-                }
-            }
-            // Fallback to pair_id correlation (TCP 3-way handshake / TLS handshake / DNS / single-packet HTTP)
-            if bracket_start.is_none() || bracket_end.is_none() {
-                let mut pair_first: HashMap<u64, usize> = HashMap::new();
-                let mut active_pair: Option<u64> = None;
-                for (ri, pkt) in visible_pkts.iter().enumerate() {
-                    if let Some(pr) = pkt.pair_id {
-                        if let Some(target_pr) = active_pair {
-                            if pr == target_pr {
-                                bracket_end = Some(ri);
-                            }
-                        } else if let Some(&first_i) = pair_first.get(&pr) {
-                            active_pair = Some(pr);
-                            bracket_start = Some(first_i);
-                            bracket_end = Some(ri);
-                        } else {
-                            pair_first.insert(pr, ri);
-                        }
-                    }
-                }
-            }
-            let bracket_span = match (bracket_start, bracket_end) {
-                (Some(s), Some(e)) if s < e => Some((s, e)),
-                _ => None,
-            };
-            let bracket_active = bracket_span.is_some_and(|(s, e)| {
-                visible_pkts[s..=e]
-                    .iter()
-                    .any(|p| selected_pkt_id == Some(p.id))
-            });
-            let bracket_line_col = if !bracket_active {
-                pal.border_strong
-            } else if st_has_err {
-                err_color
-            } else if st_has_warn {
-                warn_color
-            } else {
-                pal.blue
-            };
-
-            for (ri, pkt) in visible_pkts.iter().enumerate() {
-                let pid = pkt.id;
-                let is_selected = selected_pkt_id == Some(pid);
-                let is_paired =
-                    selected_pair.is_some() && pkt.pair_id == selected_pair && !is_selected;
-                let is_ack = is_pure_tcp_ack(pkt);
-                let tx_role = deep.and_then(|d| d.packet_tx_role(pid));
-                let is_cont = matches!(
-                    tx_role,
-                    Some(PacketTxRole::RequestCont { .. } | PacketTxRole::ResponseCont { .. })
-                );
-                let (pkt_src, pkt_dst, _) = packet_endpoints(flow, pkt);
-                let route_tip = format!("{pkt_src} → {pkt_dst}");
-                let display_summary = match tx_role {
-                    Some(PacketTxRole::RequestCont { tx_index })
-                        if pkt.summary.starts_with("TCP ") =>
-                    {
-                        format!(
-                            "↪ HTTP #{} {} ({}B)",
-                            tx_index + 1,
-                            self.t("timeflow.cont.req"),
-                            pkt.wire_len
-                        )
-                    }
-                    Some(PacketTxRole::ResponseCont { tx_index })
-                        if pkt.summary.starts_with("TCP ") =>
-                    {
-                        format!(
-                            "↪ HTTP #{} {} ({}B)",
-                            tx_index + 1,
-                            self.t("timeflow.cont.resp"),
-                            pkt.wire_len
-                        )
-                    }
-                    _ => pkt.summary.clone(),
-                };
-                let ts_text = format_timestamp(
-                    pkt.timestamp_ns,
-                    pkt.rel_ns,
-                    pkt.delta_prev_ns,
-                    self.time_mode,
-                );
-                let glyph_color = match pkt.direction {
-                    Direction::Outbound => out_color,
-                    Direction::Inbound => in_color,
-                    Direction::Error => err_color,
-                    Direction::Retransmission => warn_color,
-                };
-                let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
-                let delta_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
-                let heat_track_w: f32 = 58.0;
-                let heat_ratio = if pkt.delta_prev_ns == 0 {
-                    0.0_f32
-                } else {
-                    let num = (1.0 + delta_ms * 10.0).log10();
-                    let den = (1.0 + max_delta_ms * 10.0).log10();
-                    (num / den).clamp(0.06, 1.0) as f32
-                };
-                let heat_w = if pkt.delta_prev_ns == 0 {
-                    4.0
-                } else {
-                    (heat_ratio * heat_track_w).max(5.0)
-                };
-                let pkt_sev = highest_packet_severity(pkt, flow.duration_ns());
-                let lat_level = classify_latency(pkt.delta_prev_ns);
-                let heat_color = match (pkt_sev, lat_level) {
-                    (Some(ExpertSeverity::Error), _) | (_, LatencyLevel::Severe) => err_color,
-                    (Some(ExpertSeverity::Warning), _) | (_, LatencyLevel::Elevated) => warn_color,
-                    _ => match pkt.direction {
-                        Direction::Outbound if delta_ms >= 1.0 => out_color,
-                        Direction::Inbound if delta_ms >= 1.0 => in_color,
-                        _ => pal.faint,
-                    },
-                };
-                let delta_text_color = match (pkt_sev, lat_level) {
-                    (Some(ExpertSeverity::Error), _) | (_, LatencyLevel::Severe) => err_color,
-                    (Some(ExpertSeverity::Warning), _) | (_, LatencyLevel::Elevated) => warn_color,
-                    _ => muted,
-                };
-                let pair_btn = pkt.pair_id.and_then(|pair_id| {
-                    peer_map
-                        .get(&pair_id)
-                        .and_then(|list| list.iter().copied().find(|(id, _)| *id != pid))
-                });
-                let row_bg = if is_selected {
-                    active_bg
-                } else if is_paired {
-                    pair_bg
-                } else {
-                    match pkt.direction {
-                        Direction::Error => pal.red_bg,
-                        Direction::Retransmission => pal.amber_bg,
-                        _ => bg,
-                    }
-                };
-
-                // Build lightweight 12px hairline bracket rail (┌ / │ / ├ / └, no circles)
-                let mut rail_cell = div().relative().w(px(12.)).h_full().flex_shrink_0();
-                if let Some((bs, be)) = bracket_span {
-                    if ri == bs {
-                        rail_cell = rail_cell
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(4.))
-                                    .top(px(14.))
-                                    .bottom_0()
-                                    .w(px(1.5))
-                                    .bg(bracket_line_col),
+                                    .text_color(err_color)
+                                    .child("┄┄┄"),
                             )
                             .child(
                                 div()
-                                    .absolute()
-                                    .left(px(4.))
-                                    .top(px(14.))
-                                    .w(px(6.))
-                                    .h(px(1.5))
-                                    .bg(bracket_line_col),
-                            );
-                    } else if ri == be {
-                        rail_cell = rail_cell
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(4.))
-                                    .top_0()
-                                    .h(px(15.5))
-                                    .w(px(1.5))
-                                    .bg(bracket_line_col),
+                                    .w(px(72.))
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(err_color)
+                                    .child(SharedString::from(brk_ts)),
                             )
                             .child(
                                 div()
-                                    .absolute()
-                                    .left(px(4.))
-                                    .top(px(14.))
-                                    .w(px(6.))
-                                    .h(px(1.5))
-                                    .bg(bracket_line_col),
-                            );
-                    } else if ri > bs && ri < be {
-                        rail_cell = rail_cell
+                                    .w(px(16.))
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(err_color)
+                                    .child("✕"),
+                            )
                             .child(
                                 div()
-                                    .absolute()
-                                    .left(px(4.))
-                                    .top_0()
-                                    .bottom_0()
-                                    .w(px(1.5))
-                                    .bg(bracket_line_col),
-                            )
-                            .when(is_cont, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(5.5))
-                                        .top(px(14.))
-                                        .w(px(4.5))
-                                        .h(px(1.5))
-                                        .bg(bracket_line_col),
-                                )
-                            });
-                    }
-                }
-
-                let drag_flow_id = flow.id;
-                let drag_frame_no = pkt.frame_no;
-                let drag_summary = display_summary.clone();
-                let summary_color = if is_ack {
-                    pal.faint
-                } else if is_cont {
-                    muted
-                } else {
-                    pal.fg
-                };
-                timeline = timeline.child(
-                    h_flex()
-                        .id(("pkt-row", pid.0))
-                        .h(px(30.))
-                        .pl_2()
-                        .pr_6()
-                        .gap_2()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(border)
-                        .bg(row_bg)
-                        .hover(|s| {
-                            if is_selected {
-                                s.bg(active_bg)
-                            } else {
-                                s.bg(pal.surface_hover)
-                            }
-                        })
-                        .cursor_pointer()
-                        .on_drag(
-                            AiDragPayload::Packet {
-                                flow_id: drag_flow_id,
-                                packet_id: pid,
-                                frame_no: drag_frame_no,
-                                summary: drag_summary,
-                            },
-                            move |payload, cursor_offset, _window, cx| {
-                                cx.new(|_| AiDragPreview {
-                                    payload: payload.clone(),
-                                    dark,
-                                    cursor_offset,
-                                })
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.select_packet(pid, cx);
-                        }))
-                        .child(rail_cell)
-                        .child(
-                            div()
-                                .w(px(48.))
-                                .flex_shrink_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(if is_ack { pal.faint } else { muted })
-                                .child(SharedString::from(format!("#{}", pkt.frame_no))),
-                        )
-                        .child(
-                            div()
-                                .w(px(68.))
-                                .flex_shrink_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(if is_ack { pal.faint } else { muted })
-                                .child(SharedString::from(ts_text)),
-                        )
-                        .child(
-                            div()
-                                .id(("pkt-dir", pid.0))
-                                .w(px(24.))
-                                .flex_shrink_0()
-                                .flex()
-                                .justify_center()
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(if is_ack { pal.faint } else { glyph_color })
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(route_tip.clone()).build(window, cx)
-                                })
-                                .child(pkt.direction.glyph()),
-                        )
-                        .child(
-                            div()
-                                .w(px(48.))
-                                .flex_shrink_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(if is_ack { pal.faint } else { muted })
-                                .text_right()
-                                .child(SharedString::from(format!("{}B", pkt.wire_len))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(summary_color)
-                                .child(SharedString::from(display_summary)),
-                        )
-                        .when_some(pair_btn, |el, (peer_id, peer_no)| {
-                            el.child(
-                                div()
-                                    .id(("pair-jump", pid.0))
-                                    .flex_shrink_0()
+                                    .flex_1()
+                                    .min_w_0()
                                     .truncate()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(tokens::RADIUS_SM)
-                                    .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
-                                    .text_color(muted)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.select_packet(peer_id, cx);
-                                    }))
-                                    .child(SharedString::from(format!("↔ #{peer_no}"))),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .w(px(wf_col_w))
-                                .flex_shrink_0()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .w(px(56.))
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_COMPACT)
-                                        .text_right()
-                                        .text_color(delta_text_color)
-                                        .child(SharedString::from(delta_text)),
-                                )
-                                .child(
-                                    div()
-                                        .relative()
-                                        .w(px(heat_track_w))
-                                        .h(px(6.))
-                                        .flex_shrink_0()
-                                        .rounded(tokens::RADIUS_XS)
-                                        .bg(bar_track_bg)
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .w(px(heat_w))
-                                                .h(px(6.))
-                                                .rounded(tokens::RADIUS_XS)
-                                                .bg(heat_color),
-                                        ),
-                                ),
-                        ),
-                );
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(err_color)
+                                    .child(SharedString::from(brk.summary.clone())),
+                            ),
+                    );
+                }
             }
-
-            if total_in_stage > pkt_limit {
-                let hidden = total_in_stage - pkt_limit;
-                let hint = if self.capture_running {
-                    format!(
-                        "仅渲染最新 {pkt_limit} / 共 {total_in_stage} 个包（已折叠更早的 {hidden} 个包以保证流畅）"
-                    )
-                } else {
-                    format!(
-                        "已显示 {pkt_limit} / 共 {total_in_stage} 个包（剩余 {hidden} 个包未展开）"
-                    )
-                };
-                timeline = timeline.child(
-                    h_flex()
-                        .id(("stage-more", sid.0))
-                        .h(px(32.))
-                        .px_4()
-                        .justify_between()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(border)
-                        .bg(pal.shell)
-                        .child(
-                            div()
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(muted)
-                                .child(SharedString::from(hint)),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(("stage-load-more", sid.0))
-                                        .outline()
-                                        .small()
-                                        .label(crate::i18n::tr("加载更多 (+200)"))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.timeflow_pkt_limit =
-                                                this.timeflow_pkt_limit.saturating_add(200);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new(("stage-load-all", sid.0))
-                                        .ghost()
-                                        .small()
-                                        .label(crate::i18n::tr("显示全部"))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.timeflow_pkt_limit = total_in_stage;
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                );
-            }
-
-            if let Some(ref brk) = stage.break_event {
-                let brk_ts = format_timestamp(
-                    brk.timestamp_ns,
-                    brk.rel_ns,
-                    0,
-                    TimeDisplayMode::RelativeToFlow,
-                );
-                timeline = timeline.child(
-                    h_flex()
-                        .h(px(28.))
-                        .px_4()
-                        .gap_3()
-                        .border_b_1()
-                        .border_color(border)
-                        .bg(pal.red_bg)
-                        .child(
-                            div()
-                                .w(px(34.))
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(err_color)
-                                .child("┄┄┄"),
-                        )
-                        .child(
-                            div()
-                                .w(px(72.))
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(err_color)
-                                .child(SharedString::from(brk_ts)),
-                        )
-                        .child(div().w(px(16.)).text_size(tokens::FONT_COMPACT).text_color(err_color).child("✕"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(tokens::FONT_COMPACT)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(err_color)
-                                .child(SharedString::from(brk.summary.clone())),
-                        ),
-                );
-            }
-        }
         }
 
         let server_ip = flow.key.server.ip.to_string();
@@ -8892,12 +9122,15 @@ impl WirefinApp {
                                     cx.notify();
                                 }),
                             )
-                            .on_drag(PaneDragPayload(PaneKind::Timeflow), |payload, cursor_offset, _, cx| {
-                                cx.new(|_| PaneDragPreview {
-                                    pane: payload.0,
-                                    cursor_offset,
-                                })
-                            })
+                            .on_drag(
+                                PaneDragPayload(PaneKind::Timeflow),
+                                |payload, cursor_offset, _, cx| {
+                                    cx.new(|_| PaneDragPreview {
+                                        pane: payload.0,
+                                        cursor_offset,
+                                    })
+                                },
+                            )
                             .child(wf_icon_colored(
                                 IconName::GripVertical,
                                 tokens::ICON_XS,
@@ -8919,7 +9152,13 @@ impl WirefinApp {
                                     .min_w_0()
                                     .gap(tokens::SPACE_1)
                                     .items_center()
-                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(out_color))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(out_color),
+                                    )
                                     .child(
                                         div()
                                             .truncate()
@@ -8946,7 +9185,13 @@ impl WirefinApp {
                                             .text_color(dir_arrow_col)
                                             .child(dir_arrow),
                                     )
-                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(in_color))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(in_color),
+                                    )
                                     .child(
                                         div()
                                             .truncate()
@@ -9025,10 +9270,12 @@ impl WirefinApp {
                                                 active_tf_mode == "packets",
                                                 pal,
                                             )
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.timeflow_view_mode = "packets";
-                                                cx.notify();
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _window, cx| {
+                                                    this.timeflow_view_mode = "packets";
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         )
                                         .child(
                                             segmented_item(
@@ -9037,10 +9284,12 @@ impl WirefinApp {
                                                 active_tf_mode == "transactions",
                                                 pal,
                                             )
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.timeflow_view_mode = "transactions";
-                                                cx.notify();
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _window, cx| {
+                                                    this.timeflow_view_mode = "transactions";
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         ),
                                 )
                             })
@@ -9066,11 +9315,7 @@ impl WirefinApp {
                                         })
                                         .cursor_pointer()
                                         .text_size(tokens::FONT_COMPACT)
-                                        .text_color(if hide_ack_active {
-                                            pal.blue
-                                        } else {
-                                            pal.fg
-                                        })
+                                        .text_color(if hide_ack_active { pal.blue } else { pal.fg })
                                         .hover(|s| s.bg(pal.surface_hover))
                                         .tooltip(move |window, cx| {
                                             Tooltip::new(hide_ack_tip).build(window, cx)
@@ -9162,9 +9407,27 @@ impl WirefinApp {
                     .text_size(tokens::FONT_CAPTION)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(div().w(px(46.)).flex_shrink_0().truncate().child(self.t("timeflow.col.tx")))
-                    .child(div().w(px(64.)).flex_shrink_0().truncate().child(self.t("timeflow.col.method")))
-                    .child(div().flex_1().min_w_0().truncate().child(self.t("timeflow.col.path")))
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(self.t("timeflow.col.tx")),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(self.t("timeflow.col.method")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.t("timeflow.col.path")),
+                    )
                     .child(
                         div()
                             .w(px(74.))
@@ -9203,8 +9466,20 @@ impl WirefinApp {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
                     .child(div().w(px(12.)).flex_shrink_0())
-                    .child(div().w(px(48.)).flex_shrink_0().truncate().child(self.t("detail.col_seq")))
-                    .child(div().w(px(68.)).flex_shrink_0().truncate().child(self.t("detail.col_time")))
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(self.t("detail.col_seq")),
+                    )
+                    .child(
+                        div()
+                            .w(px(68.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .child(self.t("detail.col_time")),
+                    )
                     .child(
                         div()
                             .w(px(24.))
@@ -9221,7 +9496,13 @@ impl WirefinApp {
                             .text_right()
                             .child(self.t("detail.col_len")),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(self.t("detail.col_summary")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(self.t("detail.col_summary")),
+                    )
                     .child(
                         div()
                             .w(px(122.))
@@ -9317,7 +9598,13 @@ impl WirefinApp {
                                         .set_offset(point(px(0.), -(max_y * ratio)));
                                     this.select_packet(target_pid, cx);
                                 }))
-                                .child(div().w(dot_sz).h(dot_sz).rounded(tokens::RADIUS_XS).bg(dot_bg))
+                                .child(
+                                    div()
+                                        .w(dot_sz)
+                                        .h(dot_sz)
+                                        .rounded(tokens::RADIUS_XS)
+                                        .bg(dot_bg),
+                                )
                                 .when(is_hovered, |el| {
                                     el.child(
                                         div()
@@ -9432,15 +9719,13 @@ impl WirefinApp {
         let focus_label = if let Some(desc) = hex_source_desc {
             desc
         } else {
-            active_focus
-                .map(|f| f.label.clone())
-                .unwrap_or_else(|| {
-                    crate::tr_fmt!(
-                        "Hex ({} B) · 点击字段或字节联动高亮",
-                        "Hex ({} B) · Click field or byte to highlight",
-                        pkt.raw_bytes.len()
-                    )
-                })
+            active_focus.map(|f| f.label.clone()).unwrap_or_else(|| {
+                crate::tr_fmt!(
+                    "Hex ({} B) · 点击字段或字节联动高亮",
+                    "Hex ({} B) · Click field or byte to highlight",
+                    pkt.raw_bytes.len()
+                )
+            })
         };
         let focus_offset_text = focus_range
             .map(|r| format!("0x{:02x}..0x{:02x}", r.start, r.end))
@@ -9461,7 +9746,12 @@ impl WirefinApp {
             let (a_fg, a_bg, a_bd, a_icon) = if is_err {
                 (pal.red, pal.red_bg, pal.red_bd, IconName::CircleAlert)
             } else {
-                (pal.amber, pal.amber_bg, pal.amber_bd, IconName::TriangleAlert)
+                (
+                    pal.amber,
+                    pal.amber_bg,
+                    pal.amber_bd,
+                    IconName::TriangleAlert,
+                )
             };
             tree = tree.child(
                 h_flex()
@@ -9536,7 +9826,12 @@ impl WirefinApp {
         );
         let rel_ts_text = format!("+{}", format_duration_ns(pkt.rel_ns));
         let delta_ts_text = format!("+{}", format_duration_ns(pkt.delta_prev_ns));
-        let len_text = crate::tr_fmt!("{} B / 捕获 {} B", "{} B / captured {} B", pkt.wire_len, pkt.raw_bytes.len());
+        let len_text = crate::tr_fmt!(
+            "{} B / 捕获 {} B",
+            "{} B / captured {} B",
+            pkt.wire_len,
+            pkt.raw_bytes.len()
+        );
         let flow_ctx_info = self.current_flow().map(|f| {
             let proc_str = f
                 .process
@@ -9568,7 +9863,11 @@ impl WirefinApp {
                                 .text_size(tokens::FONT_COMPACT)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(pal.fg)
-                                .child(SharedString::from(crate::tr_fmt!("Frame #{} 概览", "Frame #{} Overview", pkt.frame_no))),
+                                .child(SharedString::from(crate::tr_fmt!(
+                                    "Frame #{} 概览",
+                                    "Frame #{} Overview",
+                                    pkt.frame_no
+                                ))),
                         )
                         .child(
                             div()
@@ -9609,7 +9908,13 @@ impl WirefinApp {
                                     .items_center()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
-                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(src_dot_col))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(src_dot_col),
+                                    )
                                     .child(
                                         div()
                                             .truncate()
@@ -9624,7 +9929,13 @@ impl WirefinApp {
                                             .text_color(arrow_col)
                                             .child("→"),
                                     )
-                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dst_dot_col))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(dst_dot_col),
+                                    )
                                     .child(
                                         div()
                                             .truncate()
@@ -9715,9 +10026,11 @@ impl WirefinApp {
                                 .gap(tokens::SPACE_1_5)
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .child(div().text_color(pal.fg).child(SharedString::from(format!(
-                                    "Δ0 {rel_ts_text}"
-                                ))))
+                                .child(
+                                    div()
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(format!("Δ0 {rel_ts_text}"))),
+                                )
                                 .child(div().text_color(pal.faint).child("·"))
                                 .child(
                                     div()
@@ -9741,7 +10054,11 @@ impl WirefinApp {
                                     )
                                 })
                                 .child(div().text_color(pal.faint).child("·"))
-                                .child(div().text_color(muted).child(SharedString::from(abs_ts_text))),
+                                .child(
+                                    div()
+                                        .text_color(muted)
+                                        .child(SharedString::from(abs_ts_text)),
+                                ),
                         )
                 })
                 .child(
@@ -9792,15 +10109,19 @@ impl WirefinApp {
 
         // 结构化载荷查看器（自动解析 HTTP/1.1 chunked+gzip、解密后 HTTP/2 HPACK、JSON / Form / Multipart / Headers）
         if let Some(ref inspect) = payload_inspect {
-            tree = tree.child(
-                self.render_payload_inspector_card(pkt.id, inspect, pal, dark, mono.clone(), cx),
-            );
+            tree = tree.child(self.render_payload_inspector_card(
+                pkt.id,
+                inspect,
+                pal,
+                dark,
+                mono.clone(),
+                cx,
+            ));
         }
 
         // 内层在上、外层在下（已解密/已重组 L7 → 原生 L7 → L4 TCP/UDP → L3 IP → L2 Ethernet → L1 Frame）
-        let mut combined_layers: Vec<(usize, &LayerNode, bool)> = Vec::with_capacity(
-            extra_layers.len() + pkt.layers.len(),
-        );
+        let mut combined_layers: Vec<(usize, &LayerNode, bool)> =
+            Vec::with_capacity(extra_layers.len() + pkt.layers.len());
         for (ei, layer) in extra_layers.iter().enumerate() {
             combined_layers.push((10_000 + ei, layer, true));
         }
@@ -9890,11 +10211,12 @@ impl WirefinApp {
                                 .gap_2()
                                 .min_w_0()
                                 .items_center()
-                                .child(div().text_size(tokens::FONT_COMPACT).text_color(muted).child(if open {
-                                    "▾"
-                                } else {
-                                    "▸"
-                                }))
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .child(if open { "▾" } else { "▸" }),
+                                )
                                 .child(
                                     div()
                                         .px(px(5.))
@@ -9953,8 +10275,7 @@ impl WirefinApp {
                     let fr = field.byte_range;
                     let fsrc = field.source;
                     let flabel = format!("{} · {}: {}", level.label(), field.name, field.value);
-                    let f_focused =
-                        matches!(fsrc, ByteSource::Frame) && focus_range == Some(fr);
+                    let f_focused = matches!(fsrc, ByteSource::Frame) && focus_range == Some(fr);
                     let field_anom = classify_field_anomaly(
                         &layer.title,
                         &field.name,
@@ -9987,20 +10308,18 @@ impl WirefinApp {
                                 .border_color(border)
                                 .bg(row_bg)
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    match fsrc {
-                                        ByteSource::Frame => {
-                                            this.packet_hex_source = "frame";
-                                            this.pin_hex_range(fr, flabel.clone(), cx);
-                                        }
-                                        ByteSource::Decrypted { .. } => {
-                                            this.packet_hex_source = "decrypted";
-                                            cx.notify();
-                                        }
-                                        ByteSource::Reassembled { .. } => {
-                                            this.packet_hex_source = "reassembled";
-                                            cx.notify();
-                                        }
+                                .on_click(cx.listener(move |this, _, _window, cx| match fsrc {
+                                    ByteSource::Frame => {
+                                        this.packet_hex_source = "frame";
+                                        this.pin_hex_range(fr, flabel.clone(), cx);
+                                    }
+                                    ByteSource::Decrypted { .. } => {
+                                        this.packet_hex_source = "decrypted";
+                                        cx.notify();
+                                    }
+                                    ByteSource::Reassembled { .. } => {
+                                        this.packet_hex_source = "reassembled";
+                                        cx.notify();
                                     }
                                 }))
                                 .child(
@@ -10058,7 +10377,10 @@ impl WirefinApp {
                                                         match copy_text_to_clipboard(&copy_val) {
                                                             Ok(()) => {
                                                                 this.update_status =
-                                                                    crate::i18n::tr("已复制字段完整值").to_string()
+                                                                    crate::i18n::tr(
+                                                                        "已复制字段完整值",
+                                                                    )
+                                                                    .to_string()
                                                             }
                                                             Err(e) => this.update_status = e,
                                                         }
@@ -10095,20 +10417,18 @@ impl WirefinApp {
                                 .border_color(border)
                                 .bg(row_bg)
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                    match fsrc {
-                                        ByteSource::Frame => {
-                                            this.packet_hex_source = "frame";
-                                            this.pin_hex_range(fr, flabel.clone(), cx);
-                                        }
-                                        ByteSource::Decrypted { .. } => {
-                                            this.packet_hex_source = "decrypted";
-                                            cx.notify();
-                                        }
-                                        ByteSource::Reassembled { .. } => {
-                                            this.packet_hex_source = "reassembled";
-                                            cx.notify();
-                                        }
+                                .on_click(cx.listener(move |this, _, _window, cx| match fsrc {
+                                    ByteSource::Frame => {
+                                        this.packet_hex_source = "frame";
+                                        this.pin_hex_range(fr, flabel.clone(), cx);
+                                    }
+                                    ByteSource::Decrypted { .. } => {
+                                        this.packet_hex_source = "decrypted";
+                                        cx.notify();
+                                    }
+                                    ByteSource::Reassembled { .. } => {
+                                        this.packet_hex_source = "reassembled";
+                                        cx.notify();
                                     }
                                 }))
                                 .child(
@@ -10344,12 +10664,15 @@ impl WirefinApp {
                                     cx.notify();
                                 }),
                             )
-                            .on_drag(PaneDragPayload(PaneKind::Packet), |payload, cursor_offset, _, cx| {
-                                cx.new(|_| PaneDragPreview {
-                                    pane: payload.0,
-                                    cursor_offset,
-                                })
-                            })
+                            .on_drag(
+                                PaneDragPayload(PaneKind::Packet),
+                                |payload, cursor_offset, _, cx| {
+                                    cx.new(|_| PaneDragPreview {
+                                        pane: payload.0,
+                                        cursor_offset,
+                                    })
+                                },
+                            )
                             .child(wf_icon_colored(
                                 IconName::GripVertical,
                                 tokens::ICON_XS,
@@ -10375,8 +10698,14 @@ impl WirefinApp {
                                         .on_click(cx.listener(move |this, _, _window, cx| {
                                             this.update_status = match copy_text_to_clipboard(&cmd)
                                             {
-                                                Ok(()) => crate::tr_fmt!("已复制 #{pkt_no} cURL", "Copied #{pkt_no} cURL"),
-                                                Err(err) => crate::tr_fmt!("复制失败：{err}", "Copy failed: {err}"),
+                                                Ok(()) => crate::tr_fmt!(
+                                                    "已复制 #{pkt_no} cURL",
+                                                    "Copied #{pkt_no} cURL"
+                                                ),
+                                                Err(err) => crate::tr_fmt!(
+                                                    "复制失败：{err}",
+                                                    "Copy failed: {err}"
+                                                ),
                                             };
                                             cx.notify();
                                         })),
@@ -10390,8 +10719,14 @@ impl WirefinApp {
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         this.update_status = match copy_text_to_clipboard(&raw_hex)
                                         {
-                                            Ok(()) => crate::tr_fmt!("已复制 #{pkt_no} Raw Hex", "Copied #{pkt_no} Raw Hex"),
-                                            Err(err) => crate::tr_fmt!("复制失败：{err}", "Copy failed: {err}"),
+                                            Ok(()) => crate::tr_fmt!(
+                                                "已复制 #{pkt_no} Raw Hex",
+                                                "Copied #{pkt_no} Raw Hex"
+                                            ),
+                                            Err(err) => crate::tr_fmt!(
+                                                "复制失败：{err}",
+                                                "Copy failed: {err}"
+                                            ),
                                         };
                                         cx.notify();
                                     })),
@@ -10451,10 +10786,12 @@ impl WirefinApp {
                                                 active_hex_source == "frame",
                                                 pal,
                                             )
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.packet_hex_source = "frame";
-                                                cx.notify();
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _window, cx| {
+                                                    this.packet_hex_source = "frame";
+                                                    cx.notify();
+                                                }),
+                                            ),
                                         )
                                         .when(reassembled_hex.is_some(), |tr| {
                                             tr.child(
@@ -10532,8 +10869,16 @@ impl WirefinApp {
         };
 
         let is_decrypted = inspect.badges.iter().any(|b| b.starts_with("已解密"));
-        let card_bd = if is_decrypted { pal.green_bd } else { pal.border };
-        let hdr_bg = if is_decrypted { pal.green_bg } else { pal.surface };
+        let card_bd = if is_decrypted {
+            pal.green_bd
+        } else {
+            pal.border
+        };
+        let hdr_bg = if is_decrypted {
+            pal.green_bg
+        } else {
+            pal.surface
+        };
         let title_col = if is_decrypted { pal.green } else { pal.fg };
 
         let (copy_text, copy_label): (Option<String>, &'static str) = match active_tab {
@@ -10575,16 +10920,15 @@ impl WirefinApp {
             },
         };
 
-        let mut badges_row = h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap(tokens::SPACE_1);
+        let mut badges_row = h_flex().flex_wrap().items_center().gap(tokens::SPACE_1);
         for badge in &inspect.badges {
             let (bfg, bbg, bbd) = if badge.starts_with("已解密") {
                 (pal.green, pal.green_bg, pal.green_bd)
             } else if badge.starts_with("HTTP/") || badge == "JSON" {
                 (pal.blue, pal.blue_bg, pal.blue_bd)
-            } else if badge == "chunked" || badge.starts_with("gzip") || badge.starts_with("deflate")
+            } else if badge == "chunked"
+                || badge.starts_with("gzip")
+                || badge.starts_with("deflate")
             {
                 (pal.amber, pal.amber_bg, pal.amber_bd)
             } else {
@@ -10594,9 +10938,17 @@ impl WirefinApp {
         }
 
         let headers_tab_label = if inspect.headers.is_empty() {
-            format!("{} ({})", self.t("payload.tab.headers"), inspect.query_params.len())
+            format!(
+                "{} ({})",
+                self.t("payload.tab.headers"),
+                inspect.query_params.len()
+            )
         } else {
-            format!("{} ({})", self.t("payload.tab.headers"), inspect.headers.len())
+            format!(
+                "{} ({})",
+                self.t("payload.tab.headers"),
+                inspect.headers.len()
+            )
         };
 
         let show_tabs = has_headers || has_tx_json || has_raw;
@@ -10619,10 +10971,12 @@ impl WirefinApp {
                                     active_tab == "pretty",
                                     pal,
                                 )
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.packet_payload_tab = "pretty";
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.packet_payload_tab = "pretty";
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .when(has_headers, |tr| {
                                 tr.child(
@@ -10632,10 +10986,12 @@ impl WirefinApp {
                                         active_tab == "headers",
                                         pal,
                                     )
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.packet_payload_tab = "headers";
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.packet_payload_tab = "headers";
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
                             .when(has_tx_json, |tr| {
@@ -10646,10 +11002,12 @@ impl WirefinApp {
                                         active_tab == "tx_json",
                                         pal,
                                     )
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.packet_payload_tab = "tx_json";
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.packet_payload_tab = "tx_json";
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
                             .when(has_raw, |tr| {
@@ -10660,10 +11018,12 @@ impl WirefinApp {
                                         active_tab == "raw",
                                         pal,
                                     )
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.packet_payload_tab = "raw";
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.packet_payload_tab = "raw";
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             }),
                     ),
@@ -10680,7 +11040,8 @@ impl WirefinApp {
         };
         let pid_usize = (pkt_id.0 as usize).wrapping_mul(4).wrapping_add(side_key);
 
-        let show_tx_pair_bar = inspect.tx_index.is_some() && (inspect.has_request || inspect.has_response);
+        let show_tx_pair_bar =
+            inspect.tx_index.is_some() && (inspect.has_request || inspect.has_response);
         let viewed_side_first_pkt = match inspect.is_request_side {
             Some(true) => inspect.req_first_pkt,
             Some(false) => inspect.resp_first_pkt,
@@ -10716,10 +11077,12 @@ impl WirefinApp {
                                         inspect.is_request_side == Some(true),
                                         pal,
                                     )
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.payload_side_override = Some(true);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.payload_side_override = Some(true);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             })
                             .when(inspect.has_response, |tr| {
@@ -10730,10 +11093,12 @@ impl WirefinApp {
                                         inspect.is_request_side == Some(false),
                                         pal,
                                     )
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.payload_side_override = Some(false);
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| {
+                                            this.payload_side_override = Some(false);
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                             }),
                     )
@@ -10874,13 +11239,16 @@ impl WirefinApp {
                 if let Some(ref tx_json) = inspect.transaction_json {
                     let fenced = format!("```json\n{}\n```", clip_string_chars(tx_json, 24_000));
                     content = content.child(
-                        TextView::markdown(("pkt-tx-json-md", pid_usize), SharedString::from(fenced))
-                            .selectable(true)
-                            .selection_format(SelectionFormat::Plain)
-                            .style(ai_markdown_style(dark))
-                            .w_full()
-                            .text_size(tokens::FONT_COMPACT)
-                            .text_color(pal.fg),
+                        TextView::markdown(
+                            ("pkt-tx-json-md", pid_usize),
+                            SharedString::from(fenced),
+                        )
+                        .selectable(true)
+                        .selection_format(SelectionFormat::Plain)
+                        .style(ai_markdown_style(dark))
+                        .w_full()
+                        .text_size(tokens::FONT_COMPACT)
+                        .text_color(pal.fg),
                     );
                 }
             }
@@ -11237,7 +11605,9 @@ impl WirefinApp {
                 "qp-root",
                 IconName::Bug,
                 crate::i18n::tr("诊断根因"),
-                crate::i18n::tr("分析当前上下文会话/报文是否存在异常或中断，给出最可能的根因和验证步骤。"),
+                crate::i18n::tr(
+                    "分析当前上下文会话/报文是否存在异常或中断，给出最可能的根因和验证步骤。",
+                ),
             ),
             (
                 "qp-lat",
@@ -11249,7 +11619,9 @@ impl WirefinApp {
                 "qp-sec",
                 IconName::ShieldCheck,
                 crate::i18n::tr("安全检查"),
-                crate::i18n::tr("检查当前上下文的协议、加密状态与异常行为，指出潜在安全或配置风险。"),
+                crate::i18n::tr(
+                    "检查当前上下文的协议、加密状态与异常行为，指出潜在安全或配置风险。",
+                ),
             ),
             (
                 "qp-sum",
@@ -11549,7 +11921,9 @@ impl WirefinApp {
                                                 .child(
                                                     Clipboard::new(("ai-copy-think", mi))
                                                         .value(SharedString::from(think_copy))
-                                                        .tooltip(self.t("ai.msg.copy_thinking_tip")),
+                                                        .tooltip(
+                                                            self.t("ai.msg.copy_thinking_tip"),
+                                                        ),
                                                 )
                                                 .child(wf_icon_colored(
                                                     if is_collapsed {
@@ -11637,84 +12011,91 @@ impl WirefinApp {
                         chat_stream = chat_stream.child(msg_col);
                     }
                     AiChatRole::Error => {
-                        chat_stream = chat_stream.child(
-                            v_flex()
-                                .p(tokens::SPACE_3)
-                                .gap(tokens::SPACE_2)
-                                .rounded(tokens::RADIUS_LG)
-                                .border_1()
-                                .border_color(pal.red_bd)
-                                .bg(pal.red_bg)
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .child(
-                                            h_flex()
-                                                .gap(tokens::SPACE_1_5)
-                                                .items_center()
-                                                .child(wf_icon_colored(
-                                                    IconName::CircleAlert,
-                                                    tokens::ICON_XS,
-                                                    pal.red,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(tokens::FONT_COMPACT)
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(pal.red)
-                                                        .child(SharedString::from(msg.meta.clone())),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .flex_shrink_0()
-                                                .gap(tokens::SPACE_1)
-                                                .items_center()
-                                                .child(
-                                                    Clipboard::new(("ai-copy-err", mi))
-                                                        .value(SharedString::from(msg.text.clone())),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("ai-err-cfg", mi))
-                                                        .px(tokens::SPACE_2)
-                                                        .py(tokens::SPACE_0_5)
-                                                        .rounded(tokens::RADIUS_SM)
-                                                        .border_1()
-                                                        .border_color(pal.red_bd)
-                                                        .cursor_pointer()
-                                                        .text_size(tokens::FONT_CAPTION)
-                                                        .text_color(pal.red)
-                                                        .hover(|s| s.bg(pal.surface))
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.settings_tab = "ai";
-                                                            this.ai_settings_subtab = if matches!(
+                        chat_stream =
+                            chat_stream.child(
+                                v_flex()
+                                    .p(tokens::SPACE_3)
+                                    .gap(tokens::SPACE_2)
+                                    .rounded(tokens::RADIUS_LG)
+                                    .border_1()
+                                    .border_color(pal.red_bd)
+                                    .bg(pal.red_bg)
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                h_flex()
+                                                    .gap(tokens::SPACE_1_5)
+                                                    .items_center()
+                                                    .child(wf_icon_colored(
+                                                        IconName::CircleAlert,
+                                                        tokens::ICON_XS,
+                                                        pal.red,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(tokens::FONT_COMPACT)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(pal.red)
+                                                            .child(SharedString::from(
+                                                                msg.meta.clone(),
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap(tokens::SPACE_1)
+                                                    .items_center()
+                                                    .child(
+                                                        Clipboard::new(("ai-copy-err", mi)).value(
+                                                            SharedString::from(msg.text.clone()),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("ai-err-cfg", mi))
+                                                            .px(tokens::SPACE_2)
+                                                            .py(tokens::SPACE_0_5)
+                                                            .rounded(tokens::RADIUS_SM)
+                                                            .border_1()
+                                                            .border_color(pal.red_bd)
+                                                            .cursor_pointer()
+                                                            .text_size(tokens::FONT_CAPTION)
+                                                            .text_color(pal.red)
+                                                            .hover(|s| s.bg(pal.surface))
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.settings_tab = "ai";
+                                                                    this.ai_settings_subtab =
+                                                                        if matches!(
                                                                 this.effective_ai_target(),
                                                                 Some(DefaultAiTarget::Cli { .. })
                                                             ) {
-                                                                "cli"
-                                                            } else {
-                                                                "providers"
-                                                            };
-                                                            this.open_settings(window, cx);
-                                                        }))
-                                                        .child(crate::i18n::tr("去配置")),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    TextView::markdown(
-                                        ("ai-err-md", mi),
-                                        SharedString::from(msg.text.clone()),
+                                                                            "cli"
+                                                                        } else {
+                                                                            "providers"
+                                                                        };
+                                                                    this.open_settings(window, cx);
+                                                                },
+                                                            ))
+                                                            .child(crate::i18n::tr("去配置")),
+                                                    ),
+                                            ),
                                     )
-                                    .selectable(true)
-                                    .selection_format(SelectionFormat::Plain)
-                                    .w_full()
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .text_color(pal.red),
-                                ),
-                        );
+                                    .child(
+                                        TextView::markdown(
+                                            ("ai-err-md", mi),
+                                            SharedString::from(msg.text.clone()),
+                                        )
+                                        .selectable(true)
+                                        .selection_format(SelectionFormat::Plain)
+                                        .w_full()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.red),
+                                    ),
+                            );
                     }
                 }
             }
@@ -12134,6 +12515,9 @@ impl WirefinApp {
                                         v_flex()
                                             .id("ai-history-popover")
                                             .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
                                             .absolute()
                                             .top_full()
                                             .right_0()
@@ -12656,6 +13040,12 @@ impl WirefinApp {
                                                                 v_flex()
                                                                     .id("ai-model-picker-popover")
                                                                     .occlude()
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    )
                                                                     .absolute()
                                                                     .bottom_full()
                                                                     .left_0()
@@ -12907,13 +13297,15 @@ impl WirefinApp {
                     }
                 },
             ))
-            .on_drop(cx.listener(move |this, payload: &PaneDragPayload, _window, cx| {
-                let zone = this
-                    .pane_drop_target
-                    .and_then(|(target_kind, z)| (target_kind == kind).then_some(z))
-                    .unwrap_or(DropZone::Swap);
-                this.apply_pane_drop(payload.0, kind, zone, cx);
-            }))
+            .on_drop(
+                cx.listener(move |this, payload: &PaneDragPayload, _window, cx| {
+                    let zone = this
+                        .pane_drop_target
+                        .and_then(|(target_kind, z)| (target_kind == kind).then_some(z))
+                        .unwrap_or(DropZone::Swap);
+                    this.apply_pane_drop(payload.0, kind, zone, cx);
+                }),
+            )
             .child(content)
             // VS Code / Zed-style single frosted 50% split preview (shown ONLY on the hovered pane)
             .when_some(active_zone, |el, zone| {
@@ -12973,13 +13365,7 @@ impl WirefinApp {
                         .h(relative(0.49)),
                     DropZone::Swap => base_region.inset(tokens::SPACE_1_5),
                 };
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(pal.drag_scrim)
-                        .child(region),
-                )
+                el.child(div().absolute().inset_0().bg(pal.drag_scrim).child(region))
             })
             .into_any_element()
     }
@@ -13020,18 +13406,24 @@ impl WirefinApp {
                     let child_id = path_id.wrapping_mul(31).wrapping_add(idx as u64 + 1);
                     let child_el = self.render_layout_node(child, child_id, active_drag, cx);
                     let panel = match (*axis, child) {
-                        (SplitAxis::Horizontal, LayoutNode::Leaf { pane: PaneKind::Flows }) => {
-                            resizable_panel()
-                                .size(tokens::FLOWS_DEFAULT_W)
-                                .size_range(tokens::FLOWS_MIN_W..tokens::FLOWS_MAX_W)
-                                .child(child_el)
-                        }
-                        (SplitAxis::Horizontal, LayoutNode::Leaf { pane: PaneKind::Packet }) => {
-                            resizable_panel()
-                                .size(tokens::PACKET_DEFAULT_W)
-                                .size_range(tokens::PACKET_MIN_W..tokens::PACKET_MAX_W)
-                                .child(child_el)
-                        }
+                        (
+                            SplitAxis::Horizontal,
+                            LayoutNode::Leaf {
+                                pane: PaneKind::Flows,
+                            },
+                        ) => resizable_panel()
+                            .size(tokens::FLOWS_DEFAULT_W)
+                            .size_range(tokens::FLOWS_MIN_W..tokens::FLOWS_MAX_W)
+                            .child(child_el),
+                        (
+                            SplitAxis::Horizontal,
+                            LayoutNode::Leaf {
+                                pane: PaneKind::Packet,
+                            },
+                        ) => resizable_panel()
+                            .size(tokens::PACKET_DEFAULT_W)
+                            .size_range(tokens::PACKET_MIN_W..tokens::PACKET_MAX_W)
+                            .child(child_el),
                         (SplitAxis::Horizontal, LayoutNode::Leaf { pane: PaneKind::Ai }) => {
                             resizable_panel()
                                 .size(tokens::AI_DEFAULT_W)
@@ -13317,8 +13709,9 @@ impl WirefinApp {
                     "https://generativelanguage.googleapis.com/v1beta"
                 }
             };
-            self.ai_endpoint_input
-                .update(cx, |inp, cx| inp.set_value(suggested.to_string(), window, cx));
+            self.ai_endpoint_input.update(cx, |inp, cx| {
+                inp.set_value(suggested.to_string(), window, cx)
+            });
         }
         cx.notify();
     }
@@ -13331,7 +13724,8 @@ impl WirefinApp {
         let raw_url = self.ai_endpoint_input.read(cx).value().trim().to_string();
         let Some(endpoint) = EndpointSpec::parse_endpoint(&raw_url) else {
             return Err(
-                crate::i18n::tr("基础地址格式无效，请填写如 https://api.deepseek.com/v1").to_string(),
+                crate::i18n::tr("基础地址格式无效，请填写如 https://api.deepseek.com/v1")
+                    .to_string(),
             );
         };
         let models_url = {
@@ -13789,17 +14183,19 @@ impl WirefinApp {
                             )
                             .flex_1()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let next = if matches!(
-                                    this.ai_prov_modal_protocol,
-                                    ApiProtocol::OpenAiResponses
-                                ) {
-                                    ApiProtocol::OpenAiResponses
-                                } else {
-                                    ApiProtocol::OpenAiChatCompletions
-                                };
-                                this.set_modal_interface_family(next, window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    let next = if matches!(
+                                        this.ai_prov_modal_protocol,
+                                        ApiProtocol::OpenAiResponses
+                                    ) {
+                                        ApiProtocol::OpenAiResponses
+                                    } else {
+                                        ApiProtocol::OpenAiChatCompletions
+                                    };
+                                    this.set_modal_interface_family(next, window, cx);
+                                },
+                            )),
                         )
                         .child(
                             segmented_item(
@@ -13810,13 +14206,15 @@ impl WirefinApp {
                             )
                             .flex_1()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_modal_interface_family(
-                                    ApiProtocol::AnthropicMessages,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_modal_interface_family(
+                                        ApiProtocol::AnthropicMessages,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                         .child(
                             segmented_item(
@@ -13827,13 +14225,15 @@ impl WirefinApp {
                             )
                             .flex_1()
                             .justify_center()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_modal_interface_family(
-                                    ApiProtocol::GeminiGenerateContent,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_modal_interface_family(
+                                        ApiProtocol::GeminiGenerateContent,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         ),
                 ),
         );
@@ -13862,11 +14262,13 @@ impl WirefinApp {
                                 )
                                 .flex_1()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.ai_prov_modal_protocol =
-                                        ApiProtocol::OpenAiChatCompletions;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.ai_prov_modal_protocol =
+                                            ApiProtocol::OpenAiChatCompletions;
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 segmented_item(
@@ -13877,10 +14279,12 @@ impl WirefinApp {
                                 )
                                 .flex_1()
                                 .justify_center()
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.ai_prov_modal_protocol = ApiProtocol::OpenAiResponses;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.ai_prov_modal_protocol = ApiProtocol::OpenAiResponses;
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     ),
             );
@@ -14304,11 +14708,7 @@ impl WirefinApp {
                                     })
                                     .text_color(if is_prov { pal.fg } else { muted })
                                     .border_b_2()
-                                    .border_color(if is_prov {
-                                        pal.fg
-                                    } else {
-                                        pal.transparent
-                                    })
+                                    .border_color(if is_prov { pal.fg } else { pal.transparent })
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ai_settings_subtab = "providers";
                                         cx.notify();
@@ -14328,11 +14728,7 @@ impl WirefinApp {
                                     })
                                     .text_color(if !is_prov { pal.fg } else { muted })
                                     .border_b_2()
-                                    .border_color(if !is_prov {
-                                        pal.fg
-                                    } else {
-                                        pal.transparent
-                                    })
+                                    .border_color(if !is_prov { pal.fg } else { pal.transparent })
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         this.ai_settings_subtab = "cli";
                                         cx.notify();
@@ -14651,20 +15047,15 @@ impl WirefinApp {
 
                     // Providers card footer: right-aligned "+ 添加服务商"
                     providers_card = providers_card.child(
-                        h_flex()
-                            .w_full()
-                            .px_4()
-                            .py(px(10.))
-                            .justify_end()
-                            .child(
-                                Button::new("prov-add-custom")
-                                    .outline()
-                                    .small()
-                                    .label(crate::i18n::tr("+ 添加服务商"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_provider_editor(window, cx);
-                                    })),
-                            ),
+                        h_flex().w_full().px_4().py(px(10.)).justify_end().child(
+                            Button::new("prov-add-custom")
+                                .outline()
+                                .small()
+                                .label(crate::i18n::tr("+ 添加服务商"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_new_provider_editor(window, cx);
+                                })),
+                        ),
                     );
 
                     content = content.child(
@@ -15351,10 +15742,8 @@ impl WirefinApp {
                                             .and_then(|s| s.to_str())
                                             .unwrap_or(&raw)
                                             .to_string();
-                                        let id = format!(
-                                            "custom-cli-{}",
-                                            base.to_ascii_lowercase()
-                                        );
+                                        let id =
+                                            format!("custom-cli-{}", base.to_ascii_lowercase());
                                         if !this
                                             .ai_settings
                                             .cli_agents
@@ -15420,7 +15809,6 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .child(self.t("lang.title")),
                     )
-
                     .child(
                         v_flex()
                             .gap_2()
@@ -15435,10 +15823,7 @@ impl WirefinApp {
                                     .bg(card_bg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.set_language_preference(
-                                            LanguagePreference::Auto,
-                                            cx,
-                                        );
+                                        this.set_language_preference(LanguagePreference::Auto, cx);
                                     }))
                                     .child(
                                         h_flex()
@@ -15466,14 +15851,13 @@ impl WirefinApp {
                                             ),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(tokens::FONT_BODY)
-                                            .text_color(muted)
-                                            .child(SharedString::from(format!(
+                                        div().text_size(tokens::FONT_BODY).text_color(muted).child(
+                                            SharedString::from(format!(
                                                 "{}{}",
                                                 self.t("lang.auto.desc_prefix"),
                                                 detected
-                                            ))),
+                                            )),
+                                        ),
                                     ),
                             )
                             .child(
@@ -15578,8 +15962,7 @@ impl WirefinApp {
                                             ),
                                     ),
                             ),
-                    )
-;
+                    );
                 if let Some(ref status) = self.settings_status {
                     content = content.child(
                         div()
@@ -15595,10 +15978,9 @@ impl WirefinApp {
                         "当前版本 v{APP_VERSION} · 尚未检查更新",
                         "Current version v{APP_VERSION} · Not checked yet"
                     ),
-                    UpdatePhase::Checking => crate::tr_fmt!(
-                        "正在检查更新…",
-                        "Checking for updates…"
-                    ),
+                    UpdatePhase::Checking => {
+                        crate::tr_fmt!("正在检查更新…", "Checking for updates…")
+                    }
                     UpdatePhase::UpToDate { checked_version } => crate::tr_fmt!(
                         "已是最新版本 v{checked_version}",
                         "Up to date (v{checked_version})"
@@ -15632,10 +16014,9 @@ impl WirefinApp {
                         "v{} downloaded — restart to install",
                         release.version
                     ),
-                    UpdatePhase::Error { message, .. } => crate::tr_fmt!(
-                        "更新失败：{message}",
-                        "Update error: {message}"
-                    ),
+                    UpdatePhase::Error { message, .. } => {
+                        crate::tr_fmt!("更新失败：{message}", "Update error: {message}")
+                    }
                 };
                 let phase_color = match &self.update_phase {
                     UpdatePhase::Available(_) | UpdatePhase::Downloading { .. } => pal.primary,
@@ -15670,18 +16051,17 @@ impl WirefinApp {
                                     .text_color(pal.fg)
                                     .child(SharedString::from(format!("Wirefin v{APP_VERSION}"))),
                             )
-                            .child(
-                                div()
-                                    .text_size(tokens::FONT_BODY)
-                                    .text_color(muted)
-                                    .child(crate::i18n::tr("会话链优先的网络抓包与排障工具（Apache-2.0）")),
-                            )
+                            .child(div().text_size(tokens::FONT_BODY).text_color(muted).child(
+                                crate::i18n::tr("会话链优先的网络抓包与排障工具（Apache-2.0）"),
+                            ))
                             .child(
                                 div()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_BODY)
                                     .text_color(muted)
-                                    .child(crate::i18n::tr("后端：macOS libpcap + libproc · MCP stdio")),
+                                    .child(crate::i18n::tr(
+                                        "后端：macOS libpcap + libproc · MCP stdio",
+                                    )),
                             ),
                     )
                     .child(
@@ -15717,9 +16097,11 @@ impl WirefinApp {
                                                     .outline()
                                                     .small()
                                                     .label(self.t("common.save"))
-                                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                                        this.save_update_feed_url(cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.save_update_feed_url(cx);
+                                                        },
+                                                    )),
                                             ),
                                     ),
                             )
@@ -15760,21 +16142,27 @@ impl WirefinApp {
                                                     .small()
                                                     .disabled(is_busy)
                                                     .label(self.t("update.settings.check_now"))
-                                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                                        this.trigger_update_check(cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| {
+                                                            this.trigger_update_check(cx);
+                                                        },
+                                                    )),
                                             )
                                             .when(has_actionable && !is_downloaded, |el| {
                                                 el.child(
                                                     Button::new("update-open-dialog-btn")
                                                         .primary()
                                                         .small()
-                                                        .label(self.t("update.settings.open_dialog"))
-                                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                                            this.settings_open = false;
-                                                            this.update_modal_open = true;
-                                                            cx.notify();
-                                                        })),
+                                                        .label(
+                                                            self.t("update.settings.open_dialog"),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, _window, cx| {
+                                                                this.settings_open = false;
+                                                                this.update_modal_open = true;
+                                                                cx.notify();
+                                                            },
+                                                        )),
                                                 )
                                             })
                                             .when(is_downloaded, |el| {
@@ -15782,10 +16170,16 @@ impl WirefinApp {
                                                     Button::new("update-restart-btn")
                                                         .primary()
                                                         .small()
-                                                        .label(self.t("update.modal.restart_install"))
-                                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                                            this.trigger_restart_and_install(cx);
-                                                        })),
+                                                        .label(
+                                                            self.t("update.modal.restart_install"),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _, _window, cx| {
+                                                                this.trigger_restart_and_install(
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 )
                                             }),
                                     ),
@@ -15800,12 +16194,23 @@ impl WirefinApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _window, cx| {
                     this.settings_open = false;
+                    this.mcp_client_dropdown_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }),
             )
             .child(
                 modal_card("settings-card", ModalTier::Settings, pal)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _window, cx| {
+                            cx.stop_propagation();
+                            if this.mcp_client_dropdown_open {
+                                this.mcp_client_dropdown_open = false;
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(
                         modal_header_bar(pal)
                             .child(modal_title(self.t("settings.title"), pal))
@@ -15814,6 +16219,7 @@ impl WirefinApp {
                                 cx.listener(|this, _, _window, cx| {
                                     cx.stop_propagation();
                                     this.settings_open = false;
+                                    this.mcp_client_dropdown_open = false;
                                     cx.notify();
                                 }),
                             )),
@@ -15854,7 +16260,9 @@ impl WirefinApp {
                                         self.settings_tab == "shortcuts",
                                         cx,
                                     ))
-                                    .child(div().h(px(1.)).w_full().my(tokens::SPACE_2).bg(pal.border))
+                                    .child(
+                                        div().h(px(1.)).w_full().my(tokens::SPACE_2).bg(pal.border),
+                                    )
                                     .child(nav_item(
                                         "ai",
                                         IconName::Sparkles,
@@ -15869,7 +16277,9 @@ impl WirefinApp {
                                         self.settings_tab == "mcp",
                                         cx,
                                     ))
-                                    .child(div().h(px(1.)).w_full().my(tokens::SPACE_2).bg(pal.border))
+                                    .child(
+                                        div().h(px(1.)).w_full().my(tokens::SPACE_2).bg(pal.border),
+                                    )
                                     .child(nav_item(
                                         "update",
                                         IconName::RefreshCw,
@@ -16206,23 +16616,27 @@ impl WirefinApp {
             .gap_1();
 
         if filtered.is_empty() {
-            list =
-                list.child(
-                    v_flex()
-                        .py_8()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(tokens::FONT_BODY)
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.fg)
-                                .child(crate::i18n::tr("未检测到异常项")),
-                        )
-                        .child(div().text_size(tokens::FONT_COMPACT).text_color(pal.muted).child(
-                            crate::i18n::tr("当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。"),
-                        )),
-                );
+            list = list.child(
+                v_flex()
+                    .py_8()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_BODY)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.fg)
+                            .child(crate::i18n::tr("未检测到异常项")),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.muted)
+                            .child(crate::i18n::tr(
+                                "当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。",
+                            )),
+                    ),
+            );
         } else {
             for (idx, item) in filtered.into_iter().enumerate() {
                 let (sev_fg, sev_bg, sev_bd) = match item.severity {
@@ -16349,7 +16763,9 @@ impl WirefinApp {
                         .text_center()
                         .text_size(tokens::FONT_COMPACT)
                         .text_color(pal.muted)
-                        .child(crate::i18n::tr("仅展示前 200 条异常项；总数已在上方面板汇总")),
+                        .child(crate::i18n::tr(
+                            "仅展示前 200 条异常项；总数已在上方面板汇总",
+                        )),
                 );
             }
         }
@@ -16582,11 +16998,34 @@ impl WirefinApp {
                     .gap_2()
                     .text_size(tokens::FONT_CAPTION)
                     .text_color(pal.muted)
-                    .child(div().w(px(90.)).flex_shrink_0().child(crate::i18n::tr("协议")))
+                    .child(
+                        div()
+                            .w(px(90.))
+                            .flex_shrink_0()
+                            .child(crate::i18n::tr("协议")),
+                    )
                     .child(div().flex_1().min_w_0().child(crate::i18n::tr("字节占比")))
-                    .child(div().w(px(64.)).flex_shrink_0().text_right().child(crate::i18n::tr("会话")))
-                    .child(div().w(px(72.)).flex_shrink_0().text_right().child(crate::i18n::tr("报文")))
-                    .child(div().w(px(86.)).flex_shrink_0().text_right().child(crate::i18n::tr("字节")))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(crate::i18n::tr("会话")),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(crate::i18n::tr("报文")),
+                    )
+                    .child(
+                        div()
+                            .w(px(86.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(crate::i18n::tr("字节")),
+                    )
                     .child(
                         div()
                             .w(px(68.))
@@ -16716,10 +17155,34 @@ impl WirefinApp {
                             .min_w_0()
                             .child(crate::i18n::tr("服务端端点（点击按 IP 过滤）")),
                     )
-                    .child(div().w(px(64.)).flex_shrink_0().text_right().child(crate::i18n::tr("会话")))
-                    .child(div().w(px(72.)).flex_shrink_0().text_right().child(crate::i18n::tr("报文")))
-                    .child(div().w(px(90.)).flex_shrink_0().text_right().child(crate::i18n::tr("字节")))
-                    .child(div().w(px(64.)).flex_shrink_0().text_right().child(crate::i18n::tr("异常"))),
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(crate::i18n::tr("会话")),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(crate::i18n::tr("报文")),
+                    )
+                    .child(
+                        div()
+                            .w(px(90.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(crate::i18n::tr("字节")),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child(crate::i18n::tr("异常")),
+                    ),
             );
             for (idx, ep) in stats.top_endpoints.iter().enumerate() {
                 let ip_filter = format!("ip.addr == {}", ep.ip);
@@ -16943,7 +17406,12 @@ impl WirefinApp {
                     .border_1()
                     .border_color(pal.border)
                     .bg(pal.surface)
-                    .child(div().text_size(tokens::FONT_CAPTION).text_color(pal.muted).child(label))
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.muted)
+                            .child(label),
+                    )
                     .child(
                         div()
                             .font_family(mono.clone())
@@ -16968,7 +17436,11 @@ impl WirefinApp {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(kpi(crate::i18n::tr("总字节"), format_bytes(trend.total_bytes), pal.fg))
+                        .child(kpi(
+                            crate::i18n::tr("总字节"),
+                            format_bytes(trend.total_bytes),
+                            pal.fg,
+                        ))
                         .child(kpi("总报文", format!("{}", trend.total_packets), pal.fg))
                         .child(kpi(
                             crate::i18n::tr("最大间隔 Δt"),
@@ -17123,12 +17595,19 @@ impl WirefinApp {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(div().text_size(tokens::FONT_BODY).text_color(pal.fg).child(crate::i18n::tr("请先选择一条会话")))
+                .child(
+                    div()
+                        .text_size(tokens::FONT_BODY)
+                        .text_color(pal.fg)
+                        .child(crate::i18n::tr("请先选择一条会话")),
+                )
                 .child(
                     div()
                         .text_size(tokens::FONT_COMPACT)
                         .text_color(pal.muted)
-                        .child(crate::i18n::tr("在左侧 FLOWS 列表点击任意会话后即可查看其延迟与吞吐趋势图。")),
+                        .child(crate::i18n::tr(
+                            "在左侧 FLOWS 列表点击任意会话后即可查看其延迟与吞吐趋势图。",
+                        )),
                 )
                 .into_any_element()
         };
@@ -17220,7 +17699,11 @@ impl WirefinApp {
             || self.sslkeylog_status.contains("mismatch")
             || self.sslkeylog_status.contains("not found");
 
-        let tls_loaded_count = self.sslkeylog.as_ref().map(|l| l.unique_sessions()).unwrap_or(0);
+        let tls_loaded_count = self
+            .sslkeylog
+            .as_ref()
+            .map(|l| l.unique_sessions())
+            .unwrap_or(0);
         let tlcp_log_count = self
             .tlcp_keylog
             .as_ref()
@@ -17387,7 +17870,11 @@ impl WirefinApp {
                         div()
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_CAPTION)
-                            .text_color(if active_log.is_some() { pal.green } else { pal.muted })
+                            .text_color(if active_log.is_some() {
+                                pal.green
+                            } else {
+                                pal.muted
+                            })
                             .truncate()
                             .child(SharedString::from(status_line)),
                     )
@@ -17453,10 +17940,12 @@ impl WirefinApp {
                                     is_tls_tab,
                                     pal,
                                 )
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.decrypt_tab = "tls";
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.decrypt_tab = "tls";
+                                        cx.notify();
+                                    },
+                                )),
                             )
                             .child(
                                 segmented_item(
@@ -17465,10 +17954,12 @@ impl WirefinApp {
                                     !is_tls_tab,
                                     pal,
                                 )
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.decrypt_tab = "tlcp";
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        this.decrypt_tab = "tlcp";
+                                        cx.notify();
+                                    },
+                                )),
                             ),
                     )
                     .when(dsb_sessions > 0, |el| {
@@ -17504,11 +17995,7 @@ impl WirefinApp {
                                     .child(SharedString::from(format!(
                                         "{}{} / {}",
                                         self.t("decrypt.dsb.loaded_prefix"),
-                                        crate::tr_fmt!(
-                                            "{} 条记录",
-                                            "{} entries",
-                                            dsb.entry_count
-                                        ),
+                                        crate::tr_fmt!("{} 条记录", "{} entries", dsb.entry_count),
                                         crate::tr_fmt!(
                                             "{} 个会话",
                                             "{} sessions",
@@ -17625,10 +18112,9 @@ impl WirefinApp {
                                                         .tls_keylog_path
                                                         .clear();
                                                     let _ = this.app_settings.save();
-                                                    this.sslkeylog_status = crate::i18n::tr(
-                                                        "已清空 TLS 密钥配置",
-                                                    )
-                                                    .to_string();
+                                                    this.sslkeylog_status =
+                                                        crate::i18n::tr("已清空 TLS 密钥配置")
+                                                            .to_string();
                                                     this.sslkeylog_input.update(cx, |inp, cx| {
                                                         inp.set_value("", window, cx);
                                                     });
@@ -17862,8 +18348,12 @@ impl WirefinApp {
                             .child(self.t("decrypt.tlcp.sm2_empty")),
                     );
                 } else {
-                    for (idx, binding) in
-                        self.app_settings.decryption.tlcp_sm2_keys.iter().enumerate()
+                    for (idx, binding) in self
+                        .app_settings
+                        .decryption
+                        .tlcp_sm2_keys
+                        .iter()
+                        .enumerate()
                     {
                         let loaded_fp = self
                             .sm2_keys
@@ -17876,7 +18366,9 @@ impl WirefinApp {
                             .to_string();
                         let key_meta = match loaded_fp {
                             Some(fp) => format!("{file_name} · fp:{fp}"),
-                            None => crate::tr_fmt!("{file_name} (未加载)", "{file_name} (unloaded)"),
+                            None => {
+                                crate::tr_fmt!("{file_name} (未加载)", "{file_name} (unloaded)")
+                            }
                         };
                         let enabled = binding.enabled;
                         sm2_list = sm2_list.child(
@@ -17887,7 +18379,11 @@ impl WirefinApp {
                                 .items_center()
                                 .rounded(tokens::RADIUS_MD)
                                 .border_1()
-                                .border_color(if enabled { pal.border_strong } else { pal.border })
+                                .border_color(if enabled {
+                                    pal.border_strong
+                                } else {
+                                    pal.border
+                                })
                                 .bg(pal.surface)
                                 .child(
                                     div()
@@ -18024,16 +18520,10 @@ impl WirefinApp {
                                     .small()
                                     .label(self.t("decrypt.btn.add_key"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let ep = this
-                                            .sm2_endpoint_input
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
-                                        let path = this
-                                            .sm2_keypath_input
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
+                                        let ep =
+                                            this.sm2_endpoint_input.read(cx).value().to_string();
+                                        let path =
+                                            this.sm2_keypath_input.read(cx).value().to_string();
                                         this.add_sm2_key_binding(&ep, &path, cx);
                                         if !this.sslkeylog_status.contains("失败")
                                             && !this.sslkeylog_status.contains("不存在")
@@ -18195,7 +18685,8 @@ impl WirefinApp {
             .map(str::to_string)
             .collect();
 
-        let (status_icon, status_color, status_text, pct_text, bar_ratio, bar_color) = match &phase {
+        let (status_icon, status_color, status_text, pct_text, bar_ratio, bar_color) = match &phase
+        {
             UpdatePhase::Downloading {
                 downloaded_bytes,
                 total_bytes,
@@ -18204,7 +18695,11 @@ impl WirefinApp {
                 let ratio = phase.progress_ratio().unwrap_or(0.0);
                 let size_text = match total_bytes {
                     Some(total) if *total > 0 => {
-                        format!("{} / {}", format_bytes(*downloaded_bytes), format_bytes(*total))
+                        format!(
+                            "{} / {}",
+                            format_bytes(*downloaded_bytes),
+                            format_bytes(*total)
+                        )
                     }
                     _ => format_bytes(*downloaded_bytes),
                 };
@@ -18274,11 +18769,9 @@ impl WirefinApp {
                                     .items_center()
                                     .child(header_icon)
                                     .child(modal_title(self.t("update.modal.title"), pal))
-                                    .child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .child(pill_badge(badge_text, badge_fg, badge_bg, badge_bd)),
-                                    ),
+                                    .child(div().font_family(mono.clone()).child(pill_badge(
+                                        badge_text, badge_fg, badge_bg, badge_bd,
+                                    ))),
                             )
                             .child(modal_close_btn("update-modal-close", pal).on_mouse_down(
                                 MouseButton::Left,
@@ -18327,16 +18820,14 @@ impl WirefinApp {
                                             .overflow_y_scroll()
                                             .px(tokens::SPACE_3)
                                             .pb(tokens::SPACE_3)
-                                            .child(
-                                                v_flex()
-                                                    .gap(tokens::SPACE_1)
-                                                    .children(note_lines.into_iter().map(|line| {
-                                                        div()
-                                                            .text_size(tokens::FONT_COMPACT)
-                                                            .text_color(pal.fg)
-                                                            .child(SharedString::from(line))
-                                                    })),
-                                            ),
+                                            .child(v_flex().gap(tokens::SPACE_1).children(
+                                                note_lines.into_iter().map(|line| {
+                                                    div()
+                                                        .text_size(tokens::FONT_COMPACT)
+                                                        .text_color(pal.fg)
+                                                        .child(SharedString::from(line))
+                                                }),
+                                            )),
                                     ),
                             )
                             .child(
@@ -18394,36 +18885,31 @@ impl WirefinApp {
                     )
                     .child(
                         modal_footer_bar(pal)
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .items_center()
-                                    .child(if is_downloading {
-                                        Button::new("update-modal-cancel-btn")
-                                            .ghost()
-                                            .small()
-                                            .label(self.t("update.modal.cancel_download"))
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.cancel_update_download(cx);
-                                            }))
-                                            .into_any_element()
-                                    } else if is_downloaded && verified_sha256 {
-                                        pill_badge(
-                                            self.t("update.modal.sha_verified"),
-                                            pal.green,
-                                            pal.green_bg,
-                                            pal.green_bd,
-                                        )
-                                        .into_any_element()
-                                    } else {
-                                        div()
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .text_color(pal.muted)
-                                            .truncate()
-                                            .child(self.t("update.modal.bg_hint"))
-                                            .into_any_element()
-                                    }),
-                            )
+                            .child(h_flex().min_w_0().items_center().child(if is_downloading {
+                                Button::new("update-modal-cancel-btn")
+                                    .ghost()
+                                    .small()
+                                    .label(self.t("update.modal.cancel_download"))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.cancel_update_download(cx);
+                                    }))
+                                    .into_any_element()
+                            } else if is_downloaded && verified_sha256 {
+                                pill_badge(
+                                    self.t("update.modal.sha_verified"),
+                                    pal.green,
+                                    pal.green_bg,
+                                    pal.green_bd,
+                                )
+                                .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(self.t("update.modal.bg_hint"))
+                                    .into_any_element()
+                            }))
                             .child(
                                 h_flex()
                                     .flex_shrink_0()
@@ -18456,12 +18942,14 @@ impl WirefinApp {
                                                 .primary()
                                                 .small()
                                                 .label(download_cta_label)
-                                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                                    this.start_update_download(
-                                                        release_for_btn.clone(),
-                                                        cx,
-                                                    );
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        this.start_update_download(
+                                                            release_for_btn.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
                                     }),
                             ),
@@ -18537,11 +19025,13 @@ impl WirefinApp {
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_CAPTION)
                             .text_color(muted)
-                            .child(SharedString::from(if self.source_label == crate::i18n::tr("就绪") {
-                                self.t("status.ready").to_string()
-                            } else {
-                                self.source_label.clone()
-                            })),
+                            .child(SharedString::from(
+                                if self.source_label == crate::i18n::tr("就绪") {
+                                    self.t("status.ready").to_string()
+                                } else {
+                                    self.source_label.clone()
+                                },
+                            )),
                     ),
             )
             .child(
@@ -18863,8 +19353,10 @@ impl WirefinApp {
                                                     }
                                                     Ok(None) => {}
                                                     Err(err) => {
-                                                        this.update_status =
-                                                            crate::tr_fmt!("打开文件对话框失败：{err}", "File dialog failed: {err}");
+                                                        this.update_status = crate::tr_fmt!(
+                                                            "打开文件对话框失败：{err}",
+                                                            "File dialog failed: {err}"
+                                                        );
                                                         cx.notify();
                                                     }
                                                 }
@@ -18950,7 +19442,11 @@ impl Render for WirefinApp {
             .unwrap_or_else(|| div().size_full().into_any_element());
 
         let is_empty_start = self.flows.is_empty() && !self.capture_running;
-        let search_focused = self.search_input.read(cx).focus_handle(cx).is_focused(window);
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
 
         v_flex()
             .id("wirefin-root")
@@ -18963,8 +19459,8 @@ impl Render for WirefinApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
-                    let had_drag =
-                        this.dragging_pane.take().is_some() || this.pane_drop_target.take().is_some();
+                    let had_drag = this.dragging_pane.take().is_some()
+                        || this.pane_drop_target.take().is_some();
                     if had_drag {
                         cx.notify();
                     }
@@ -18995,6 +19491,35 @@ impl Render for WirefinApp {
                 !is_empty_start && self.ai_open && self.ai_floating && !self.ai_float_dragging,
                 |this| this.child(self.render_floating_ai(window, cx)),
             )
+            .when(self.ai_model_picker_open || self.ai_history_open, |this| {
+                this.child(
+                    deferred(
+                        div()
+                            .id("ai-popover-dismiss-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.ai_model_picker_open = false;
+                                    this.ai_history_open = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.ai_model_picker_open = false;
+                                    this.ai_history_open = false;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .with_priority(20),
+                )
+            })
             .when_some(self.open_menu, |this, menu_id| {
                 this.child(self.render_menu_overlay(menu_id, window, cx))
             })
@@ -19149,7 +19674,9 @@ fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
 }
 
 fn pick_sm2_key_file_native() -> Result<Option<String>, String> {
-    pick_generic_key_file_native(crate::i18n::tr("选择国密 SM2 加密私钥文件（.pem / .key / .der）"))
+    pick_generic_key_file_native(crate::i18n::tr(
+        "选择国密 SM2 加密私钥文件（.pem / .key / .der）",
+    ))
 }
 
 fn pick_generic_key_file_native(prompt_text: &str) -> Result<Option<String>, String> {
@@ -19291,7 +19818,6 @@ fn load_initial_ai_settings() -> AiSettings {
     default_ai_settings()
 }
 
-
 fn fetch_provider_models_live(prov: &ProviderConfig) -> Result<Vec<String>, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -19387,10 +19913,11 @@ fn fetch_provider_models_live(prov: &ProviderConfig) -> Result<Vec<String>, Stri
     let body: serde_json::Value =
         serde_json::from_slice(&output.stdout).map_err(|e| format!("响应解析失败: {e}"))?;
 
-    if let Some(err_msg) = body
-        .get("error")
-        .and_then(|e| e.get("message").and_then(|m| m.as_str()).or_else(|| e.as_str()))
-    {
+    if let Some(err_msg) = body.get("error").and_then(|e| {
+        e.get("message")
+            .and_then(|m| m.as_str())
+            .or_else(|| e.as_str())
+    }) {
         return Err(err_msg.to_string());
     }
 
@@ -19659,7 +20186,11 @@ fn strip_inline_markdown(s: &str) -> String {
 }
 
 fn parse_md_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
-    let open_bracket = if chars[start] == '!' { start + 1 } else { start };
+    let open_bracket = if chars[start] == '!' {
+        start + 1
+    } else {
+        start
+    };
     if chars.get(open_bracket) != Some(&'[') {
         return None;
     }

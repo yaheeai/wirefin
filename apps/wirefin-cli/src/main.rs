@@ -3,7 +3,9 @@ use std::io;
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
 use std::thread;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -12,7 +14,9 @@ use wirefin_analyzer::{
     analyze_packets, build_demo_packets, format_flow_report, read_capture_with_secrets,
     write_pcapng,
 };
-use wirefin_capture::{CaptureConfig, PacketSource, check_capture_permission};
+use wirefin_capture::check_capture_permission;
+#[cfg(target_os = "macos")]
+use wirefin_capture::{CaptureConfig, PacketSource};
 use wirefin_core::Severity;
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, McpClientKind, McpInstallOptions, McpServer,
@@ -300,7 +304,14 @@ fn main() {
             limit,
             json,
             no_redact,
-        } => run_expert(&path, &severity, protocol.as_deref(), limit, json, no_redact),
+        } => run_expert(
+            &path,
+            &severity,
+            protocol.as_deref(),
+            limit,
+            json,
+            no_redact,
+        ),
         Commands::Follow {
             path,
             flow_id,
@@ -924,7 +935,10 @@ fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
                 auth_token: token.filter(|t| !t.trim().is_empty()),
             };
             println!("{}", render_mcp_json_snippet(&opts));
-            println!("\n# Claude Code CLI:\n{}", render_claude_cli_commands(&opts));
+            println!(
+                "\n# Claude Code CLI:\n{}",
+                render_claude_cli_commands(&opts)
+            );
         }
     }
     Ok(())

@@ -3,12 +3,14 @@
 use serde_json::{Map, Value};
 
 use crate::payload::{DecodedPayload, ReassembledStream};
-use crate::transaction::{ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview};
+use crate::transaction::{
+    ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,
+};
 
 const ORACLE_PORTS: &[u16] = &[1521, 1522, 1526, 2483, 2484];
 const SQL_VERBS: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "BEGIN", "DECLARE", "CREATE",
-    "ALTER", "DROP", "CALL",
+    "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "BEGIN", "DECLARE", "CREATE", "ALTER",
+    "DROP", "CALL",
 ];
 
 /// Maps an Oracle TNS packet type byte to its canonical name.
@@ -145,7 +147,10 @@ pub fn looks_like_oracle_packet(payload: &[u8], src_port: u16, dst_port: u16) ->
 }
 
 fn looks_like_ttc_code(code: u8) -> bool {
-    matches!(code, 0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x11)
+    matches!(
+        code,
+        0x01 | 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x11
+    )
 }
 
 fn ttc_code_name(code: u8) -> &'static str {
@@ -333,7 +338,8 @@ pub fn dissect_oracle_streams(
                 in_idx += 1;
                 Some(candidate)
             } else if let Some(rt) = req_ts {
-                let it = inbound.first_timestamp_for_range(candidate.stream_start, candidate.stream_end);
+                let it =
+                    inbound.first_timestamp_for_range(candidate.stream_start, candidate.stream_end);
                 if it.is_some_and(|t| t >= rt) {
                     in_idx += 1;
                     Some(candidate)
@@ -358,7 +364,8 @@ pub fn dissect_oracle_streams(
         in_idx += 1;
         let in_body = &inbound.bytes[in_pkt.payload_start..in_pkt.stream_end];
         let pkt_name = tns_packet_type_name(in_pkt.pkt_type);
-        let (severity, status_text, error_detail, summary) = classify_server_packet(in_pkt.pkt_type, in_body);
+        let (severity, status_text, error_detail, summary) =
+            classify_server_packet(in_pkt.pkt_type, in_body);
         let in_pids = inbound.packet_ids_for_range(in_pkt.stream_start, in_pkt.stream_end);
 
         txs.push(ProtocolTransaction {
@@ -372,7 +379,11 @@ pub fn dissect_oracle_streams(
             error_detail,
             duration_ns: None,
             response_size: in_pkt.stream_end - in_pkt.stream_start,
-            badges: vec![if in_pkt.large_sdu { "TNS-12c+".to_string() } else { "TNS".to_string() }],
+            badges: vec![if in_pkt.large_sdu {
+                "TNS-12c+".to_string()
+            } else {
+                "TNS".to_string()
+            }],
             curl: None,
             request: None,
             response: Some(ProtocolMessageSide {
@@ -382,7 +393,8 @@ pub fn dissect_oracle_streams(
                 query_params: Vec::new(),
                 payload: DecodedPayload::Text {
                     subtype: "tns".to_string(),
-                    text: extract_printable_summary(in_body).unwrap_or_else(|| pkt_name.to_string()),
+                    text: extract_printable_summary(in_body)
+                        .unwrap_or_else(|| pkt_name.to_string()),
                 },
                 raw_text: extract_printable_summary(in_body),
                 note: None,
@@ -426,7 +438,8 @@ fn build_oracle_tx(
             if let Some(user) = find_json_field_ci(&parsed, "USER") {
                 meta.push(("USER".to_string(), user));
             }
-            let pretty = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| desc_text.clone());
+            let pretty =
+                serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| desc_text.clone());
             let payload = DecodedPayload::Json {
                 pretty: pretty.clone(),
                 value: parsed,
@@ -441,13 +454,19 @@ fn build_oracle_tx(
             let ttc_name = ttc_code_name(ttc_code);
             let mut meta = vec![
                 ("TNS Type".to_string(), "DATA".to_string()),
-                ("TTC Code".to_string(), format!("0x{ttc_code:02x} ({ttc_name})")),
+                (
+                    "TTC Code".to_string(),
+                    format!("0x{ttc_code:02x} ({ttc_name})"),
+                ),
             ];
             let mut op = ttc_name.to_string();
             if ttc_code == 0x03 && ttc_body.len() >= 2 {
                 let fn_code = ttc_body[1];
                 let fn_name = oci_function_name(fn_code);
-                meta.push(("OCI Function".to_string(), format!("0x{fn_code:02x} ({fn_name})")));
+                meta.push((
+                    "OCI Function".to_string(),
+                    format!("0x{fn_code:02x} ({fn_name})"),
+                ));
                 op = fn_name.to_string();
                 badges.push(fn_name.to_string());
             } else if ttc_code != 0 {
@@ -541,7 +560,8 @@ fn build_oracle_tx(
                 }
             };
 
-            let req_ts = outbound.first_timestamp_for_range(out_pkt.stream_start, out_pkt.stream_end);
+            let req_ts =
+                outbound.first_timestamp_for_range(out_pkt.stream_start, out_pkt.stream_end);
             let resp_ts = inbound.last_timestamp_for_range(in_pkt.stream_start, in_pkt.stream_end);
             let duration_ns = match (req_ts, resp_ts) {
                 (Some(t0), Some(t1)) if t1 >= t0 => Some(t1 - t0),
@@ -645,8 +665,7 @@ fn classify_server_packet(
         }
         5 => {
             // REDIRECT
-            let addr = extract_descriptor_text(body)
-                .unwrap_or_else(|| "Redirected".to_string());
+            let addr = extract_descriptor_text(body).unwrap_or_else(|| "Redirected".to_string());
             (
                 TxSeverity::Warn,
                 "REDIRECT".to_string(),
@@ -712,9 +731,7 @@ fn extract_descriptor_text(body: &[u8]) -> Option<String> {
         .position(|w| w.eq_ignore_ascii_case(b"(DESCRIPTION="))?;
     let slice = &body[pos..];
     let text = String::from_utf8_lossy(slice);
-    let end = text
-        .find('\0')
-        .unwrap_or(text.len());
+    let end = text.find('\0').unwrap_or(text.len());
     let cleaned = text[..end].trim().to_string();
     (!cleaned.is_empty()).then_some(cleaned)
 }
@@ -756,7 +773,10 @@ fn extract_sql(body: &[u8]) -> Option<String> {
             };
             let start = search_from + r;
             let after_verb = body.get(start + vb.len()).copied().unwrap_or(0);
-            if after_verb == b' ' || after_verb == b'\t' || after_verb == b'\n' || after_verb == b'\r'
+            if after_verb == b' '
+                || after_verb == b'\t'
+                || after_verb == b'\n'
+                || after_verb == b'\r'
             {
                 let mut end = start;
                 while end < body.len() {
@@ -767,7 +787,9 @@ fn extract_sql(body: &[u8]) -> Option<String> {
                         break;
                     }
                 }
-                let candidate = String::from_utf8_lossy(&body[start..end]).trim().to_string();
+                let candidate = String::from_utf8_lossy(&body[start..end])
+                    .trim()
+                    .to_string();
                 if candidate.len() >= vb.len() + 3 {
                     best = match best {
                         Some(prev) if prev.len() >= candidate.len() => Some(prev),

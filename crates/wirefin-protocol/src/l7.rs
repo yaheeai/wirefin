@@ -580,14 +580,13 @@ impl ProtocolDissector for Http1Dissector {
         let base = ctx.payload_range.start;
 
         // Split header block and body on raw bytes so binary/gzip bodies don't reject HTTP/1.x packets.
-        let (header_block_end, body_offset) =
-            if let Some(pos) = find_bytes(payload, b"\r\n\r\n") {
-                (pos, Some(pos + 4))
-            } else if let Some(pos) = find_bytes(payload, b"\n\n") {
-                (pos, Some(pos + 2))
-            } else {
-                (payload.len(), None)
-            };
+        let (header_block_end, body_offset) = if let Some(pos) = find_bytes(payload, b"\r\n\r\n") {
+            (pos, Some(pos + 4))
+        } else if let Some(pos) = find_bytes(payload, b"\n\n") {
+            (pos, Some(pos + 2))
+        } else {
+            (payload.len(), None)
+        };
 
         let header_bytes = &payload[..header_block_end];
         let header_text = String::from_utf8_lossy(header_bytes);
@@ -599,7 +598,17 @@ impl ProtocolDissector for Http1Dissector {
 
         let is_request = matches!(
             first_line.split_whitespace().next(),
-            Some("GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE")
+            Some(
+                "GET"
+                    | "POST"
+                    | "PUT"
+                    | "DELETE"
+                    | "PATCH"
+                    | "HEAD"
+                    | "OPTIONS"
+                    | "CONNECT"
+                    | "TRACE"
+            )
         ) && first_line.contains("HTTP/1.");
         let is_response = first_line.starts_with("HTTP/1.");
 
@@ -768,7 +777,10 @@ impl ProtocolDissector for Http1Dissector {
         let full_preview = match decoded_body_text.as_deref() {
             Some(body_str) if !body_str.is_empty() => format!("{header_text}\r\n\r\n{body_str}"),
             _ if !body_slice.is_empty() => {
-                format!("{header_text}\r\n\r\n[{} bytes binary/encoded body]", body_slice.len())
+                format!(
+                    "{header_text}\r\n\r\n[{} bytes binary/encoded body]",
+                    body_slice.len()
+                )
             }
             _ => header_text.into_owned(),
         };
@@ -936,7 +948,11 @@ fn make_enterprise_l7(
 ) -> L7Output {
     let preview = std::str::from_utf8(payload)
         .ok()
-        .filter(|s| s.chars().take(64).all(|c| !c.is_control() || c == '\r' || c == '\n' || c == '\t'))
+        .filter(|s| {
+            s.chars()
+                .take(64)
+                .all(|c| !c.is_control() || c == '\r' || c == '\n' || c == '\t')
+        })
         .map(|s| crate::transaction::truncate_preview(s, 200));
     L7Output {
         proto,
@@ -978,12 +994,18 @@ fn quick_mysql_summary(p: &[u8]) -> String {
         0x03 if seq == 0 => {
             let sql = String::from_utf8_lossy(body);
             let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("MySQL {}", crate::transaction::truncate_preview(&one_line, 72))
+            format!(
+                "MySQL {}",
+                crate::transaction::truncate_preview(&one_line, 72)
+            )
         }
         0x16 if seq == 0 => {
             let sql = String::from_utf8_lossy(body);
             let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("MySQL PREPARE {}", crate::transaction::truncate_preview(&one_line, 64))
+            format!(
+                "MySQL PREPARE {}",
+                crate::transaction::truncate_preview(&one_line, 64)
+            )
         }
         0x17 if seq == 0 => "MySQL STMT_EXECUTE".to_string(),
         0x0e if seq == 0 => "MySQL PING".to_string(),
@@ -1039,7 +1061,11 @@ fn quick_postgres_summary(p: &[u8], src_port: u16, dst_port: u16) -> String {
             b'P' => {
                 // Parse: [stmt\0][sql\0][nparams: u16]
                 let stmt = cstr_lossy(body);
-                let sql_start = body.iter().position(|&b| b == 0).map(|i| i + 1).unwrap_or(body.len());
+                let sql_start = body
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|i| i + 1)
+                    .unwrap_or(body.len());
                 let sql = if sql_start < body.len() {
                     cstr_lossy(&body[sql_start..])
                 } else {
@@ -1067,7 +1093,9 @@ fn quick_postgres_summary(p: &[u8], src_port: u16, dst_port: u16) -> String {
                         || (body.len() >= 2
                             && matches!(body[0], b'S' | b'P')
                             && body.last() == Some(&0)
-                            && body[1..body.len() - 1].iter().all(|&b| (0x20..=0x7e).contains(&b))));
+                            && body[1..body.len() - 1]
+                                .iter()
+                                .all(|&b| (0x20..=0x7e).contains(&b))));
                 if is_client_describe {
                     let name = cstr_lossy(&body[1..]);
                     if name.is_empty() {
@@ -1259,7 +1287,9 @@ mod tests {
             src_port: 50000,
             dst_port: 80,
         };
-        let out = Http1Dissector.dissect(&ctx).expect("should parse gzip HTTP/1.1");
+        let out = Http1Dissector
+            .dissect(&ctx)
+            .expect("should parse gzip HTTP/1.1");
         assert_eq!(out.proto, AppProto::Http1);
         assert_eq!(out.meta.http_method.as_deref(), Some("POST"));
         assert!(
@@ -1274,7 +1304,10 @@ mod tests {
             .iter()
             .find(|f| f.name == "Body")
             .expect("body field");
-        assert_eq!(body_field.byte_range, ByteRange::new(body_start, payload.len()));
+        assert_eq!(
+            body_field.byte_range,
+            ByteRange::new(body_start, payload.len())
+        );
         assert!(body_field.value.contains("application/json"));
         assert!(body_field.value.contains("gzip"));
         assert!(
@@ -1283,12 +1316,7 @@ mod tests {
                 .unwrap()
                 .contains("{\"ok\":true}")
         );
-        assert!(
-            out.curl
-                .as_deref()
-                .unwrap()
-                .contains("-d '{\"ok\":true}'")
-        );
+        assert!(out.curl.as_deref().unwrap().contains("-d '{\"ok\":true}'"));
     }
 
     #[test]

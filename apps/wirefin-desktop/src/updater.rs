@@ -104,7 +104,14 @@ fn split_semver(v: &str) -> ([u64; 3], Option<String>) {
     let (core, pre) = match no_build.split_once('-') {
         Some((c, p)) => {
             let p = p.trim();
-            (c, if p.is_empty() { None } else { Some(p.to_string()) })
+            (
+                c,
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                },
+            )
         }
         None => (no_build, None),
     };
@@ -184,9 +191,11 @@ fn platform_key_candidates() -> Vec<String> {
 
 fn is_checksum_or_sig_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    [".sha256", ".sha512", ".sha1", ".md5", ".sig", ".asc", ".txt", ".sum"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    [
+        ".sha256", ".sha512", ".sha1", ".md5", ".sig", ".asc", ".txt", ".sum",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
         || lower.contains("checksum")
 }
 
@@ -281,8 +290,8 @@ pub fn parse_update_manifest(raw_json: &str) -> Result<UpdateReleaseInfo, String
             .trim()
             .to_string();
 
-        let mut download_url = non_empty_str(obj.get("download_url"))
-            .or_else(|| non_empty_str(obj.get("url")));
+        let mut download_url =
+            non_empty_str(obj.get("download_url")).or_else(|| non_empty_str(obj.get("url")));
         let mut asset_name = non_empty_str(obj.get("asset_name"));
         let mut size_bytes = obj.get("size_bytes").and_then(Value::as_u64);
         let mut sha256 = non_empty_str(obj.get("sha256"));
@@ -323,7 +332,8 @@ pub fn parse_update_manifest(raw_json: &str) -> Result<UpdateReleaseInfo, String
     }
 
     // Format 2: GitHub / Gitea Releases API JSON
-    if let Some(raw_tag) = non_empty_str(obj.get("tag_name")).or_else(|| non_empty_str(obj.get("name")))
+    if let Some(raw_tag) =
+        non_empty_str(obj.get("tag_name")).or_else(|| non_empty_str(obj.get("name")))
     {
         let version = normalize_version(&raw_tag);
         if version.is_empty() {
@@ -359,7 +369,10 @@ pub fn parse_update_manifest(raw_json: &str) -> Result<UpdateReleaseInfo, String
         });
     }
 
-    Err("Unrecognized update manifest format (expected Wirefin JSON or GitHub/Gitea release)".to_string())
+    Err(
+        "Unrecognized update manifest format (expected Wirefin JSON or GitHub/Gitea release)"
+            .to_string(),
+    )
 }
 
 pub fn effective_feed_url(settings_url: &str) -> Option<String> {
@@ -400,8 +413,12 @@ pub fn check_for_update_blocking(
     }
 
     let raw_json = if let Some(local_path) = strip_file_url(trimmed) {
-        fs::read_to_string(&local_path)
-            .map_err(|e| format!("Failed to read local update feed {}: {e}", local_path.display()))?
+        fs::read_to_string(&local_path).map_err(|e| {
+            format!(
+                "Failed to read local update feed {}: {e}",
+                local_path.display()
+            )
+        })?
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let user_agent = format!("User-Agent: Wirefin/{}", normalize_version(current_version));
         let output = Command::new("curl")
@@ -515,8 +532,12 @@ pub fn download_update_blocking(
     cancel: &Arc<AtomicBool>,
 ) -> Result<(PathBuf, bool), String> {
     let cache_dir = update_cache_dir();
-    fs::create_dir_all(&cache_dir)
-        .map_err(|e| format!("Failed to create update cache dir {}: {e}", cache_dir.display()))?;
+    fs::create_dir_all(&cache_dir).map_err(|e| {
+        format!(
+            "Failed to create update cache dir {}: {e}",
+            cache_dir.display()
+        )
+    })?;
 
     let filename = sanitize_asset_filename(release);
     let final_path = cache_dir.join(&filename);
@@ -750,9 +771,7 @@ pub fn download_update_blocking(
 }
 
 pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
-    let lower = package_path
-        .to_string_lossy()
-        .to_ascii_lowercase();
+    let lower = package_path.to_string_lossy().to_ascii_lowercase();
 
     #[cfg(target_os = "macos")]
     {
@@ -834,7 +853,10 @@ mod tests {
         assert_eq!(compare_semver("0.2.0", "0.1.9"), Ordering::Greater);
         assert_eq!(compare_semver("v1.0.0", "1.0.0"), Ordering::Equal);
         assert_eq!(compare_semver("1.0.0", "1.0.0-rc.1"), Ordering::Greater);
-        assert_eq!(compare_semver("1.0.0-beta.10", "1.0.0-beta.2"), Ordering::Greater);
+        assert_eq!(
+            compare_semver("1.0.0-beta.10", "1.0.0-beta.2"),
+            Ordering::Greater
+        );
         assert_eq!(compare_semver("0.1.0", "0.1.1"), Ordering::Less);
         assert!(is_newer_version("0.1.0", "v0.2.0"));
         assert!(!is_newer_version("0.2.0", "0.2.0"));

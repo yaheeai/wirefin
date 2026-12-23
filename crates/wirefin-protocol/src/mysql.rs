@@ -14,9 +14,9 @@ const MAX_STITCHED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESULTSET_ROWS: usize = 100;
 
 const SQL_KEYWORDS: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SET",
-    "SHOW", "USE", "CREATE", "DROP", "ALTER", "TRUNCATE", "DESC", "DESCRIBE", "EXPLAIN",
-    "REPLACE", "CALL", "WITH", "GRANT", "REVOKE", "LOCK", "UNLOCK", "FLUSH", "KILL", "DO",
+    "SELECT", "INSERT", "UPDATE", "DELETE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SET", "SHOW",
+    "USE", "CREATE", "DROP", "ALTER", "TRUNCATE", "DESC", "DESCRIBE", "EXPLAIN", "REPLACE", "CALL",
+    "WITH", "GRANT", "REVOKE", "LOCK", "UNLOCK", "FLUSH", "KILL", "DO",
 ];
 
 #[derive(Debug, Clone)]
@@ -128,8 +128,7 @@ fn is_mysql_handshake_v10(buf: &[u8]) -> bool {
         return false;
     }
     let ver = &rest[..nul];
-    ver.iter().all(|&b| (0x20..=0x7e).contains(&b))
-        && ver.iter().any(|b| b.is_ascii_digit())
+    ver.iter().all(|&b| (0x20..=0x7e).contains(&b)) && ver.iter().any(|b| b.is_ascii_digit())
 }
 
 fn looks_like_sql_bytes(bytes: &[u8]) -> bool {
@@ -646,7 +645,8 @@ fn parse_mysql_frames(data: &[u8]) -> Vec<MysqlFrame> {
         // Multi-packet stitching guard for payloads >= 16 MiB
         if len == MAX_MYSQL_PAYLOAD {
             while pos + 4 <= data.len() && payload.len() < MAX_STITCHED_BYTES {
-                let c_len = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], 0]) as usize;
+                let c_len =
+                    u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], 0]) as usize;
                 let c_start = pos + 4;
                 if c_start + c_len > data.len() {
                     break;
@@ -926,7 +926,9 @@ mod tests {
         p.extend_from_slice(&lenenc_str("users"));
         p.extend_from_slice(&lenenc_str(name));
         p.extend_from_slice(&lenenc_str(name));
-        p.extend_from_slice(&[0x0c, 0x21, 0x00, 0x40, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x00, 0x00, 0x00]);
+        p.extend_from_slice(&[
+            0x0c, 0x21, 0x00, 0x40, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x00, 0x00, 0x00,
+        ]);
         frame(seq, &p)
     }
 

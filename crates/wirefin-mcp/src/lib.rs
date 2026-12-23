@@ -5,7 +5,9 @@ pub mod installer;
 pub mod json;
 pub mod server;
 
-pub use http::{DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, run_http_blocking, validate_loopback_host};
+pub use http::{
+    DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, run_http_blocking, validate_loopback_host,
+};
 pub use installer::{
     McpClientKind, McpClientStatus, McpInstallOptions, McpLocalSettings, McpTransportMode,
     default_mcp_settings_path, detect_mcp_clients, detect_mcp_clients_in_home,
@@ -503,10 +505,7 @@ mod tests {
         let mut srv2 = McpServer::new();
         srv2.load_flows("cloned", flows);
         let listed = srv2
-            .call_tool_direct(
-                "list_flows",
-                r#"{"sort_by":"duration","limit":1}"#,
-            )
+            .call_tool_direct("list_flows", r#"{"sort_by":"duration","limit":1}"#)
             .unwrap();
         assert!(listed.contains('#'));
     }
@@ -702,7 +701,8 @@ mod tests {
 
     #[test]
     fn installer_json_merge_detect_and_uninstall() {
-        let dir = std::env::temp_dir().join(format!("wirefin_mcp_json_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wirefin_mcp_json_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cursor_path = McpClientKind::Cursor.config_path_in_home(&dir);
         std::fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
@@ -754,7 +754,8 @@ mod tests {
 
     #[test]
     fn installer_codex_toml_upsert_and_uninstall() {
-        let dir = std::env::temp_dir().join(format!("wirefin_mcp_toml_test_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("wirefin_mcp_toml_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let codex_path = McpClientKind::Codex.config_path_in_home(&dir);
         std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
@@ -862,8 +863,12 @@ mod tests {
         assert!(dsh_st.stdio_installed);
         assert!(dsh_st.http_installed);
 
-        uninstall_mcp_at(&dsh_path, McpClientKind::DeepSeekHarness, McpTransportMode::Both)
-            .unwrap();
+        uninstall_mcp_at(
+            &dsh_path,
+            McpClientKind::DeepSeekHarness,
+            McpTransportMode::Both,
+        )
+        .unwrap();
         let after = std::fs::read_to_string(&dsh_path).unwrap();
         assert!(after.contains("id: mcp-dbx"));
         assert!(!after.contains("mcp-wirefin"));

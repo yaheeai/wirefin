@@ -25,8 +25,8 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::{Sha256, Sha384};
 use sm3::Sm3;
-use sm4::cipher::{BlockDecrypt, BlockEncrypt, generic_array::GenericArray};
 use sm4::Sm4;
+use sm4::cipher::{BlockDecrypt, BlockEncrypt, generic_array::GenericArray};
 use wirefin_core::{DecodedPacket, Direction, FlowChain, LayerLevel, PacketId};
 
 use crate::sm2_decrypt::{Sm2PrivateKey, endpoint_matches_binding, sm2_decrypt_ciphertext};
@@ -182,15 +182,18 @@ pub fn hkdf_expand_label(
     match cipher {
         Tls13Cipher::Aes128GcmSha256 | Tls13Cipher::ChaCha20Poly1305Sha256 => {
             let hk = Hkdf::<Sha256>::from_prk(secret).expect("valid HKDF-SHA256 secret len");
-            hk.expand(&info, &mut okm).expect("valid HKDF expand length");
+            hk.expand(&info, &mut okm)
+                .expect("valid HKDF expand length");
         }
         Tls13Cipher::Aes256GcmSha384 => {
             let hk = Hkdf::<Sha384>::from_prk(secret).expect("valid HKDF-SHA384 secret len");
-            hk.expand(&info, &mut okm).expect("valid HKDF expand length");
+            hk.expand(&info, &mut okm)
+                .expect("valid HKDF expand length");
         }
         Tls13Cipher::Sm4GcmSm3 => {
             let hk = Hkdf::<Sm3>::from_prk(secret).expect("valid HKDF-SM3 secret len");
-            hk.expand(&info, &mut okm).expect("valid HKDF expand length");
+            hk.expand(&info, &mut okm)
+                .expect("valid HKDF expand length");
         }
     }
     okm
@@ -307,7 +310,13 @@ fn prf_hmac_sha384(secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> 
 }
 
 /// RFC 5246 TLS 1.2 PRF (SHA-256 or SHA-384 depending on negotiated cipher suite).
-pub fn tls12_prf(cipher: Tls12Cipher, secret: &[u8], label: &[u8], seed: &[u8], out_len: usize) -> Vec<u8> {
+pub fn tls12_prf(
+    cipher: Tls12Cipher,
+    secret: &[u8],
+    label: &[u8],
+    seed: &[u8],
+    out_len: usize,
+) -> Vec<u8> {
     match cipher {
         Tls12Cipher::Aes128GcmSha256 | Tls12Cipher::ChaCha20Poly1305Sha256 => {
             prf_hmac_sha256(secret, label, seed, out_len)
@@ -374,7 +383,13 @@ pub fn decrypt_tls12_aead_record(
 
             ChaCha20Poly1305::new_from_slice(key)
                 .ok()?
-                .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: body, aad: &aad })
+                .decrypt(
+                    Nonce::from_slice(&nonce_bytes),
+                    Payload {
+                        msg: body,
+                        aad: &aad,
+                    },
+                )
                 .ok()
         }
     }
@@ -635,7 +650,8 @@ pub fn decrypt_flow_tlcp_with_sm2_keys(
     if sm2_keys.is_empty() {
         return None;
     }
-    let (cs_id, srv_rand) = find_flow_server_hello(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
+    let (cs_id, srv_rand) =
+        find_flow_server_hello(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
     let tlcp_cipher = TlcpCipher::from_id(cs_id)?;
     let client_random = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
     let cli_rand = hex::decode(&client_random).ok()?;
@@ -673,8 +689,7 @@ pub fn decrypt_flow_tlcp_with_sm2_keys(
 /// TLS 1.2 (`AES-128/256-GCM`, `ChaCha20-Poly1305`), or TLCP (`ECC_SM4_GCM_SM3`, `ECC_SM4_CBC_SM3`)
 /// Application Data records across a `FlowChain` using `keylog`.
 pub fn decrypt_flow_tls13(flow: &FlowChain, keylog: &SslKeyLog) -> Option<TlsDecryptResult> {
-    let client_random =
-        find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
+    let client_random = find_flow_client_random(flow.stages.iter().flat_map(|s| s.packets.iter()))?;
     let entries = keylog.by_client_random.get(&client_random)?;
     let sh_info = find_flow_server_hello(flow.stages.iter().flat_map(|s| s.packets.iter()));
 
@@ -833,7 +848,13 @@ fn decrypt_flow_tls12(
 
     let key_len = cipher.key_len();
     let iv_len = cipher.iv_len();
-    let block = tls12_prf(cipher, master_secret, b"key expansion", &seed, 2 * key_len + 2 * iv_len);
+    let block = tls12_prf(
+        cipher,
+        master_secret,
+        b"key expansion",
+        &seed,
+        2 * key_len + 2 * iv_len,
+    );
     let cli_key = &block[0..key_len];
     let srv_key = &block[key_len..2 * key_len];
     let iv_off = 2 * key_len;
@@ -882,8 +903,9 @@ fn decrypt_flow_tls12(
                     let body = &buf_ref[off + 5..end];
                     let cur_seq = *seq_ref;
                     *seq_ref += 1;
-                    match decrypt_tls12_aead_record(cipher, key, iv, cur_seq, rec_type, version, body)
-                    {
+                    match decrypt_tls12_aead_record(
+                        cipher, key, iv, cur_seq, rec_type, version, body,
+                    ) {
                         Some(plain) if !plain.is_empty() => {
                             decrypted_count += 1;
                             by_packet
@@ -1072,19 +1094,43 @@ mod tests {
         let ciphertext = match cipher {
             Tls13Cipher::Aes128GcmSha256 => Aes128Gcm::new_from_slice(&keys.key)
                 .unwrap()
-                .encrypt(nonce, Payload { msg: &inner, aad: &header })
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: &inner,
+                        aad: &header,
+                    },
+                )
                 .unwrap(),
             Tls13Cipher::Aes256GcmSha384 => Aes256Gcm::new_from_slice(&keys.key)
                 .unwrap()
-                .encrypt(nonce, Payload { msg: &inner, aad: &header })
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: &inner,
+                        aad: &header,
+                    },
+                )
                 .unwrap(),
             Tls13Cipher::ChaCha20Poly1305Sha256 => ChaCha20Poly1305::new_from_slice(&keys.key)
                 .unwrap()
-                .encrypt(nonce, Payload { msg: &inner, aad: &header })
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: &inner,
+                        aad: &header,
+                    },
+                )
                 .unwrap(),
             Tls13Cipher::Sm4GcmSm3 => Sm4Gcm::new_from_slice(&keys.key)
                 .unwrap()
-                .encrypt(nonce, Payload { msg: &inner, aad: &header })
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: &inner,
+                        aad: &header,
+                    },
+                )
                 .unwrap(),
         };
 
@@ -1140,7 +1186,13 @@ mod tests {
                     n[4..].copy_from_slice(&exp);
                     let ct = Aes128Gcm::new_from_slice(key)
                         .unwrap()
-                        .encrypt(Nonce::from_slice(&n), Payload { msg: http, aad: &aad })
+                        .encrypt(
+                            Nonce::from_slice(&n),
+                            Payload {
+                                msg: http,
+                                aad: &aad,
+                            },
+                        )
                         .unwrap();
                     [exp.as_slice(), ct.as_slice()].concat()
                 }
@@ -1151,7 +1203,13 @@ mod tests {
                     n[4..].copy_from_slice(&exp);
                     let ct = Aes256Gcm::new_from_slice(key)
                         .unwrap()
-                        .encrypt(Nonce::from_slice(&n), Payload { msg: http, aad: &aad })
+                        .encrypt(
+                            Nonce::from_slice(&n),
+                            Payload {
+                                msg: http,
+                                aad: &aad,
+                            },
+                        )
                         .unwrap();
                     [exp.as_slice(), ct.as_slice()].concat()
                 }
@@ -1161,7 +1219,13 @@ mod tests {
                     let n = make_nonce(&iv_arr, seq);
                     ChaCha20Poly1305::new_from_slice(key)
                         .unwrap()
-                        .encrypt(Nonce::from_slice(&n), Payload { msg: http, aad: &aad })
+                        .encrypt(
+                            Nonce::from_slice(&n),
+                            Payload {
+                                msg: http,
+                                aad: &aad,
+                            },
+                        )
                         .unwrap()
                 }
             };
@@ -1193,7 +1257,13 @@ mod tests {
 
         let ct = Sm4Gcm::new_from_slice(&key)
             .unwrap()
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: http, aad: &aad })
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: http,
+                    aad: &aad,
+                },
+            )
             .unwrap();
         let mut body = explicit_nonce.to_vec();
         body.extend_from_slice(&ct);
@@ -1247,7 +1317,13 @@ mod tests {
         ];
         let ct = Aes128Gcm::new_from_slice(&keys.key)
             .unwrap()
-            .encrypt(Nonce::from_slice(&make_nonce(&keys.iv, 0)), Payload { msg: &inner, aad: &hdr })
+            .encrypt(
+                Nonce::from_slice(&make_nonce(&keys.iv, 0)),
+                Payload {
+                    msg: &inner,
+                    aad: &hdr,
+                },
+            )
             .unwrap();
         let mut full = hdr.to_vec();
         full.extend_from_slice(&ct);
@@ -1257,8 +1333,8 @@ mod tests {
         buf.extend_from_slice(&full[..mid]);
         assert!(buf.len() < 5 + enc_len);
         buf.extend_from_slice(&full[mid..]);
-        let (it, plain) =
-            decrypt_tls13_record(&keys, 0, &hdr, &buf[5..5 + enc_len]).expect("reassembled decrypt");
+        let (it, plain) = decrypt_tls13_record(&keys, 0, &hdr, &buf[5..5 + enc_len])
+            .expect("reassembled decrypt");
         assert_eq!(it, 0x17);
         assert_eq!(plain, http);
     }
@@ -1362,7 +1438,13 @@ mod tests {
         aad[11..13].copy_from_slice(&(plaintext.len() as u16).to_be_bytes());
         let ct = Sm4Gcm::new_from_slice(cli_key)
             .unwrap()
-            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
             .unwrap();
         let mut app_body = explicit_nonce.to_vec();
         app_body.extend_from_slice(&ct);

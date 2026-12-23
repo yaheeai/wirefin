@@ -10,14 +10,10 @@ use crate::ui_tokens::tokens;
 /// and `.small()` control height so inputs stay proportionate to 11px captions and 12–13px controls.
 /// Placeholder, text, border, and focus-ring colors are governed globally by `apply_wirefin_theme`.
 pub fn wf_input(state: &Entity<InputState>) -> Input {
-    Input::new(state)
-        .small()
-        .text_size(tokens::FONT_COMPACT)
+    Input::new(state).small().text_size(tokens::FONT_COMPACT)
 }
 
 /// Standardized multi-line Wirefin textarea aligned with Apple macOS HIG density.
 pub fn wf_textarea(state: &Entity<TextareaState>) -> Textarea {
-    Textarea::new(state)
-        .small()
-        .text_size(tokens::FONT_COMPACT)
+    Textarea::new(state).small().text_size(tokens::FONT_COMPACT)
 }

@@ -447,17 +447,16 @@ pub fn parse_urlencoded_pairs(input: &str) -> Vec<(String, String)> {
 
 fn decode_form_component(raw: &str) -> String {
     let replaced = raw.replace('+', " ");
-    percent_decode_str(&replaced).decode_utf8_lossy().into_owned()
+    percent_decode_str(&replaced)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// Decompresses HTTP `Content-Encoding` (`gzip`, `x-gzip`, `deflate`) with an 8 MiB safety cap.
 ///
 /// Returns `(decoded_bytes, error_note)` — when unsupported (`br`, `zstd`) or corrupt, returns
 /// the original raw bytes along with a descriptive `error_note`.
-pub fn decompress_body(
-    raw: &[u8],
-    content_encoding: Option<&str>,
-) -> (Vec<u8>, Option<String>) {
+pub fn decompress_body(raw: &[u8], content_encoding: Option<&str>) -> (Vec<u8>, Option<String>) {
     if raw.is_empty() {
         return (Vec::new(), None);
     }
@@ -477,7 +476,11 @@ pub fn decompress_body(
     }
 
     // Handle chained encodings like `gzip` or `deflate` in reverse application order.
-    let layers: Vec<&str> = enc.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let layers: Vec<&str> = enc
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut current = raw.to_vec();
     for layer in layers.into_iter().rev() {
         match layer {
@@ -566,9 +569,7 @@ pub fn decode_payload(body: &[u8], content_type: Option<&str>) -> DecodedPayload
             || ct_mime == "text/json"
             || ((trimmed.starts_with('{') && trimmed.ends_with('}'))
                 || (trimmed.starts_with('[') && trimmed.ends_with(']')));
-        if looks_json
-            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        {
+        if looks_json && let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             let key_count = match &val {
                 Value::Object(m) => m.len(),
                 Value::Array(a) => a.len(),

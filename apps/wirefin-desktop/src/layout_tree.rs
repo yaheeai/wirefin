@@ -451,7 +451,12 @@ mod tests {
             } => {
                 assert_eq!(children.len(), 3);
                 assert_eq!(children[0], LayoutNode::Leaf { pane: PaneKind::Ai });
-                assert_eq!(children[1], LayoutNode::Leaf { pane: PaneKind::Flows });
+                assert_eq!(
+                    children[1],
+                    LayoutNode::Leaf {
+                        pane: PaneKind::Flows
+                    }
+                );
             }
             other => panic!("expected flattened horizontal root, got {other:?}"),
         }

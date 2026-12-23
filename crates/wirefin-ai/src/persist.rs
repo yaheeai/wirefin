@@ -62,7 +62,9 @@ pub fn to_json(settings: &AiSettings) -> String {
     let mut out = String::from("{\n");
     out.push_str(&format!(
         "  \"schema_version\": {},\n",
-        settings.schema_version.max(AiSettings::CURRENT_SCHEMA_VERSION)
+        settings
+            .schema_version
+            .max(AiSettings::CURRENT_SCHEMA_VERSION)
     ));
     out.push_str(&format!(
         "  \"redaction_enabled\": {},\n",
@@ -223,14 +225,14 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
     let default_target = match get_field(obj, "default_target").and_then(JsonVal::as_object) {
         Some(t_obj) => match get_str(t_obj, "kind").as_deref() {
             Some("api") => match (get_str(t_obj, "provider_id"), get_str(t_obj, "model")) {
-                (Some(provider_id), Some(model)) => Some(DefaultAiTarget::Api {
-                    provider_id,
-                    model,
-                }),
+                (Some(provider_id), Some(model)) => {
+                    Some(DefaultAiTarget::Api { provider_id, model })
+                }
                 _ => None,
             },
-            Some("cli") => get_str(t_obj, "agent_id")
-                .map(|agent_id| DefaultAiTarget::Cli { agent_id }),
+            Some("cli") => {
+                get_str(t_obj, "agent_id").map(|agent_id| DefaultAiTarget::Cli { agent_id })
+            }
             _ => None,
         },
         None => match get_field(obj, "default_reply_model") {
@@ -280,9 +282,10 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
                 Some(JsonVal::Arr(pairs)) => pairs
                     .iter()
                     .filter_map(|pair| match pair {
-                        JsonVal::Arr(items) if items.len() == 2 => {
-                            Some((items[0].as_str()?.to_string(), items[1].as_str()?.to_string()))
-                        }
+                        JsonVal::Arr(items) if items.len() == 2 => Some((
+                            items[0].as_str()?.to_string(),
+                            items[1].as_str()?.to_string(),
+                        )),
                         _ => None,
                     })
                     .collect(),

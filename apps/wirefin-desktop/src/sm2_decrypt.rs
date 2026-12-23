@@ -490,10 +490,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
 
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() {
         return Err("PEM Base64 content is empty".to_string());
     }
@@ -728,7 +725,9 @@ fn parse_sm2_private_key_der(der: &[u8]) -> Result<[u8; 32], String> {
     match version {
         [1] => parse_sec1_ec_private_key(der),
         [0] => parse_pkcs8_private_key(der),
-        _ => Err("Unsupported ASN.1 private key structure (expected PKCS#8 v0 or SEC1 v1)".to_string()),
+        _ => Err(
+            "Unsupported ASN.1 private key structure (expected PKCS#8 v0 or SEC1 v1)".to_string(),
+        ),
     }
 }
 
@@ -901,10 +900,7 @@ pub fn parse_sm2_asn1_cipher(der: &[u8]) -> Option<([u8; 32], [u8; 32], [u8; 32]
     Some((c1_x, c1_y, c3, c2))
 }
 
-fn decrypt_raw_c1c3c2_or_legacy(
-    priv_key: &Sm2PrivateKey,
-    body: &[u8],
-) -> Result<Vec<u8>, String> {
+fn decrypt_raw_c1c3c2_or_legacy(priv_key: &Sm2PrivateKey, body: &[u8]) -> Result<Vec<u8>, String> {
     if body.len() < 96 {
         return Err(format!(
             "Raw SM2 ciphertext too short: {} bytes (expected >= 96)",

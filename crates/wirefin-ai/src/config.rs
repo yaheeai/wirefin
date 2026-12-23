@@ -313,8 +313,17 @@ impl ProviderConfig {
     /// Resolves the runtime API key: direct `api_key` (supporting `$ENV` syntax) takes priority
     /// over `api_key_env`. Returns `(resolved_key, missing_env_var_name)`.
     pub fn resolve_api_key(&self) -> (Option<String>, Option<String>) {
-        if let Some(raw) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(var_name) = raw.strip_prefix('$').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw) = self
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(var_name) = raw
+                .strip_prefix('$')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 let val = std::env::var(var_name)
                     .ok()
                     .map(|v| v.trim().to_string())

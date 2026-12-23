@@ -9,9 +9,7 @@ pub mod redactor;
 pub mod runner;
 pub mod tools;
 
-pub use cli_detect::{
-    discover_installed_cli_agents, is_cli_installed, sync_installed_cli_agents,
-};
+pub use cli_detect::{discover_installed_cli_agents, is_cli_installed, sync_installed_cli_agents};
 pub use config::{
     AiSettings, ApiProtocol, CLI_DEFAULT_MODEL_LABEL, CliAgentConfig, CliAgentKind,
     DefaultAiTarget, EndpointSpec, ProviderConfig, ProviderPreset,
@@ -20,10 +18,9 @@ pub use context::{AiAttachment, AiContextScope, build_flow_digest};
 pub use persist::{default_settings_path, load_settings, save_settings};
 pub use redactor::SecretRedactor;
 pub use runner::{
-    AiStreamChunk, ChatTurn, CliInvocation, HttpChatRequest, build_cli_command,
-    build_http_request, build_http_stream_request, build_http_stream_request_with_turns,
-    parse_http_response, run_cli_agent, run_cli_agent_stream, run_http_request,
-    run_http_request_stream,
+    AiStreamChunk, ChatTurn, CliInvocation, HttpChatRequest, build_cli_command, build_http_request,
+    build_http_stream_request, build_http_stream_request_with_turns, parse_http_response,
+    run_cli_agent, run_cli_agent_stream, run_http_request, run_http_request_stream,
 };
 pub use tools::{
     WirefinToolCall, WirefinToolStreamFilter, build_forensic_tool_system_prompt,

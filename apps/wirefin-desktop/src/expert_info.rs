@@ -277,7 +277,10 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
 }
 
 /// Returns the highest diagnostic severity (`Error` or `Warning`) for a packet, if any.
-pub fn highest_packet_severity(pkt: &DecodedPacket, flow_duration_ns: u64) -> Option<ExpertSeverity> {
+pub fn highest_packet_severity(
+    pkt: &DecodedPacket,
+    flow_duration_ns: u64,
+) -> Option<ExpertSeverity> {
     diagnose_packet(pkt, flow_duration_ns)
         .first()
         .map(|f| f.severity)
@@ -415,7 +418,11 @@ mod tests {
 
     #[test]
     fn combines_protocol_and_latency_findings_sorted_by_severity() {
-        let pkt = dummy_pkt(Direction::Retransmission, "TCP [PSH, ACK] Retransmission", 600);
+        let pkt = dummy_pkt(
+            Direction::Retransmission,
+            "TCP [PSH, ACK] Retransmission",
+            600,
+        );
         let findings = diagnose_packet(&pkt, 900_000_000);
         assert_eq!(findings.len(), 2);
         // Error (Severe Latency 600ms) sorts before Warning (Retransmission)

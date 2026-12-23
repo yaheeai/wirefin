@@ -274,7 +274,8 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 saw_fin = true;
                 in_tls_handshake = false;
                 StageKind::ConnectionClose
-            } else if saw_fin && pkt.app_proto != AppProto::Http1 && pkt.app_proto != AppProto::Tls {
+            } else if saw_fin && pkt.app_proto != AppProto::Http1 && pkt.app_proto != AppProto::Tls
+            {
                 // Keep trailing FIN ACKs inside ConnectionClose instead of falling back into HTTP #N
                 StageKind::ConnectionClose
             } else if pkt.app_proto == AppProto::Tls {

@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use wirefin_core::{ByteRange, ByteSource, DecodedPacket, Direction, FlowChain, LayerLevel, PacketId};
+use wirefin_core::{
+    ByteRange, ByteSource, DecodedPacket, Direction, FlowChain, LayerLevel, PacketId,
+};
 
 use crate::payload::{ReassembledStream, StreamSegment};
 
@@ -337,9 +339,9 @@ mod tests {
         let inputs = vec![
             seg(1, 100, b"GET /"),
             seg(2, 110, b" HTTP/1.1\r\n"),
-            seg(3, 100, b"GET /"),     // full retransmit
-            seg(4, 103, b" /api"),     // overlapping prefix + new bytes -> wait length=5 ends at 108
-            seg(5, 105, b"api/v"),     // fills 105..110
+            seg(3, 100, b"GET /"), // full retransmit
+            seg(4, 103, b" /api"), // overlapping prefix + new bytes -> wait length=5 ends at 108
+            seg(5, 105, b"api/v"), // fills 105..110
             seg(6, 121, b"\r\n"),
         ];
         let stream = reassemble_directional_tcp(Direction::Outbound, &inputs);
@@ -354,7 +356,7 @@ mod tests {
     fn handles_32bit_sequence_wraparound() {
         let start = u32::MAX - 3; // 0xFFFF_FFFC
         let inputs = vec![
-            seg(1, start, b"hello"),        // wraps across 0: covers FFFC..0001
+            seg(1, start, b"hello"), // wraps across 0: covers FFFC..0001
             seg(2, start.wrapping_add(5), b" world"),
         ];
         let stream = reassemble_directional_tcp(Direction::Outbound, &inputs);

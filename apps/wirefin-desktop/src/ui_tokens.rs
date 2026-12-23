@@ -361,7 +361,10 @@ mod tests {
     #[test]
     fn concentric_radii_hold() {
         // Popover (10px) - Menu padding (4px) = Menu item (6px)
-        assert_eq!(tokens::RADIUS_POPOVER - tokens::MENU_PADDING, tokens::RADIUS_MD);
+        assert_eq!(
+            tokens::RADIUS_POPOVER - tokens::MENU_PADDING,
+            tokens::RADIUS_MD
+        );
         // Segmented outer (8px) - inset (2px) = Segment item (6px)
         assert_eq!(tokens::RADIUS_LG - tokens::SPACE_0_5, tokens::RADIUS_MD);
         assert!(tokens::RADIUS_XS < tokens::RADIUS_SM);

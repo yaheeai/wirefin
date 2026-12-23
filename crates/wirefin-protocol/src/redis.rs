@@ -11,11 +11,55 @@ const REDIS_PORTS: &[u16] = &[6379, 6380, 26379];
 const MAX_RESP_DEPTH: usize = 32;
 
 const INLINE_VERBS: &[&str] = &[
-    "PING", "INFO", "QUIT", "AUTH", "SELECT", "GET", "SET", "DEL", "EXISTS", "EXPIRE", "TTL",
-    "INCR", "DECR", "HGET", "HSET", "HGETALL", "LPUSH", "RPUSH", "LPOP", "RPOP", "LRANGE",
-    "SADD", "SMEMBERS", "ZADD", "ZRANGE", "PUBLISH", "SUBSCRIBE", "COMMAND", "CLIENT", "CONFIG",
-    "CLUSTER", "DBSIZE", "FLUSHDB", "FLUSHALL", "KEYS", "SCAN", "MGET", "MSET", "ECHO", "TIME",
-    "ROLE", "REPLICAOF", "SLAVEOF", "HELLO", "MONITOR", "TYPE", "MULTI", "EXEC", "DISCARD",
+    "PING",
+    "INFO",
+    "QUIT",
+    "AUTH",
+    "SELECT",
+    "GET",
+    "SET",
+    "DEL",
+    "EXISTS",
+    "EXPIRE",
+    "TTL",
+    "INCR",
+    "DECR",
+    "HGET",
+    "HSET",
+    "HGETALL",
+    "LPUSH",
+    "RPUSH",
+    "LPOP",
+    "RPOP",
+    "LRANGE",
+    "SADD",
+    "SMEMBERS",
+    "ZADD",
+    "ZRANGE",
+    "PUBLISH",
+    "SUBSCRIBE",
+    "COMMAND",
+    "CLIENT",
+    "CONFIG",
+    "CLUSTER",
+    "DBSIZE",
+    "FLUSHDB",
+    "FLUSHALL",
+    "KEYS",
+    "SCAN",
+    "MGET",
+    "MSET",
+    "ECHO",
+    "TIME",
+    "ROLE",
+    "REPLICAOF",
+    "SLAVEOF",
+    "HELLO",
+    "MONITOR",
+    "TYPE",
+    "MULTI",
+    "EXEC",
+    "DISCARD",
 ];
 
 const HTTP_PREFIXES: &[&[u8]] = &[
@@ -233,7 +277,13 @@ fn looks_like_strict_resp_frame(buf: &[u8]) -> bool {
             let word = &line[1..];
             !word.is_empty()
                 && word.len() <= 64
-                && word.iter().all(|b| b.is_ascii_alphanumeric() || *b == b' ' || *b == b'_' || *b == b'-' || *b == b'.')
+                && word.iter().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || *b == b' '
+                        || *b == b'_'
+                        || *b == b'-'
+                        || *b == b'.'
+                })
         }
         b'-' => {
             line.starts_with(b"-ERR ")
@@ -313,7 +363,9 @@ fn looks_like_redis_inbound(buf: &[u8], allow_resp3: bool) -> bool {
         b'_' if allow_resp3 => line.len() == 1,
         b'#' if allow_resp3 => line == b"#t" || line == b"#f",
         b',' if allow_resp3 => line.len() > 1,
-        b'%' | b'~' | b'!' | b'=' if allow_resp3 => parse_ascii_i64(&line[1..]).is_ok_and(|n| n >= 0),
+        b'%' | b'~' | b'!' | b'=' if allow_resp3 => {
+            parse_ascii_i64(&line[1..]).is_ok_and(|n| n >= 0)
+        }
         _ => false,
     }
 }
@@ -334,7 +386,10 @@ pub fn dissect_redis_streams(
         let reply = replies.get(idx);
 
         let (operation, target, req_side, req_ts, cmd_is_resp3) = if let Some(c) = cmd {
-            let args = c.value.as_command_args().unwrap_or_else(|| vec![c.value.render_compact()]);
+            let args = c
+                .value
+                .as_command_args()
+                .unwrap_or_else(|| vec![c.value.render_compact()]);
             let op = args
                 .first()
                 .map(|s| s.to_ascii_uppercase())
@@ -405,7 +460,15 @@ pub fn dissect_redis_streams(
                     stream_range: (r.start, r.end),
                 };
                 let ts = inbound.first_timestamp_for_range(r.start, r.end);
-                (status, sev, err, Some(side), byte_len, ts, r.value.is_resp3())
+                (
+                    status,
+                    sev,
+                    err,
+                    Some(side),
+                    byte_len,
+                    ts,
+                    r.value.is_resp3(),
+                )
             } else {
                 ("…".to_string(), TxSeverity::Ok, None, None, 0, None, false)
             };
@@ -487,11 +550,19 @@ fn classify_redis_reply(val: &RespValue) -> (String, TxSeverity, Option<String>)
         RespValue::Array(Some(items)) => (format!("{} items", items.len()), TxSeverity::Ok, None),
         RespValue::Map(entries) => (format!("{} entries", entries.len()), TxSeverity::Ok, None),
         RespValue::Set(items) => (format!("{} members", items.len()), TxSeverity::Ok, None),
-        RespValue::Boolean(b) => (if *b { "true" } else { "false" }.to_string(), TxSeverity::Ok, None),
+        RespValue::Boolean(b) => (
+            if *b { "true" } else { "false" }.to_string(),
+            TxSeverity::Ok,
+            None,
+        ),
         RespValue::Double(s) => (s.clone(), TxSeverity::Ok, None),
         RespValue::VerbatimString { data, .. } => {
             let s = String::from_utf8_lossy(data);
-            (truncate_preview(&s.replace(['\r', '\n'], " "), 32), TxSeverity::Ok, None)
+            (
+                truncate_preview(&s.replace(['\r', '\n'], " "), 32),
+                TxSeverity::Ok,
+                None,
+            )
         }
     }
 }
@@ -518,7 +589,8 @@ fn build_reply_payload(val: &RespValue) -> DecodedPayload {
         RespValue::BulkString(Some(b)) | RespValue::VerbatimString { data: b, .. } => {
             let trimmed = String::from_utf8_lossy(b);
             let t = trimmed.trim();
-            if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+            if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']'))
+            {
                 let decoded = decode_payload(b, Some("application/json"));
                 if matches!(decoded, DecodedPayload::Json { .. }) {
                     return decoded;
@@ -536,7 +608,8 @@ fn build_reply_payload(val: &RespValue) -> DecodedPayload {
                 Value::Array(a) => a.len(),
                 _ => 1,
             };
-            let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| val.render_compact());
+            let pretty =
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| val.render_compact());
             DecodedPayload::Json {
                 pretty,
                 value,
@@ -745,7 +818,10 @@ fn parse_resp_value(data: &[u8], start: usize, depth: usize) -> Option<(RespValu
             }
             let raw = &data[after_line..end];
             let (enc, body) = if raw.len() >= 4 && raw[3] == b':' {
-                (String::from_utf8_lossy(&raw[..3]).into_owned(), raw[4..].to_vec())
+                (
+                    String::from_utf8_lossy(&raw[..3]).into_owned(),
+                    raw[4..].to_vec(),
+                )
             } else {
                 ("txt".to_string(), raw.to_vec())
             };
@@ -800,7 +876,10 @@ mod tests {
         assert!(looks_like_redis(b"*1\r\n$4\r\nPING\r\n", b""));
         assert!(looks_like_redis(b"PING\r\n", b""));
         assert!(looks_like_redis(b"", b"+OK\r\n"));
-        assert!(looks_like_redis(b"", b"-WRONGTYPE Operation against key\r\n"));
+        assert!(looks_like_redis(
+            b"",
+            b"-WRONGTYPE Operation against key\r\n"
+        ));
         assert!(looks_like_redis(b"", b"-MOVED 3999 127.0.0.1:6381\r\n"));
         assert!(looks_like_redis(b"", b":42\r\n"));
         assert!(looks_like_redis(b"", b"$-1\r\n"));
@@ -818,8 +897,16 @@ mod tests {
             9999
         ));
         assert!(looks_like_redis_packet(b"+PONG\r\n", 9999, 51234));
-        assert!(looks_like_redis_packet(b"-ERR unknown command\r\n", 9999, 51234));
-        assert!(!looks_like_redis_packet(b"GET / HTTP/1.1\r\n\r\n", 51234, 6379));
+        assert!(looks_like_redis_packet(
+            b"-ERR unknown command\r\n",
+            9999,
+            51234
+        ));
+        assert!(!looks_like_redis_packet(
+            b"GET / HTTP/1.1\r\n\r\n",
+            51234,
+            6379
+        ));
     }
 
     #[test]
@@ -836,7 +923,10 @@ mod tests {
             "+OK\r\n${}\r\n{json_body}\r\n$-1\r\n:42\r\n+PONG\r\n",
             json_body.len()
         );
-        let txs = dissect_redis_streams(&make_stream(out.as_bytes(), 1_000), &make_stream(inb.as_bytes(), 2_500));
+        let txs = dissect_redis_streams(
+            &make_stream(out.as_bytes(), 1_000),
+            &make_stream(inb.as_bytes(), 2_500),
+        );
         assert_eq!(txs.len(), 5);
 
         assert_eq!(txs[0].operation, "AUTH");
@@ -875,7 +965,10 @@ mod tests {
             "%2\r\n+a\r\n:1\r\n+b\r\n,3.14\r\n",
             "!11\r\nERR boom!!!\r\n"
         );
-        let txs = dissect_redis_streams(&make_stream(out.as_bytes(), 0), &make_stream(inb.as_bytes(), 100));
+        let txs = dissect_redis_streams(
+            &make_stream(out.as_bytes(), 0),
+            &make_stream(inb.as_bytes(), 100),
+        );
         assert_eq!(txs.len(), 6);
 
         assert_eq!(txs[0].severity, TxSeverity::Error);

@@ -173,12 +173,21 @@ impl ProtocolTransaction {
 
     pub fn to_json_value(&self) -> Value {
         let mut obj = Map::new();
-        obj.insert("protocol".to_string(), Value::String(self.kind.label().to_string()));
+        obj.insert(
+            "protocol".to_string(),
+            Value::String(self.kind.label().to_string()),
+        );
         obj.insert("tag".to_string(), Value::String(self.tag.clone()));
-        obj.insert("operation".to_string(), Value::String(self.operation.clone()));
+        obj.insert(
+            "operation".to_string(),
+            Value::String(self.operation.clone()),
+        );
         obj.insert("target".to_string(), Value::String(self.target.clone()));
         if !self.status_text.is_empty() {
-            obj.insert("status".to_string(), Value::String(self.status_text.clone()));
+            obj.insert(
+                "status".to_string(),
+                Value::String(self.status_text.clone()),
+            );
         }
         if let Some(ref err) = self.error_detail {
             obj.insert("error".to_string(), Value::String(err.clone()));
@@ -248,10 +257,7 @@ impl ProtocolTransaction {
             .as_ref()
             .map(|r| r.decoded_body_bytes.len().max(r.raw_body_len))
             .unwrap_or(0);
-        let curl = tx
-            .request
-            .as_ref()
-            .and_then(|r| r.to_curl(default_scheme));
+        let curl = tx.request.as_ref().and_then(|r| r.to_curl(default_scheme));
 
         let mut badges = Vec::new();
         badges.push(tx.version.label());
@@ -260,7 +266,11 @@ impl ProtocolTransaction {
                 badges.push("chunked".to_string());
             }
             if let Some(ref enc) = resp.content_encoding {
-                badges.push(format!("{enc} {}B→{}B", resp.raw_body_len, resp.decoded_body_bytes.len()));
+                badges.push(format!(
+                    "{enc} {}B→{}B",
+                    resp.raw_body_len,
+                    resp.decoded_body_bytes.len()
+                ));
             }
         }
 

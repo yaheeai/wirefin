@@ -502,11 +502,7 @@ impl HpackDecoder {
         self.decode_inner(block, true)
     }
 
-    fn decode_inner(
-        &mut self,
-        block: &[u8],
-        lossy: bool,
-    ) -> Result<Vec<(String, String)>, String> {
+    fn decode_inner(&mut self, block: &[u8], lossy: bool) -> Result<Vec<(String, String)>, String> {
         let mut headers = Vec::new();
         let mut pos = 0usize;
 
@@ -530,7 +526,8 @@ impl HpackDecoder {
                 // 6.2.1 Literal Header Field with Incremental Indexing (01xxxxxx, 6-bit prefix)
                 let (name_index, next_pos) = decode_integer(&block[pos..], 6)?;
                 pos += next_pos;
-                let (name, value, consumed) = self.read_literal(&block[pos..], name_index, lossy)?;
+                let (name, value, consumed) =
+                    self.read_literal(&block[pos..], name_index, lossy)?;
                 pos += consumed;
                 self.insert_dynamic(name.clone(), value.clone());
                 headers.push((name, value));
@@ -554,7 +551,8 @@ impl HpackDecoder {
                 // 6.2.3 Literal Never Indexed (0001xxxx, 4-bit prefix)
                 let (name_index, next_pos) = decode_integer(&block[pos..], 4)?;
                 pos += next_pos;
-                let (name, value, consumed) = self.read_literal(&block[pos..], name_index, lossy)?;
+                let (name, value, consumed) =
+                    self.read_literal(&block[pos..], name_index, lossy)?;
                 pos += consumed;
                 headers.push((name, value));
             }
@@ -579,7 +577,9 @@ impl HpackDecoder {
                 Some((k, _)) => k,
                 None if lossy => format!("unknown-header-{name_index}"),
                 None => {
-                    return Err(format!("HPACK literal name index out of range: {name_index}"));
+                    return Err(format!(
+                        "HPACK literal name index out of range: {name_index}"
+                    ));
                 }
             }
         };

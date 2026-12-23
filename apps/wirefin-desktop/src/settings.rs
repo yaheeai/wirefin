@@ -103,7 +103,8 @@ impl AppSettings {
     pub fn save(&self) -> Result<PathBuf, String> {
         let path = Self::config_path().ok_or_else(|| "unable to resolve config dir".to_string())?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create config dir failed: {e}"))?;
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serialize settings failed: {e}"))?;

@@ -508,7 +508,9 @@ mod tests {
     fn handles_malformed_and_unclosed_tags_safely() {
         assert!(extract_wirefin_tool_calls("<wirefin_tool").is_empty());
         assert!(extract_wirefin_tool_calls("<wirefin_tool name=\"x\">{\"a\":1}").is_empty());
-        assert!(extract_wirefin_tool_calls("<wirefin_tools name=\"x\">{}</wirefin_tools>").is_empty());
+        assert!(
+            extract_wirefin_tool_calls("<wirefin_tools name=\"x\">{}</wirefin_tools>").is_empty()
+        );
         assert!(extract_wirefin_tool_calls("<wirefin_tool></wirefin_tool>").is_empty());
         assert_eq!(
             strip_wirefin_tool_calls("Hello\n<wirefin_tool name=\"x\">unclosed"),

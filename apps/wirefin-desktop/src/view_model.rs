@@ -44,6 +44,7 @@ pub fn format_duration_ns(ns: u64) -> String {
 
 /// Maps a packet's relative offset to `[0.0, 1.0]` using logarithmic scaling so
 /// a single 1.8s timeout does not compress 1ms handshake steps into invisible pixels.
+#[cfg(test)]
 pub fn gantt_ratio(rel_ns: u64, total_ns: u64) -> f32 {
     if total_ns == 0 || rel_ns == 0 {
         return 0.0;

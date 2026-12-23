@@ -91,8 +91,10 @@ pub fn build_http_stream_request_with_turns(
 fn normalize_chat_turns(turns: &[ChatTurn], merge_consecutive: bool) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for turn in turns {
-        let role = if matches!(turn.role.trim().to_ascii_lowercase().as_str(), "assistant" | "model")
-        {
+        let role = if matches!(
+            turn.role.trim().to_ascii_lowercase().as_str(),
+            "assistant" | "model"
+        ) {
             "assistant"
         } else {
             "user"
@@ -566,10 +568,7 @@ where
                         }
                         continue;
                     }
-                    if let Some(data_payload) = trimmed_end
-                        .strip_prefix("data:")
-                        .map(str::trim)
-                    {
+                    if let Some(data_payload) = trimmed_end.strip_prefix("data:").map(str::trim) {
                         saw_sse_data = true;
                         if data_payload.is_empty() || data_payload == "[DONE]" {
                             continue;
@@ -886,46 +885,49 @@ fn parse_http_response_parts_with_status(
     body_json: &str,
 ) -> Result<(Option<String>, String), String> {
     let content = parse_http_response_with_status(protocol, status_code, body_json)?;
-    let thinking = parse_json(body_json.trim()).ok().and_then(|root| match protocol {
-        ApiProtocol::OpenAiChatCompletions => root
-            .get("choices")
-            .and_then(JsonVal::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
-            .and_then(JsonVal::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        ApiProtocol::OpenAiResponses => extract_openai_responses_reasoning(&root),
-        ApiProtocol::AnthropicMessages => root.get("content").and_then(JsonVal::as_array).and_then(
-            |blocks| {
-                let parts: Vec<&str> = blocks
-                    .iter()
-                    .filter(|b| b.get("type").and_then(JsonVal::as_str) == Some("thinking"))
-                    .filter_map(|b| b.get("thinking").and_then(JsonVal::as_str))
-                    .filter(|s| !s.trim().is_empty())
-                    .collect();
-                (!parts.is_empty()).then(|| parts.join("\n"))
-            },
-        ),
-        ApiProtocol::GeminiGenerateContent => root
-            .get("candidates")
-            .and_then(JsonVal::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("content"))
-            .and_then(|c| c.get("parts"))
-            .and_then(JsonVal::as_array)
-            .and_then(|parts| {
-                let thoughts: Vec<&str> = parts
-                    .iter()
-                    .filter(|p| p.get("thought").and_then(JsonVal::as_bool) == Some(true))
-                    .filter_map(|p| p.get("text").and_then(JsonVal::as_str))
-                    .filter(|s| !s.trim().is_empty())
-                    .collect();
-                (!thoughts.is_empty()).then(|| thoughts.join("\n"))
-            }),
-    });
+    let thinking = parse_json(body_json.trim())
+        .ok()
+        .and_then(|root| match protocol {
+            ApiProtocol::OpenAiChatCompletions => root
+                .get("choices")
+                .and_then(JsonVal::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+                .and_then(JsonVal::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            ApiProtocol::OpenAiResponses => extract_openai_responses_reasoning(&root),
+            ApiProtocol::AnthropicMessages => root
+                .get("content")
+                .and_then(JsonVal::as_array)
+                .and_then(|blocks| {
+                    let parts: Vec<&str> = blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(JsonVal::as_str) == Some("thinking"))
+                        .filter_map(|b| b.get("thinking").and_then(JsonVal::as_str))
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    (!parts.is_empty()).then(|| parts.join("\n"))
+                }),
+            ApiProtocol::GeminiGenerateContent => root
+                .get("candidates")
+                .and_then(JsonVal::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(JsonVal::as_array)
+                .and_then(|parts| {
+                    let thoughts: Vec<&str> = parts
+                        .iter()
+                        .filter(|p| p.get("thought").and_then(JsonVal::as_bool) == Some(true))
+                        .filter_map(|p| p.get("text").and_then(JsonVal::as_str))
+                        .filter(|s| !s.trim().is_empty())
+                        .collect();
+                    (!thoughts.is_empty()).then(|| thoughts.join("\n"))
+                }),
+        });
     Ok((thinking, content))
 }
 
@@ -955,7 +957,9 @@ fn extract_openai_responses_reasoning(root: &JsonVal) -> Option<String> {
 /// over stdin (`-K -`) so secret API keys and proxy credentials never appear in process arguments.
 pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<String, String> {
     if let Some(ref env_var) = req.missing_api_key_env {
-        return Err(format!("缺少 API 密钥（环境变量 {env_var} 未设置），请在设置中填写 API 密钥"));
+        return Err(format!(
+            "缺少 API 密钥（环境变量 {env_var} 未设置），请在设置中填写 API 密钥"
+        ));
     }
     let mut curl_cfg = String::new();
     for (k, v) in &req.headers {
@@ -1561,7 +1565,10 @@ mod tests {
         p.timeout_secs = Some(120);
 
         assert_eq!(p.display_base_url(), "https://api.deepseek.com/v1");
-        assert_eq!(p.resolved_models_url(), "https://proxy.corp.local/v1/models");
+        assert_eq!(
+            p.resolved_models_url(),
+            "https://proxy.corp.local/v1/models"
+        );
 
         let req = build_http_request(&p, "deepseek-chat", "sys", "hi");
         assert_eq!(req.url, "https://api.deepseek.com/v1/responses");
@@ -1571,21 +1578,24 @@ mod tests {
             Some("socks5://user:pass@127.0.0.1:1080")
         );
         assert_eq!(req.timeout_secs, 120);
-        assert!(req
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Authorization" && v == "Bearer sk-direct-secret"));
-        assert!(req
-            .headers
-            .iter()
-            .any(|(k, v)| k == "X-Title" && v == "Wirefin"));
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "Authorization" && v == "Bearer sk-direct-secret")
+        );
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "X-Title" && v == "Wirefin")
+        );
 
         let sreq = build_http_stream_request(&p, "deepseek-chat", "sys", "hi");
         assert!(sreq.body_json.contains("\"stream\":true"));
-        assert!(sreq
-            .headers
-            .iter()
-            .any(|(k, v)| k == "Accept" && v == "text/event-stream"));
+        assert!(
+            sreq.headers
+                .iter()
+                .any(|(k, v)| k == "Accept" && v == "text/event-stream")
+        );
     }
 
     #[test]
@@ -1743,8 +1753,7 @@ mod tests {
             vec!["claude-sonnet-4".to_string()],
         );
         ant.api_key_env = None;
-        let ant_req =
-            build_http_stream_request_with_turns(&ant, "claude-sonnet-4", "sys", &turns);
+        let ant_req = build_http_stream_request_with_turns(&ant, "claude-sonnet-4", "sys", &turns);
         assert_eq!(
             ant_req.body_json,
             r#"{"model":"claude-sonnet-4","max_tokens":4096,"stream":true,"system":"sys","messages":[{"role":"user","content":"First question\n\nFollow-up detail"},{"role":"assistant","content":"Tool call"},{"role":"user","content":"Tool result"}]}"#
@@ -1757,8 +1766,7 @@ mod tests {
             vec!["gemini-2.5-pro".to_string()],
         );
         gem.api_key_env = None;
-        let gem_req =
-            build_http_stream_request_with_turns(&gem, "gemini-2.5-pro", "sys", &turns);
+        let gem_req = build_http_stream_request_with_turns(&gem, "gemini-2.5-pro", "sys", &turns);
         assert_eq!(
             gem_req.body_json,
             r#"{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"First question\n\nFollow-up detail"}]},{"role":"model","parts":[{"text":"Tool call"}]},{"role":"user","parts":[{"text":"Tool result"}]}]}"#

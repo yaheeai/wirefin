@@ -150,8 +150,7 @@ pub struct McpServer {
     pub flows: Vec<FlowChain>,
     pub redactor: SecretRedactor,
     /// Optional pre-decrypted outbound/inbound plaintext streams + cipher name injected by Desktop GUI.
-    pub decrypted_streams:
-        HashMap<FlowId, (ReassembledStream, ReassembledStream, Option<String>)>,
+    pub decrypted_streams: HashMap<FlowId, (ReassembledStream, ReassembledStream, Option<String>)>,
     /// Whether headless live capture tools (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`) are enabled.
     pub allow_live_capture: bool,
     active_capture: Option<ActiveCaptureHandle>,
@@ -590,8 +589,7 @@ impl McpServer {
             .and_then(|a| a.get("hide_pure_ack"))
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let max_packets =
-            parse_bounded_limit(args, "max_packets", DEFAULT_TIMELINE_PACKETS, 1000);
+        let max_packets = parse_bounded_limit(args, "max_packets", DEFAULT_TIMELINE_PACKETS, 1000);
 
         let mut out = build_flow_digest(flow, &self.redactor);
 
@@ -1212,14 +1210,20 @@ impl McpServer {
                     out_stream.bytes.len()
                 );
                 let cap_bytes = (max_chars / 10).clamp(256, MAX_HEX_BYTES);
-                write_hex_dump(&mut out, &out_stream.bytes[..out_stream.bytes.len().min(cap_bytes)]);
+                write_hex_dump(
+                    &mut out,
+                    &out_stream.bytes[..out_stream.bytes.len().min(cap_bytes)],
+                );
                 let _ = writeln!(
                     out,
                     "=== Flow #{} Server → Client ({} bytes) ===",
                     flow.id.0,
                     in_stream.bytes.len()
                 );
-                write_hex_dump(&mut out, &in_stream.bytes[..in_stream.bytes.len().min(cap_bytes)]);
+                write_hex_dump(
+                    &mut out,
+                    &in_stream.bytes[..in_stream.bytes.len().min(cap_bytes)],
+                );
                 out
             }
             _ => {
@@ -1278,9 +1282,7 @@ impl McpServer {
                         .iter()
                         .any(|ip| ip.parse::<IpAddr>().ok() == Some(other.key.server.ip));
                     let domain_match = !info.query.is_empty()
-                        && (other
-                            .service_name
-                            .eq_ignore_ascii_case(&info.query)
+                        && (other.service_name.eq_ignore_ascii_case(&info.query)
                             || other
                                 .service_name
                                 .to_ascii_lowercase()
@@ -1565,8 +1567,7 @@ impl McpServer {
                 "protocols": protocols,
                 "error_flows": error_flows,
             });
-            serde_json::to_string_pretty(&payload)
-                .map_err(|e| format!("json serialize error: {e}"))
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
         }
     }
 
@@ -1613,7 +1614,13 @@ impl McpServer {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (&iface, &bpf_filter, max_packets, max_duration_sec, &save_path);
+            let _ = (
+                &iface,
+                &bpf_filter,
+                max_packets,
+                max_duration_sec,
+                &save_path,
+            );
             return Err(
                 "Headless live capture is currently supported on macOS (libpcap/BPF) only."
                     .to_string(),
@@ -1700,8 +1707,7 @@ impl McpServer {
                 "max_duration_sec": max_duration_sec,
                 "save_path": save_path,
             });
-            serde_json::to_string_pretty(&payload)
-                .map_err(|e| format!("json serialize error: {e}"))
+            serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
         }
     }
 
@@ -1914,7 +1920,10 @@ fn extract_dns_info(flow: &FlowChain) -> DnsFlowInfo {
                 if query.is_empty() && field.name.eq_ignore_ascii_case("Query Name") {
                     query = field.value.trim().to_string();
                 } else if field.name.starts_with("Answer (") || field.name == "Answer" {
-                    for token in field.value.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+                    for token in field
+                        .value
+                        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                    {
                         if let Ok(ip) = token.parse::<IpAddr>() {
                             let s = ip.to_string();
                             if !resolved_ips.contains(&s) {
@@ -1996,12 +2005,7 @@ fn tx_severity_label(s: TxSeverity) -> &'static str {
     }
 }
 
-fn parse_bounded_limit(
-    args: Option<&JsonValue>,
-    key: &str,
-    default: usize,
-    max: usize,
-) -> usize {
+fn parse_bounded_limit(args: Option<&JsonValue>, key: &str, default: usize, max: usize) -> usize {
     args.and_then(|a| a.get(key))
         .and_then(JsonValue::as_u64)
         .map(|n| (n as usize).clamp(1, max))
@@ -2065,10 +2069,7 @@ fn redacted_side_json(
     redactor: &SecretRedactor,
 ) -> Value {
     let mut obj = Map::new();
-    obj.insert(
-        "label".to_string(),
-        Value::String(side.label.clone()),
-    );
+    obj.insert("label".to_string(), Value::String(side.label.clone()));
     obj.insert(
         "summary".to_string(),
         Value::String(redactor.redact_text(&side.summary)),
@@ -2099,7 +2100,10 @@ fn redacted_side_json(
         obj.insert("payload".to_string(), Value::String(payload_str));
     }
     if let Some(ref note) = side.note {
-        obj.insert("note".to_string(), Value::String(redactor.redact_text(note)));
+        obj.insert(
+            "note".to_string(),
+            Value::String(redactor.redact_text(note)),
+        );
     }
     Value::Object(obj)
 }
@@ -2141,24 +2145,21 @@ fn redacted_tx_json(
         Value::String(tx.kind.label().to_string()),
     );
     obj.insert("tag".to_string(), Value::String(tx.tag.clone()));
-    obj.insert(
-        "operation".to_string(),
-        Value::String(tx.operation.clone()),
-    );
+    obj.insert("operation".to_string(), Value::String(tx.operation.clone()));
     obj.insert(
         "target".to_string(),
         Value::String(redactor.redact_text(&tx.target)),
     );
-    obj.insert(
-        "status".to_string(),
-        Value::String(tx.status_text.clone()),
-    );
+    obj.insert("status".to_string(), Value::String(tx.status_text.clone()));
     obj.insert(
         "severity".to_string(),
         Value::String(tx_severity_label(tx.severity).to_string()),
     );
     if let Some(ref err) = tx.error_detail {
-        obj.insert("error".to_string(), Value::String(redactor.redact_text(err)));
+        obj.insert(
+            "error".to_string(),
+            Value::String(redactor.redact_text(err)),
+        );
     }
     if let Some(dur) = tx.duration_ns {
         obj.insert(
@@ -2221,7 +2222,10 @@ fn find_tx_snippet(tx: &ProtocolTransaction, query_lower: &str) -> Option<String
             return Some(c.to_string());
         }
     }
-    for side in [tx.request.as_ref(), tx.response.as_ref()].into_iter().flatten() {
+    for side in [tx.request.as_ref(), tx.response.as_ref()]
+        .into_iter()
+        .flatten()
+    {
         for text in side_search_texts(side) {
             if let Some(idx) = text.to_ascii_lowercase().find(query_lower) {
                 let start = text.floor_char_boundary(idx.saturating_sub(40));
@@ -2264,8 +2268,7 @@ fn save_packets_if_requested(
             .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
     }
     let bytes = write_pcapng(packets);
-    fs::write(path, bytes)
-        .map_err(|e| format!("failed to save capture to '{path_str}': {e}"))?;
+    fs::write(path, bytes).map_err(|e| format!("failed to save capture to '{path_str}': {e}"))?;
     Ok(Some(path_str.to_string()))
 }
 

@@ -384,10 +384,7 @@ mod tests {
 
     #[test]
     fn discovers_only_actually_installed_clis_and_preserves_preferences() {
-        let tmp = env::temp_dir().join(format!(
-            "wirefin-cli-detect-test-{}",
-            std::process::id()
-        ));
+        let tmp = env::temp_dir().join(format!("wirefin-cli-detect-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 

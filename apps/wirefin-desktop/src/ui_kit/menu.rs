@@ -1,9 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    Div, ElementId, FontWeight, Pixels, Point, SharedString, Size, Stateful, div, px,
-};
+use gpui_kit::{Div, ElementId, FontWeight, Pixels, Point, SharedString, Size, Stateful, div, px};
 
 use crate::ui_kit::icon::wf_icon;
 use crate::ui_tokens::{UiPalette, tokens};
@@ -171,7 +169,11 @@ pub fn menu_item_shell(
                 .flex_shrink_0()
                 .font_family(mono)
                 .text_size(tokens::FONT_CAPTION)
-                .text_color(if style.disabled { pal.disabled } else { pal.muted })
+                .text_color(if style.disabled {
+                    pal.disabled
+                } else {
+                    pal.muted
+                })
                 .when(!style.disabled, move |el| {
                     el.group_hover(g, move |hs| hs.text_color(shortcut_hover))
                 })

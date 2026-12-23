@@ -14,7 +14,11 @@ pub fn is_grpc_http_tx(tx: &HttpTransaction) -> bool {
         msg.content_type
             .as_deref()
             .or_else(|| msg.header("content-type"))
-            .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/grpc"))
+            .is_some_and(|ct| {
+                ct.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("application/grpc")
+            })
     };
     tx.request.as_ref().is_some_and(has_grpc_ct) || tx.response.as_ref().is_some_and(has_grpc_ct)
 }
@@ -190,7 +194,11 @@ pub fn upgrade_http_to_grpc_tx(tx: &HttpTransaction, default_scheme: &str) -> Pr
         .response
         .as_ref()
         .and_then(|r| r.header("grpc-message"))
-        .map(|s| percent_decode_str(s.trim()).decode_utf8_lossy().into_owned())
+        .map(|s| {
+            percent_decode_str(s.trim())
+                .decode_utf8_lossy()
+                .into_owned()
+        })
         .filter(|s| !s.is_empty());
 
     let http_status = tx.response.as_ref().and_then(|r| r.status);

@@ -172,10 +172,7 @@ pub fn parse_http1_messages(
         let (decoded_body_bytes, decompression_error) =
             decompress_body(&raw_body, content_encoding.as_deref());
         let payload = decode_payload(&decoded_body_bytes, content_type.as_deref());
-        let query_params = path
-            .as_deref()
-            .map(decode_query_params)
-            .unwrap_or_default();
+        let query_params = path.as_deref().map(decode_query_params).unwrap_or_default();
 
         let packet_ids = stream.packet_ids_for_range(msg_start, msg_end);
         let timestamp_ns = stream.first_timestamp_for_range(msg_start, msg_end);
@@ -279,10 +276,7 @@ fn decode_chunked_body(input: &[u8]) -> (Vec<u8>, usize) {
         let line_end = pos + rel_nl;
         let line = &input[pos..line_end];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let size_token = line
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or(line);
+        let size_token = line.split(|&b| b == b';').next().unwrap_or(line);
         let Ok(size_str) = std::str::from_utf8(size_token) else {
             break;
         };
@@ -446,7 +440,10 @@ mod tests {
         }
 
         let t1 = &txns[1];
-        assert_eq!(t1.request.as_ref().unwrap().path.as_deref(), Some("/v1/ping"));
+        assert_eq!(
+            t1.request.as_ref().unwrap().path.as_deref(),
+            Some("/v1/ping")
+        );
         assert_eq!(t1.response.as_ref().unwrap().status, Some(204));
         assert!(matches!(
             t1.response.as_ref().unwrap().payload,

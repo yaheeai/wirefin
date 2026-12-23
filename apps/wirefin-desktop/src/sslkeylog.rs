@@ -153,7 +153,6 @@ pub fn load_sslkeylog(path: &str) -> Result<SslKeyLog, String> {
     Ok(log)
 }
 
-
 /// Extracts the 32-byte `ClientHello.random` (lowercase 64-hex string) from a TLS record slice.
 pub fn extract_client_random_hex(tls_payload: &[u8]) -> Option<String> {
     // TLS record header: type(1) + version(2) + length(2)
@@ -184,7 +183,11 @@ pub fn find_flow_client_random<'a>(
     packets: impl IntoIterator<Item = &'a wirefin_core::DecodedPacket>,
 ) -> Option<String> {
     for pkt in packets {
-        let Some(l7) = pkt.layers.iter().find(|l| l.level == wirefin_core::LayerLevel::L7) else {
+        let Some(l7) = pkt
+            .layers
+            .iter()
+            .find(|l| l.level == wirefin_core::LayerLevel::L7)
+        else {
             continue;
         };
         let range = l7.byte_range.start..l7.byte_range.end;

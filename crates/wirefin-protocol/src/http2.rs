@@ -66,7 +66,8 @@ pub fn looks_like_http2(bytes: &[u8]) -> bool {
     if bytes.len() < 9 {
         return false;
     }
-    let length = (usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]);
+    let length =
+        (usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]);
     let frame_type = bytes[3];
     let flags = bytes[4];
     let raw_stream_id = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
@@ -212,12 +213,7 @@ impl HalfMessageAcc {
         self.has_headers || !self.raw_body.is_empty()
     }
 
-    fn build_message(
-        self,
-        stream_id: u32,
-        is_request: bool,
-        default_scheme: &str,
-    ) -> HttpMessage {
+    fn build_message(self, stream_id: u32, is_request: bool, default_scheme: &str) -> HttpMessage {
         let mut content_type = None;
         let mut content_encoding = None;
         for (k, v) in &self.headers {
@@ -910,7 +906,12 @@ mod tests {
         out
     }
 
-    fn encode_literal_indexed(name_idx: Option<u8>, name: &str, val: &str, huffman: bool) -> Vec<u8> {
+    fn encode_literal_indexed(
+        name_idx: Option<u8>,
+        name: &str,
+        val: &str,
+        huffman: bool,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         match name_idx {
             Some(idx) if idx < 63 => out.push(0x40 | idx),
@@ -929,7 +930,10 @@ mod tests {
         enc.finish().unwrap()
     }
 
-    fn make_stream(direction: Direction, chunks: Vec<(u64, u64, u64, Vec<u8>)>) -> ReassembledStream {
+    fn make_stream(
+        direction: Direction,
+        chunks: Vec<(u64, u64, u64, Vec<u8>)>,
+    ) -> ReassembledStream {
         let mut bytes = Vec::new();
         let mut segments = Vec::new();
         for (pid, frame_no, ts, chunk) in chunks {
@@ -964,7 +968,9 @@ mod tests {
         assert!(!looks_like_http2(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));
         assert!(!looks_like_http2(&[0; 16]));
         assert!(!looks_like_http2(&[0, 0, 0, 0x04, 0, 0, 0, 0, 1])); // SETTINGS on stream 1
-        assert!(!looks_like_http2(&[0, 0, 5, 0x04, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5])); // SETTINGS len % 6 != 0
+        assert!(!looks_like_http2(&[
+            0, 0, 5, 0x04, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5
+        ])); // SETTINGS len % 6 != 0
         assert!(!looks_like_http2(&settings[..settings.len() - 1])); // incomplete frame
     }
 
@@ -992,12 +998,7 @@ mod tests {
             "application/json",
             false,
         ));
-        req_hpack.extend_from_slice(&encode_literal_indexed(
-            None,
-            "x-trace-id",
-            "abc-123",
-            true,
-        ));
+        req_hpack.extend_from_slice(&encode_literal_indexed(None, "x-trace-id", "abc-123", true));
         let split = req_hpack.len() / 2;
 
         // HEADERS with PRIORITY (5 bytes) + PADDED (pad_len=3).
@@ -1014,7 +1015,8 @@ mod tests {
             1,
             &headers_payload,
         );
-        let req_cont_frame = encode_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 1, &req_hpack[split..]);
+        let req_cont_frame =
+            encode_frame(FRAME_CONTINUATION, FLAG_END_HEADERS, 1, &req_hpack[split..]);
         let req_body = br#"{"sku":"WF-PRO","qty":2}"#;
         let req_data_frame = encode_frame(FRAME_DATA, FLAG_END_STREAM, 1, req_body);
 
@@ -1027,7 +1029,12 @@ mod tests {
         let outbound = make_stream(
             Direction::Outbound,
             vec![
-                (1, 1, 1_000_000, [HTTP2_CLIENT_PREFACE, &client_settings].concat()),
+                (
+                    1,
+                    1,
+                    1_000_000,
+                    [HTTP2_CLIENT_PREFACE, &client_settings].concat(),
+                ),
                 (2, 2, 2_000_000, req_headers_frame),
                 (3, 3, 3_000_000, req_cont_frame),
                 (4, 4, 4_000_000, req_data_frame),
@@ -1068,7 +1075,12 @@ mod tests {
             Direction::Inbound,
             vec![
                 (5, 5, 1_500_000, server_settings),
-                (6, 6, 10_000_000, [resp_headers_frame, resp_data_frame].concat()),
+                (
+                    6,
+                    6,
+                    10_000_000,
+                    [resp_headers_frame, resp_data_frame].concat(),
+                ),
                 (8, 8, 20_000_000, goaway_frame),
             ],
         );
@@ -1089,9 +1101,7 @@ mod tests {
                 && f.detail == "200 OK"
         }));
         assert!(analysis.frames.iter().any(|f| {
-            f.frame_type == FRAME_RST_STREAM
-                && f.stream_id == 3
-                && f.detail == "ERROR=CANCEL (0x8)"
+            f.frame_type == FRAME_RST_STREAM && f.stream_id == 3 && f.detail == "ERROR=CANCEL (0x8)"
         }));
         assert!(analysis.frames.iter().any(|f| {
             f.frame_type == FRAME_GOAWAY
@@ -1120,7 +1130,9 @@ mod tests {
         assert_eq!(req.header("x-trace-id"), Some("abc-123"));
         assert_eq!(req.packet_ids, vec![PacketId(2), PacketId(3), PacketId(4)]);
         match &req.payload {
-            DecodedPayload::Json { value, key_count, .. } => {
+            DecodedPayload::Json {
+                value, key_count, ..
+            } => {
                 assert_eq!(*key_count, 2);
                 assert_eq!(value["sku"], "WF-PRO");
                 assert_eq!(value["qty"], 2);
@@ -1135,7 +1147,9 @@ mod tests {
         assert_eq!(resp.raw_body_len, resp_gz.len());
         assert_eq!(resp.decoded_body_bytes, resp_json);
         match &resp.payload {
-            DecodedPayload::Json { value, key_count, .. } => {
+            DecodedPayload::Json {
+                value, key_count, ..
+            } => {
                 assert_eq!(*key_count, 2);
                 assert_eq!(value["orderId"], "ORD-99");
                 assert_eq!(value["ok"], true);

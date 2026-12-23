@@ -8,9 +8,9 @@
 //!   in-window `AppMenuBar` renders anchored, keyboard-navigable menus with zero
 //!   hardcoded pixel offsets.
 
-use gpui_kit::component::GlobalState;
 #[cfg(target_os = "macos")]
 use gpui_kit::SystemMenuType;
+use gpui_kit::component::GlobalState;
 use gpui_kit::{App, KeyBinding, Menu, MenuItem, actions};
 
 use crate::i18n::{self, UiLang};
@@ -80,6 +80,14 @@ pub fn bind_app_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-e", ExportCurrentFlow, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-e", ExportFilteredFlows, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-e", ExportFilteredFlows, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-w", CloseCapture, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-w", CloseCapture, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", ToggleLiveCapture, Some(ROOT_CONTEXT)),
@@ -92,23 +100,64 @@ pub fn bind_app_keys(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", ToggleAi, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-alt-a", ToggleAiFloating, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-alt-a", ToggleAiFloating, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-0", ResetLayout, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-0", ResetLayout, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-shift-t", ToggleTheme, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-t", ToggleTheme, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-s", ToggleAllStages, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-s", ToggleAllStages, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-d", CycleTimeMode, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-d", CycleTimeMode, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", FocusSearch, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-f", FocusSearch, Some(ROOT_CONTEXT)),
         #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-f", OpenFollowStream, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", OpenFollowStream, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-x", OpenExpertInfo, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-x", OpenExpertInfo, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-g", OpenStats, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-g", OpenStats, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-l", OpenTcpTrend, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-l", OpenTcpTrend, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-k", OpenTlsKeylog, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-k", OpenTlsKeylog, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-m", OpenMcpSettings, Some(ROOT_CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-m", OpenMcpSettings, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-/", OpenShortcuts, Some(ROOT_CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-/", OpenShortcuts, Some(ROOT_CONTEXT)),
+        // Escape closes open popovers/modals even while an input box has focus
+        KeyBinding::new("escape", CloseOverlay, Some(ROOT_CONTEXT)),
         // 2. Single-key workspace accelerators AFTER menu chords (suppressed inside text inputs)
         KeyBinding::new("t", ToggleTheme, Some(SHORTCUT_CONTEXT)),
         KeyBinding::new("a", ToggleAi, Some(SHORTCUT_CONTEXT)),
         KeyBinding::new("p", TogglePinSelected, Some(SHORTCUT_CONTEXT)),
         KeyBinding::new("/", FocusSearch, Some(SHORTCUT_CONTEXT)),
-        KeyBinding::new("escape", CloseOverlay, Some(SHORTCUT_CONTEXT)),
     ]);
 }
 
@@ -176,8 +225,7 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
         ),
         MenuItem::action(t("menu.file.interfaces"), OpenInterfacePicker),
         MenuItem::separator(),
-        MenuItem::action(t("menu.capture.clear"), CloseCapture)
-            .disabled(!state.workspace_active()),
+        MenuItem::action(t("menu.capture.clear"), CloseCapture).disabled(!state.workspace_active()),
     ]);
 
     let view_menu = Menu::new(t("menu.view")).items([
@@ -234,8 +282,7 @@ fn build_shared_menus(state: AppMenuState, include_non_mac_app_items: bool) -> V
 pub fn sync_app_menus(state: AppMenuState, cx: &mut App) {
     // 1. Cross-platform in-window menu bar model (File / Capture / View / Tools / Help)
     let window_menus = build_shared_menus(state, true);
-    GlobalState::global_mut(cx)
-        .set_app_menus(window_menus.into_iter().map(Menu::owned).collect());
+    GlobalState::global_mut(cx).set_app_menus(window_menus.into_iter().map(Menu::owned).collect());
 
     // 2. macOS Apple native top menu bar (starts with the Wirefin Application Menu)
     #[cfg(target_os = "macos")]

@@ -26,8 +26,13 @@ use wirefin_core::{
 pub use grpc::{decode_grpc_frames, grpc_status_name, is_grpc_http_tx, upgrade_http_to_grpc_tx};
 pub use hpack::{HpackDecoder, huffman_decode, huffman_encode};
 pub use http1_stream::{dissect_http1_streams, looks_like_http1, parse_http1_messages};
-pub use http2::{H2FlowAnalysis, H2FrameSummary, HTTP2_CLIENT_PREFACE, dissect_http2_streams, looks_like_http2};
-pub use kafka::{dissect_kafka_streams, kafka_api_name, kafka_error_name, looks_like_kafka, looks_like_kafka_packet};
+pub use http2::{
+    H2FlowAnalysis, H2FrameSummary, HTTP2_CLIENT_PREFACE, dissect_http2_streams, looks_like_http2,
+};
+pub use kafka::{
+    dissect_kafka_streams, kafka_api_name, kafka_error_name, looks_like_kafka,
+    looks_like_kafka_packet,
+};
 pub use l2_l4::{LowerLayers, TcpFlags, dissect_lower_layers};
 pub use l7::{
     DissectContext, DnsDissector, Http1Dissector, L7Meta, L7Output, ProtocolDissector,

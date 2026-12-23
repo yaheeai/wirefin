@@ -204,7 +204,12 @@ impl Default for McpLocalSettings {
 
 /// Returns `~/.config/wirefin/mcp.json` if a home directory can be resolved.
 pub fn default_mcp_settings_path() -> Option<PathBuf> {
-    Some(user_home_dir()?.join(".config").join("wirefin").join("mcp.json"))
+    Some(
+        user_home_dir()?
+            .join(".config")
+            .join("wirefin")
+            .join("mcp.json"),
+    )
 }
 
 pub fn load_mcp_settings() -> McpLocalSettings {
@@ -550,9 +555,9 @@ fn normalized_token(token: &Option<String>) -> Option<&str> {
 }
 
 fn shell_quote(s: &str) -> String {
-    if s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'[' | b']'))
-    {
+    if s.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':' | b'[' | b']')
+    }) {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -570,7 +575,10 @@ fn build_http_json_entry(kind: McpClientKind, opts: &McpInstallOptions) -> Value
     let mut obj = Map::new();
     match kind {
         McpClientKind::Antigravity => {
-            obj.insert("serverUrl".to_string(), Value::String(opts.http_url.clone()));
+            obj.insert(
+                "serverUrl".to_string(),
+                Value::String(opts.http_url.clone()),
+            );
         }
         _ => {
             obj.insert("type".to_string(), Value::String("http".to_string()));
@@ -823,8 +831,7 @@ fn strip_dsh_marked_blocks(content: &str, remove_stdio: bool, remove_http: bool)
 
 fn install_dsh_yaml(path: &Path, opts: &McpInstallOptions) -> Result<(), String> {
     let existing = if path.exists() {
-        fs::read_to_string(path)
-            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?
+        fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?
     } else {
         String::new()
     };
@@ -874,8 +881,7 @@ fn toml_escape(s: &str) -> String {
 
 fn install_codex_toml(path: &Path, opts: &McpInstallOptions) -> Result<(), String> {
     let existing = if path.exists() {
-        fs::read_to_string(path)
-            .map_err(|e| format!("failed to read '{}': {e}", path.display()))?
+        fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {e}", path.display()))?
     } else {
         String::new()
     };

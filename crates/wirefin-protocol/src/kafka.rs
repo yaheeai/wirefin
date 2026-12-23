@@ -5,7 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::{Map, Value, json};
 
 use crate::payload::{DecodedPayload, ReassembledStream};
-use crate::transaction::{ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview};
+use crate::transaction::{
+    ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,
+};
 
 const MAX_KAFKA_FRAME_SIZE: usize = 64 * 1024 * 1024;
 const KAFKA_PORTS: &[u16] = &[9092, 9093, 9094, 19092, 29092];
@@ -238,10 +240,7 @@ fn parse_request_header(buf: &[u8]) -> Option<KafkaRequestHeader> {
         if !is_printable_ascii(cid_bytes) {
             return None;
         }
-        (
-            Some(String::from_utf8_lossy(cid_bytes).into_owned()),
-            end,
-        )
+        (Some(String::from_utf8_lossy(cid_bytes).into_owned()), end)
     } else {
         return None;
     };
@@ -356,9 +355,7 @@ pub fn dissect_kafka_streams(
 
         let req_parsed = decode_request_body(api_key, api_version, req.header.flexible, req_body);
 
-        let resp_opt = resp_by_corr
-            .get_mut(&corr_id)
-            .and_then(VecDeque::pop_front);
+        let resp_opt = resp_by_corr.get_mut(&corr_id).and_then(VecDeque::pop_front);
 
         let (resp_side, status_text, severity, error_detail, resp_size, duration_ns) =
             if let Some(resp) = resp_opt {
@@ -385,7 +382,10 @@ pub fn dissect_kafka_streams(
 
                 let mut meta = vec![
                     ("Correlation ID".to_string(), corr_id.to_string()),
-                    ("Frame Size".to_string(), format!("{} B", resp.stream_end - resp.stream_start)),
+                    (
+                        "Frame Size".to_string(),
+                        format!("{} B", resp.stream_end - resp.stream_start),
+                    ),
                 ];
                 if let Some(code) = resp_parsed.error_code {
                     meta.push((
@@ -576,7 +576,10 @@ fn decode_request_body(
                             if let Some((rec_bytes, next_r)) = read_bytes(body, cur, flexible) {
                                 cur = next_r;
                                 if let Some(m) = p_obj.as_object_mut() {
-                                    m.insert("record_batch_bytes".to_string(), json!(rec_bytes.len()));
+                                    m.insert(
+                                        "record_batch_bytes".to_string(),
+                                        json!(rec_bytes.len()),
+                                    );
                                     let previews = extract_text_previews(rec_bytes, 3);
                                     if !previews.is_empty() {
                                         m.insert("message_preview".to_string(), json!(previews));
@@ -611,7 +614,9 @@ fn decode_request_body(
                 obj.insert("min_bytes".to_string(), json!(min_bytes));
                 cur += 4;
             }
-            if api_version >= 3 && let Some(max_bytes) = read_i32_be(body, cur) {
+            if api_version >= 3
+                && let Some(max_bytes) = read_i32_be(body, cur)
+            {
                 obj.insert("max_bytes".to_string(), json!(max_bytes));
                 cur += 4;
             }
@@ -736,7 +741,11 @@ fn decode_request_body(
             } else if let Some((gid, _)) = read_str(body, cur, flexible) {
                 if !gid.is_empty() {
                     target = Some(gid.clone());
-                    let field = if api_key == 10 { "coordinator_key" } else { "group_id" };
+                    let field = if api_key == 10 {
+                        "coordinator_key"
+                    } else {
+                        "group_id"
+                    };
                     obj.insert(field.to_string(), json!(gid));
                 }
             }
@@ -832,12 +841,16 @@ fn decode_response_body(
                                         break;
                                     }
                                     cur += 4;
-                                    if let Some((_, next_m)) = read_nullable_str(body, cur, flexible) {
+                                    if let Some((_, next_m)) =
+                                        read_nullable_str(body, cur, flexible)
+                                    {
                                         cur = next_m;
                                     } else {
                                         break;
                                     }
-                                    if flexible && let Some(next_tag) = skip_tagged_fields(body, cur) {
+                                    if flexible
+                                        && let Some(next_tag) = skip_tagged_fields(body, cur)
+                                    {
                                         cur = next_tag;
                                     }
                                 }
@@ -865,17 +878,23 @@ fn decode_response_body(
                 }
                 obj.insert("topics".to_string(), Value::Array(topics));
             }
-            if api_version >= 1 && let Some(throttle_ms) = read_i32_be(body, cur) {
+            if api_version >= 1
+                && let Some(throttle_ms) = read_i32_be(body, cur)
+            {
                 obj.insert("throttle_time_ms".to_string(), json!(throttle_ms));
             }
         }
         1 => {
             // Fetch response
-            if api_version >= 1 && let Some(throttle_ms) = read_i32_be(body, cur) {
+            if api_version >= 1
+                && let Some(throttle_ms) = read_i32_be(body, cur)
+            {
                 obj.insert("throttle_time_ms".to_string(), json!(throttle_ms));
                 cur += 4;
             }
-            if api_version >= 7 && let Some(code) = read_i16_be(body, cur) {
+            if api_version >= 7
+                && let Some(code) = read_i16_be(body, cur)
+            {
                 error_code = Some(code);
                 obj.insert("error_code".to_string(), json!(code));
                 obj.insert("error_name".to_string(), json!(kafka_error_name(code)));
@@ -925,7 +944,8 @@ fn decode_response_body(
                                 cur += 8; // log_start_offset
                             }
                             if api_version >= 4
-                                && let Some((aborted_cnt, next_a)) = read_array_len(body, cur, flexible)
+                                && let Some((aborted_cnt, next_a)) =
+                                    read_array_len(body, cur, flexible)
                             {
                                 cur = next_a;
                                 for _ in 0..aborted_cnt.min(64) {
@@ -933,7 +953,9 @@ fn decode_response_body(
                                         break;
                                     }
                                     cur += 16;
-                                    if flexible && let Some(next_tag) = skip_tagged_fields(body, cur) {
+                                    if flexible
+                                        && let Some(next_tag) = skip_tagged_fields(body, cur)
+                                    {
                                         cur = next_tag;
                                     }
                                 }
@@ -988,7 +1010,9 @@ fn decode_response_body(
         }
         3 => {
             // Metadata response
-            if api_version >= 3 && let Some(throttle_ms) = read_i32_be(body, cur) {
+            if api_version >= 3
+                && let Some(throttle_ms) = read_i32_be(body, cur)
+            {
                 obj.insert("throttle_time_ms".to_string(), json!(throttle_ms));
                 cur += 4;
             }
@@ -1029,7 +1053,9 @@ fn decode_response_body(
                 }
                 cur = next_c;
             }
-            if api_version >= 1 && let Some(controller_id) = read_i32_be(body, cur) {
+            if api_version >= 1
+                && let Some(controller_id) = read_i32_be(body, cur)
+            {
                 obj.insert("controller_id".to_string(), json!(controller_id));
                 cur += 4;
             }
@@ -1129,7 +1155,9 @@ fn decode_response_body(
         }
         10 | 11 | 12 | 13 | 14 => {
             // FindCoordinator, JoinGroup, Heartbeat, LeaveGroup, SyncGroup
-            if api_version >= 1 && let Some(throttle_ms) = read_i32_be(body, cur) {
+            if api_version >= 1
+                && let Some(throttle_ms) = read_i32_be(body, cur)
+            {
                 obj.insert("throttle_time_ms".to_string(), json!(throttle_ms));
                 cur += 4;
             }
@@ -1310,8 +1338,22 @@ fn format_uuid(b: &[u8]) -> String {
     }
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -1594,7 +1636,10 @@ mod tests {
         sr.extend_from_slice(b"SCRAM-SHA-256");
         inbound.extend_from_slice(&frame(&sr));
 
-        let txs = dissect_kafka_streams(&make_stream(outbound, 100, 1), &make_stream(inbound, 200, 2));
+        let txs = dissect_kafka_streams(
+            &make_stream(outbound, 100, 1),
+            &make_stream(inbound, 200, 2),
+        );
         assert_eq!(txs.len(), 2);
         assert_eq!(txs[0].operation, "Metadata");
         assert_eq!(txs[0].target, "users");
