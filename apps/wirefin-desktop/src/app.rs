@@ -42,7 +42,7 @@ use wirefin_core::{
     LayerLevel, LayerNode, LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder,
     StageId, TimeDisplayMode,
 };
-use wirefin_protocol::{DecodedPayload, HttpVersion};
+use wirefin_protocol::{DecodedPayload, TxSeverity};
 
 use crate::app_menus::{
     AppMenuState, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
@@ -3554,9 +3554,9 @@ impl WirefinApp {
             owned_deep = analyze_flow_deep(flow, tls_dec.as_ref());
             &owned_deep
         };
-        let tx_count = deep.transactions.len();
+        let tx_count = deep.protocol_txs.len();
         let has_decrypted = deep.is_decrypted_stream;
-        let default_scheme = if has_decrypted { "https" } else { "http" };
+        let _ = has_decrypted;
 
         const MAX_STREAM_CHUNKS: usize = 120;
         const MAX_STREAM_TEXT_CHARS: usize = 16_384;
@@ -3567,10 +3567,8 @@ impl WirefinApp {
 
         if json_mode {
             let mut all_tx_vals: Vec<serde_json::Value> = Vec::new();
-            for tx in &deep.transactions {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&tx.to_pretty_json()) {
-                    all_tx_vals.push(v);
-                }
+            for tx in &deep.protocol_txs {
+                all_tx_vals.push(tx.to_json_value());
             }
             copy_buf = serde_json::to_string_pretty(&all_tx_vals).unwrap_or_else(|_| "[]".into());
         } else {
@@ -3641,7 +3639,11 @@ impl WirefinApp {
             .map(|cipher| format!(" · 已解密 ({cipher})"))
             .unwrap_or_default();
         let tx_badge = if tx_count > 0 {
-            format!(" · {tx_count} 条 HTTP 事务")
+            let p_lbl = deep
+                .detected_protocol
+                .map(|p| p.label())
+                .unwrap_or("协议");
+            format!(" · {tx_count} 条 {p_lbl} 事务")
         } else {
             String::new()
         };
@@ -3671,7 +3673,7 @@ impl WirefinApp {
             .gap_2();
 
         if json_mode {
-            if deep.transactions.is_empty() {
+            if deep.protocol_txs.is_empty() {
                 body = body.child(
                     v_flex()
                         .py_8()
@@ -3685,23 +3687,32 @@ impl WirefinApp {
                         ),
                 );
             } else {
-                for (ti, tx) in deep.transactions.iter().enumerate() {
+                for (ti, tx) in deep.protocol_txs.iter().enumerate() {
                     let tx_json = tx.to_pretty_json();
                     let tx_json_copy = tx_json.clone();
-                    let tx_curl = tx.request.as_ref().and_then(|r| r.to_curl(default_scheme));
+                    let tx_curl = tx.curl.clone();
                     let dur_label = tx
                         .duration_ns
                         .map(format_duration_ns)
                         .unwrap_or_default();
                     let display_json = clip_string_chars(&tx_json, 24_000);
                     let fenced = format!("```json\n{display_json}\n```");
+                    let (p_fg, p_bg, p_bd) = match tx.severity {
+                        TxSeverity::Error => (pal.red, pal.red_bg, pal.red_bd),
+                        TxSeverity::Warn => (pal.amber, pal.amber_bg, pal.amber_bd),
+                        TxSeverity::Ok => (pal.blue, pal.blue_bg, pal.blue_bd),
+                    };
 
                     body = body.child(
                         v_flex()
                             .w_full()
                             .rounded(tokens::RADIUS_MD)
                             .border_1()
-                            .border_color(pal.border)
+                            .border_color(if tx.severity == TxSeverity::Error {
+                                pal.red_bd
+                            } else {
+                                pal.border
+                            })
                             .bg(pal.shell)
                             .overflow_hidden()
                             .child(
@@ -3723,10 +3734,10 @@ impl WirefinApp {
                                             .gap(tokens::SPACE_1_5)
                                             .items_center()
                                             .child(pill_badge(
-                                                tx.version.label(),
-                                                pal.blue,
-                                                pal.blue_bg,
-                                                pal.blue_bd,
+                                                tx.kind.label(),
+                                                p_fg,
+                                                p_bg,
+                                                p_bd,
                                             ))
                                             .child(
                                                 div()
@@ -3737,8 +3748,8 @@ impl WirefinApp {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(pal.fg)
                                                     .child(SharedString::from(format!(
-                                                        "#{} {}",
-                                                        ti + 1,
+                                                        "{} {}",
+                                                        tx.tag,
                                                         tx.title()
                                                     ))),
                                             )
@@ -6145,7 +6156,7 @@ impl WirefinApp {
         let total_ns = flow.duration_ns().max(1);
         let service_name = flow.service_name.clone();
         let deep = self.current_flow_deep();
-        let tx_count = deep.map(|d| d.transactions.len()).unwrap_or(0);
+        let tx_count = deep.map(|d| d.protocol_txs.len()).unwrap_or(0);
         let active_tf_mode: &'static str = if self.timeflow_view_mode == "transactions" && tx_count > 0
         {
             "transactions"
@@ -6236,45 +6247,21 @@ impl WirefinApp {
         if active_tf_mode == "transactions" {
             if let Some(d) = deep {
                 let max_tx_dur_ms = d
-                    .transactions
+                    .protocol_txs
                     .iter()
                     .filter_map(|tx| tx.duration_ns)
                     .max()
                     .map(|ns| (ns as f64 / 1_000_000.0).max(10.0))
                     .unwrap_or(10.0);
 
-                for tx in &d.transactions {
+                for tx in &d.protocol_txs {
                     let tx_idx = tx.index;
                     let is_tx_sel = self.selected_tx_index == Some(tx_idx)
-                        || selected_pkt_id.is_some_and(|pid| {
-                            tx.request
-                                .as_ref()
-                                .is_some_and(|r| r.packet_ids.contains(&pid))
-                                || tx
-                                    .response
-                                    .as_ref()
-                                    .is_some_and(|r| r.packet_ids.contains(&pid))
-                        });
-                    let tx_id_label = match tx.version {
-                        HttpVersion::Http2 { stream_id } => format!("S{stream_id}"),
-                        _ => format!("#{}", tx_idx + 1),
-                    };
-                    let method = tx
-                        .request
-                        .as_ref()
-                        .and_then(|r| r.method.as_deref())
-                        .unwrap_or("HTTP");
-                    let path = tx
-                        .request
-                        .as_ref()
-                        .and_then(|r| r.path.as_deref())
-                        .unwrap_or("/");
-                    let status = tx.response.as_ref().and_then(|r| r.status);
-                    let resp_size = tx
-                        .response
-                        .as_ref()
-                        .map(|r| r.decoded_body_bytes.len().max(r.raw_body_len))
-                        .unwrap_or(0);
+                        || selected_pkt_id.is_some_and(|pid| tx.contains_packet(pid));
+                    let tx_id_label = tx.tag.clone();
+                    let op = tx.operation.as_str();
+                    let target_txt = tx.target.clone();
+                    let resp_size = tx.response_size;
                     let dur_ns = tx.duration_ns.unwrap_or(0);
                     let dur_ms = dur_ns as f64 / 1_000_000.0;
                     let dur_text = if tx.duration_ns.is_some() {
@@ -6282,24 +6269,36 @@ impl WirefinApp {
                     } else {
                         "—".to_string()
                     };
-                    let (m_fg, m_bg, m_bd) = match method {
-                        "POST" => (pal.green, pal.green_bg, pal.green_bd),
-                        "PUT" | "PATCH" => (pal.amber, pal.amber_bg, pal.amber_bd),
-                        "DELETE" => (err_color, pal.red_bg, pal.red_bd),
+                    let (m_fg, m_bg, m_bd) = match op {
+                        "POST" | "INSERT" | "Produce" | "SET" | "HSET" | "CONNECT" => {
+                            (pal.green, pal.green_bg, pal.green_bd)
+                        }
+                        "PUT" | "PATCH" | "UPDATE" | "ALTER" | "PING" | "PONG" | "Handshake" => {
+                            (pal.amber, pal.amber_bg, pal.amber_bd)
+                        }
+                        "DELETE" | "DROP" | "CLOSE" | "ABORT" | "DEL" => {
+                            (err_color, pal.red_bg, pal.red_bd)
+                        }
+                        "gRPC" | "TEXT" | "BINARY" => {
+                            (pal.violet, pal.violet_bg, pal.violet_bd)
+                        }
                         _ => (pal.blue, pal.blue_bg, pal.blue_bd),
                     };
-                    let (st_label, st_fg, st_bg, st_bd) = match status {
-                        Some(c) if c >= 500 => {
-                            (c.to_string(), err_color, pal.red_bg, pal.red_bd)
+                    let st_label = if tx.status_text.is_empty() {
+                        "—".to_string()
+                    } else {
+                        tx.status_text.clone()
+                    };
+                    let (st_fg, st_bg, st_bd) = match tx.severity {
+                        TxSeverity::Error => (err_color, pal.red_bg, pal.red_bd),
+                        TxSeverity::Warn => (warn_color, pal.amber_bg, pal.amber_bd),
+                        TxSeverity::Ok => {
+                            if st_label == "…" || st_label == "—" {
+                                (muted, pal.surface, border)
+                            } else {
+                                (in_color, pal.green_bg, pal.green_bd)
+                            }
                         }
-                        Some(c) if c >= 400 => {
-                            (c.to_string(), warn_color, pal.amber_bg, pal.amber_bd)
-                        }
-                        Some(c) if c >= 300 => {
-                            (c.to_string(), pal.blue, pal.blue_bg, pal.blue_bd)
-                        }
-                        Some(c) => (c.to_string(), in_color, pal.green_bg, pal.green_bd),
-                        None => ("…".to_string(), muted, pal.surface, border),
                     };
                     let bar_track_w: f32 = 58.0;
                     let bar_ratio = if dur_ns == 0 {
@@ -6313,27 +6312,21 @@ impl WirefinApp {
                     } else {
                         (bar_ratio * bar_track_w).max(5.0)
                     };
-                    let bar_col = match (status, classify_latency(dur_ns)) {
-                        (Some(c), _) if c >= 500 => err_color,
-                        (_, LatencyLevel::Severe) => err_color,
-                        (Some(c), _) if c >= 400 => warn_color,
-                        (_, LatencyLevel::Elevated) => warn_color,
+                    let bar_col = match (tx.severity, classify_latency(dur_ns)) {
+                        (TxSeverity::Error, _) | (_, LatencyLevel::Severe) => err_color,
+                        (TxSeverity::Warn, _) | (_, LatencyLevel::Elevated) => warn_color,
                         _ => pal.blue,
                     };
                     let target_pkt = tx
                         .response
                         .as_ref()
                         .and_then(|r| r.packet_ids.first().copied())
-                        .or_else(|| {
-                            tx.request
-                                .as_ref()
-                                .and_then(|r| r.packet_ids.first().copied())
-                        });
+                        .or_else(|| tx.first_packet());
                     let row_bg = if is_tx_sel {
                         active_bg
-                    } else if status.is_some_and(|c| c >= 500) {
+                    } else if tx.severity == TxSeverity::Error {
                         pal.red_bg
-                    } else if status.is_some_and(|c| c >= 400) {
+                    } else if tx.severity == TxSeverity::Warn {
                         pal.amber_bg
                     } else {
                         bg
@@ -6367,8 +6360,9 @@ impl WirefinApp {
                             }))
                             .child(
                                 div()
-                                    .w(px(36.))
+                                    .w(px(46.))
                                     .flex_shrink_0()
+                                    .truncate()
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
                                     .text_color(muted)
@@ -6376,9 +6370,9 @@ impl WirefinApp {
                             )
                             .child(
                                 div()
-                                    .w(px(52.))
+                                    .w(px(64.))
                                     .flex_shrink_0()
-                                    .child(pill_badge(method, m_fg, m_bg, m_bd)),
+                                    .child(pill_badge(op.to_string(), m_fg, m_bg, m_bd)),
                             )
                             .child(
                                 div()
@@ -6388,11 +6382,11 @@ impl WirefinApp {
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
                                     .text_color(pal.fg)
-                                    .child(SharedString::from(path.to_string())),
+                                    .child(SharedString::from(target_txt)),
                             )
                             .child(
                                 div()
-                                    .w(px(54.))
+                                    .w(px(74.))
                                     .flex_shrink_0()
                                     .flex()
                                     .justify_center()
@@ -7466,12 +7460,12 @@ impl WirefinApp {
                     .text_size(tokens::FONT_CAPTION)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(div().w(px(36.)).flex_shrink_0().truncate().child(self.t("timeflow.col.tx")))
-                    .child(div().w(px(52.)).flex_shrink_0().truncate().child(self.t("timeflow.col.method")))
+                    .child(div().w(px(46.)).flex_shrink_0().truncate().child(self.t("timeflow.col.tx")))
+                    .child(div().w(px(64.)).flex_shrink_0().truncate().child(self.t("timeflow.col.method")))
                     .child(div().flex_1().min_w_0().truncate().child(self.t("timeflow.col.path")))
                     .child(
                         div()
-                            .w(px(54.))
+                            .w(px(74.))
                             .flex_shrink_0()
                             .flex()
                             .justify_center()
@@ -8991,9 +8985,12 @@ impl WirefinApp {
             None => None,
         };
         let jump_side_pkt = viewed_side_first_pkt.filter(|&target| target != pkt_id);
-        let resp_side_label = match inspect.tx_status {
-            Some(code) => format!("{} · {code}", self.t("packet.side.response")),
-            None => self.t("packet.side.response").to_string(),
+        let resp_side_label = match inspect.tx_status_label.as_deref() {
+            Some(lbl) => format!("{} · {lbl}", self.t("packet.side.response")),
+            None => match inspect.tx_status {
+                Some(code) => format!("{} · {code}", self.t("packet.side.response")),
+                None => self.t("packet.side.response").to_string(),
+            },
         };
         let tx_pair_bar = if show_tx_pair_bar {
             Some(
@@ -9316,7 +9313,7 @@ impl WirefinApp {
                 }
                 DecodedPayload::Text { subtype, text } => {
                     let lang = match subtype.as_str() {
-                        "xml" | "html" | "javascript" | "css" | "yaml" => subtype.as_str(),
+                        "sql" | "xml" | "html" | "javascript" | "css" | "yaml" => subtype.as_str(),
                         _ => "text",
                     };
                     let fenced = format!("```{lang}\n{}\n```", clip_string_chars(text, 16_000));

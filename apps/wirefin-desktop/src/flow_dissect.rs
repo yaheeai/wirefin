@@ -9,9 +9,9 @@ use wirefin_core::{
     FlowId, LayerLevel, LayerNode, PacketId, StageKind,
 };
 use wirefin_protocol::{
-    DecodedPayload, H2FrameSummary, HttpMessage, HttpTransaction, HttpVersion, ReassembledStream,
-    StreamSegment, decode_payload, dissect_http1_streams, dissect_http2_streams,
-    extract_tcp_segment_info, looks_like_http1, looks_like_http2, reassemble_tcp_flow,
+    DecodedPayload, H2FrameSummary, HttpMessage, HttpTransaction, ProtocolKind,
+    ProtocolMessageSide, ProtocolTransaction, ReassembledStream, StreamSegment, TxSeverity,
+    decode_payload, dissect_protocol_streams, extract_tcp_segment_info, reassemble_tcp_flow,
 };
 
 use crate::tls_decrypt::TlsDecryptResult;
@@ -63,6 +63,8 @@ pub struct PacketPayloadInspect {
     pub has_response: bool,
     /// HTTP status code of the owning transaction's response, if present.
     pub tx_status: Option<u16>,
+    /// Protocol-agnostic status/outcome label (e.g. `"200"`, `"0 OK"`, `"13 INTERNAL"`, `"ERR 1062"`, `"ORA-00942"`).
+    pub tx_status_label: Option<String>,
     /// Total duration of the owning transaction in nanoseconds, if known.
     pub tx_duration_ns: Option<u64>,
     /// First packet ID of the Request side (for jumping in timeline).
@@ -76,8 +78,12 @@ pub struct PacketPayloadInspect {
 pub struct FlowDeepAnalysis {
     pub decrypted_cipher: Option<&'static str>,
     pub is_decrypted_stream: bool,
+    pub detected_protocol: Option<ProtocolKind>,
     pub outbound_stream: ReassembledStream,
     pub inbound_stream: ReassembledStream,
+    /// Unified decoded transactions across HTTP/1.1, HTTP/2, gRPC, WebSocket, Redis, MySQL, PostgreSQL, Kafka, and Oracle.
+    pub protocol_txs: Vec<ProtocolTransaction>,
+    /// Native HTTP/1.1 & HTTP/2 transactions (preserved for HTTP-specific layer & test compatibility).
     pub transactions: Vec<HttpTransaction>,
     pub h2_frames: Vec<H2FrameSummary>,
     pub decrypted_by_packet: HashMap<PacketId, Vec<u8>>,
@@ -101,9 +107,29 @@ impl FlowDeepAnalysis {
         None
     }
 
-    /// Returns the semantic role of `pid` inside its HTTP transaction (head vs body continuation).
+    /// Finds the unified [`ProtocolTransaction`] and directional side (`is_request`) matching `pid`.
+    pub fn protocol_side_for_packet(
+        &self,
+        pid: PacketId,
+    ) -> Option<(&ProtocolTransaction, &ProtocolMessageSide, bool)> {
+        for tx in &self.protocol_txs {
+            if let Some(ref req) = tx.request
+                && req.packet_ids.contains(&pid)
+            {
+                return Some((tx, req, true));
+            }
+            if let Some(ref resp) = tx.response
+                && resp.packet_ids.contains(&pid)
+            {
+                return Some((tx, resp, false));
+            }
+        }
+        None
+    }
+
+    /// Returns the semantic role of `pid` inside its L7 transaction (head vs body continuation).
     pub fn packet_tx_role(&self, pid: PacketId) -> Option<PacketTxRole> {
-        for tx in &self.transactions {
+        for tx in &self.protocol_txs {
             if let Some(ref req) = tx.request
                 && let Some(pos) = req.packet_ids.iter().position(|&id| id == pid)
             {
@@ -128,19 +154,19 @@ impl FlowDeepAnalysis {
 
     /// Returns the reassembled or decrypted bytes relevant to `pid` for the Hex multi-source tabs.
     pub fn reassembled_bytes_for_packet(&self, pkt: &DecodedPacket) -> Option<(&[u8], String)> {
-        if let Some((_tx, msg)) = self.message_for_packet(pkt.id) {
-            let stream = if msg.is_request {
+        if let Some((_tx, side, is_req)) = self.protocol_side_for_packet(pkt.id) {
+            let stream = if is_req {
                 &self.outbound_stream
             } else {
                 &self.inbound_stream
             };
-            let (s, e) = msg.stream_range;
+            let (s, e) = side.stream_range;
             if e > s && e <= stream.bytes.len() {
                 let label = format!(
                     "{} ({} B · {} 段)",
-                    msg.summary_line(),
+                    side.summary,
                     e - s,
-                    msg.packet_ids.len()
+                    side.packet_ids.len()
                 );
                 return Some((&stream.bytes[s..e], label));
             }
@@ -183,8 +209,11 @@ impl FlowDeepAnalysis {
 
         // 1. If decrypted or multi-segment HTTP/1.1 or HTTP/2 message involves this packet:
         if let Some((_tx, msg)) = self.message_for_packet(pid) {
-            let is_multi_or_decrypted =
-                self.is_decrypted_stream || matches!(msg.version, HttpVersion::Http2 { .. }) || msg.packet_ids.len() > 1 || msg.was_chunked || msg.content_encoding.is_some();
+            let is_multi_or_decrypted = self.is_decrypted_stream
+                || matches!(msg.version, wirefin_protocol::HttpVersion::Http2 { .. })
+                || msg.packet_ids.len() > 1
+                || msg.was_chunked
+                || msg.content_encoding.is_some();
             if is_multi_or_decrypted {
                 let role = if msg.is_request { "Request" } else { "Response" };
                 let title = if self.is_decrypted_stream {
@@ -314,60 +343,109 @@ impl FlowDeepAnalysis {
             });
         }
 
+        // 3. Synthetic L7 layer for non-HTTP protocols (gRPC, WebSocket, Redis, MySQL, PG, Kafka, Oracle)
+        if let Some((tx, side, _is_req)) = self.protocol_side_for_packet(pid)
+            && !matches!(tx.kind, ProtocolKind::Http1 | ProtocolKind::Http2)
+        {
+            let (s, e) = side.stream_range;
+            let range = ByteRange::new(s, e);
+            let mut fields = vec![
+                FieldSpan {
+                    name: "Operation".to_string(),
+                    value: format!("{} {}", tx.operation, tx.target),
+                    byte_range: range,
+                    source,
+                },
+                FieldSpan {
+                    name: "Status".to_string(),
+                    value: tx.status_text.clone(),
+                    byte_range: range,
+                    source,
+                },
+            ];
+            if let Some(ref err) = tx.error_detail {
+                fields.push(FieldSpan {
+                    name: "Error".to_string(),
+                    value: err.clone(),
+                    byte_range: range,
+                    source,
+                });
+            }
+            for (k, v) in side.metadata.iter().take(12) {
+                fields.push(FieldSpan {
+                    name: k.clone(),
+                    value: v.clone(),
+                    byte_range: range,
+                    source,
+                });
+            }
+            let title = if self.is_decrypted_stream {
+                format!("{} {} (已解密)", tx.kind.label(), side.label)
+            } else {
+                format!("{} {}", tx.kind.label(), side.label)
+            };
+            layers.push(LayerNode {
+                level: LayerLevel::L7,
+                title,
+                byte_range: range,
+                source,
+                fields,
+            });
+        }
+
         layers
     }
 
-    /// Builds a [`PacketPayloadInspect`] for a specific HTTP transaction side (Request or Response).
-    fn inspect_http_message(&self, tx: &HttpTransaction, msg: &HttpMessage) -> PacketPayloadInspect {
+    /// Builds a [`PacketPayloadInspect`] from a unified [`ProtocolTransaction`] & directional side.
+    fn inspect_protocol_side(
+        &self,
+        tx: &ProtocolTransaction,
+        side: &ProtocolMessageSide,
+        is_req: bool,
+    ) -> PacketPayloadInspect {
         let mut badges = Vec::new();
         if let Some(cipher) = self.decrypted_cipher {
             badges.push(format!("已解密 · {cipher}"));
         }
-        badges.push(msg.version.label());
-        if msg.was_chunked {
-            badges.push("chunked".to_string());
+        badges.push(tx.kind.label().to_string());
+        for b in &tx.badges {
+            if !badges.iter().any(|x| x == b) {
+                badges.push(b.clone());
+            }
         }
-        if let Some(ref enc) = msg.content_encoding {
-            badges.push(format!(
-                "{enc} {} → {}",
-                format_byte_size(msg.raw_body_len),
-                format_byte_size(msg.decoded_body_bytes.len())
-            ));
+        if side.payload != DecodedPayload::Empty {
+            let kl = side.payload.kind_label().to_string();
+            if !badges.iter().any(|x| x == &kl) {
+                badges.push(kl);
+            }
         }
-        if msg.payload != DecodedPayload::Empty {
-            badges.push(msg.payload.kind_label().to_string());
+        if tx.severity == TxSeverity::Error && !tx.status_text.is_empty() {
+            let err_b = tx.status_text.clone();
+            if !badges.iter().any(|x| x == &err_b) {
+                badges.push(err_b);
+            }
         }
 
-        let raw_text = if !msg.decoded_body_bytes.is_empty() {
-            Some(String::from_utf8_lossy(&msg.decoded_body_bytes).into_owned())
-        } else {
-            None
-        };
-        let default_scheme = if self.is_decrypted_stream { "https" } else { "http" };
-        let curl = tx
-            .request
-            .as_ref()
-            .and_then(|r| r.to_curl(default_scheme));
+        let tx_status_u16 = tx.status_text.parse::<u16>().ok();
+        let tx_status_label = (!tx.status_text.is_empty() && tx.status_text != "…")
+            .then(|| tx.status_text.clone());
 
         PacketPayloadInspect {
-            title: format!(
-                "{} · {}",
-                if msg.is_request { "Request" } else { "Response" },
-                msg.summary_line()
-            ),
+            title: format!("{} · {}", side.label, side.summary),
             badges,
-            headers: msg.headers.clone(),
-            query_params: msg.query_params.clone(),
-            payload: msg.payload.clone(),
-            raw_text,
+            headers: side.metadata.clone(),
+            query_params: side.query_params.clone(),
+            payload: side.payload.clone(),
+            raw_text: side.raw_text.clone(),
             transaction_json: Some(tx.to_pretty_json()),
-            note: msg.decompression_error.clone(),
-            curl,
+            note: side.note.clone().or_else(|| tx.error_detail.clone()),
+            curl: tx.curl.clone(),
             tx_index: Some(tx.index),
-            is_request_side: Some(msg.is_request),
+            is_request_side: Some(is_req),
             has_request: tx.request.is_some(),
             has_response: tx.response.is_some(),
-            tx_status: tx.response.as_ref().and_then(|r| r.status),
+            tx_status: tx_status_u16,
+            tx_status_label,
             tx_duration_ns: tx.duration_ns,
             req_first_pkt: tx.request.as_ref().and_then(|r| r.packet_ids.first().copied()),
             resp_first_pkt: tx.response.as_ref().and_then(|r| r.packet_ids.first().copied()),
@@ -380,13 +458,25 @@ impl FlowDeepAnalysis {
         tx_index: usize,
         side_override: Option<bool>,
     ) -> Option<PacketPayloadInspect> {
-        let tx = self.transactions.get(tx_index)?;
-        let msg = match side_override {
-            Some(true) => tx.request.as_ref().or(tx.response.as_ref())?,
-            Some(false) => tx.response.as_ref().or(tx.request.as_ref())?,
-            None => tx.response.as_ref().or(tx.request.as_ref())?,
+        let tx = self.protocol_txs.get(tx_index)?;
+        let (side, is_req) = match side_override {
+            Some(true) => tx
+                .request
+                .as_ref()
+                .map(|s| (s, true))
+                .or_else(|| tx.response.as_ref().map(|s| (s, false)))?,
+            Some(false) => tx
+                .response
+                .as_ref()
+                .map(|s| (s, false))
+                .or_else(|| tx.request.as_ref().map(|s| (s, true)))?,
+            None => tx
+                .response
+                .as_ref()
+                .map(|s| (s, false))
+                .or_else(|| tx.request.as_ref().map(|s| (s, true)))?,
         };
-        Some(self.inspect_http_message(tx, msg))
+        Some(self.inspect_protocol_side(tx, side, is_req))
     }
 
     /// Builds the structured [`PacketPayloadInspect`] card data for the selected packet,
@@ -396,13 +486,21 @@ impl FlowDeepAnalysis {
         pkt: &DecodedPacket,
         side_override: Option<bool>,
     ) -> Option<PacketPayloadInspect> {
-        if let Some((tx, default_msg)) = self.message_for_packet(pkt.id) {
-            let chosen = match side_override {
-                Some(true) => tx.request.as_ref().unwrap_or(default_msg),
-                Some(false) => tx.response.as_ref().unwrap_or(default_msg),
-                None => default_msg,
+        if let Some((tx, default_side, default_is_req)) = self.protocol_side_for_packet(pkt.id) {
+            let (chosen, is_req) = match side_override {
+                Some(true) => tx
+                    .request
+                    .as_ref()
+                    .map(|s| (s, true))
+                    .unwrap_or((default_side, default_is_req)),
+                Some(false) => tx
+                    .response
+                    .as_ref()
+                    .map(|s| (s, false))
+                    .unwrap_or((default_side, default_is_req)),
+                None => (default_side, default_is_req),
             };
-            return Some(self.inspect_http_message(tx, chosen));
+            return Some(self.inspect_protocol_side(tx, chosen, is_req));
         }
 
         // Non-HTTP decrypted TLS/TLCP payload (e.g. raw JSON/text/binary over TLS)
@@ -431,6 +529,7 @@ impl FlowDeepAnalysis {
                 has_request: false,
                 has_response: false,
                 tx_status: None,
+                tx_status_label: None,
                 tx_duration_ns: None,
                 req_first_pkt: None,
                 resp_first_pkt: None,
@@ -467,6 +566,7 @@ impl FlowDeepAnalysis {
             has_request: false,
             has_response: false,
             tx_status: None,
+            tx_status_label: None,
             tx_duration_ns: None,
             req_first_pkt: None,
             resp_first_pkt: None,
@@ -478,19 +578,22 @@ impl FlowDeepAnalysis {
         self.packet_payload_for_side(pkt, None)
     }
 
-    /// Formats a compact, redacted HTTP/payload summary for the AI troubleshooting assistant.
+    /// Formats a compact, redacted protocol transaction summary for the AI troubleshooting assistant.
     pub fn ai_transactions_digest(&self, redactor: &SecretRedactor, max_txs: usize) -> String {
-        if self.transactions.is_empty() {
+        if self.protocol_txs.is_empty() {
             return String::new();
         }
         let mut out = String::new();
-        for tx in self.transactions.iter().take(max_txs) {
+        for tx in self.protocol_txs.iter().take(max_txs) {
             out.push_str(&format!(
-                "  [{} #{}: {}]\n",
-                tx.version.label(),
-                tx.index + 1,
+                "  [{} {}: {}]\n",
+                tx.kind.label(),
+                tx.tag,
                 redactor.redact_text(&tx.title())
             ));
+            if let Some(ref err) = tx.error_detail {
+                out.push_str(&format!("    error: {}\n", redactor.redact_text(err)));
+            }
             if let Some(ref req) = tx.request {
                 if let Some(body) = req.payload.formatted_text() {
                     let clipped = clip_chars(&redactor.redact_text(&body), 600);
@@ -508,8 +611,8 @@ impl FlowDeepAnalysis {
     }
 }
 
-/// Runs TCP stream reassembly + TLS/TLCP recursive L7 dissection (`HTTP/2` / `HTTP/1.1` / payload)
-/// for the given `flow` and optional `tls_decrypted` result.
+/// Runs TCP stream reassembly + TLS/TLCP recursive L7 dissection across HTTP/1.1, HTTP/2, gRPC,
+/// WebSocket, Redis, MySQL, PostgreSQL, Kafka, and Oracle for the given `flow`.
 pub fn analyze_flow_deep(
     flow: &FlowChain,
     tls_decrypted: Option<&TlsDecryptResult>,
@@ -556,56 +659,36 @@ pub fn analyze_flow_deep(
             }
         }
 
-        let (transactions, h2_frames) =
-            dissect_http_pair(&outbound, &inbound, "https", alpn_h2);
+        let dissected = dissect_protocol_streams(&outbound, &inbound, "https", alpn_h2);
 
         return FlowDeepAnalysis {
             decrypted_cipher: Some(dec.cipher_name),
             is_decrypted_stream: true,
+            detected_protocol: dissected.detected_protocol,
             outbound_stream: outbound,
             inbound_stream: inbound,
-            transactions,
-            h2_frames,
+            protocol_txs: dissected.transactions,
+            transactions: dissected.http_transactions,
+            h2_frames: dissected.h2_frames,
             decrypted_by_packet: dec.by_packet.clone(),
         };
     }
 
-    // Cleartext TCP stream reassembly + HTTP/2 (h2c) / HTTP/1.1 dissection
+    // Cleartext TCP stream reassembly + multi-protocol L7 dissection
     let tcp_streams = reassemble_tcp_flow(flow);
-    let (transactions, h2_frames) =
-        dissect_http_pair(&tcp_streams.outbound, &tcp_streams.inbound, "http", false);
+    let dissected = dissect_protocol_streams(&tcp_streams.outbound, &tcp_streams.inbound, "http", false);
 
     FlowDeepAnalysis {
         decrypted_cipher: None,
         is_decrypted_stream: false,
+        detected_protocol: dissected.detected_protocol,
         outbound_stream: tcp_streams.outbound,
         inbound_stream: tcp_streams.inbound,
-        transactions,
-        h2_frames,
+        protocol_txs: dissected.transactions,
+        transactions: dissected.http_transactions,
+        h2_frames: dissected.h2_frames,
         decrypted_by_packet: HashMap::new(),
     }
-}
-
-fn dissect_http_pair(
-    outbound: &ReassembledStream,
-    inbound: &ReassembledStream,
-    default_scheme: &str,
-    hint_h2: bool,
-) -> (Vec<HttpTransaction>, Vec<H2FrameSummary>) {
-    if looks_like_http2(&outbound.bytes)
-        || looks_like_http2(&inbound.bytes)
-        || (hint_h2 && !looks_like_http1(&outbound.bytes) && !looks_like_http1(&inbound.bytes))
-    {
-        let h2 = dissect_http2_streams(outbound, inbound, default_scheme);
-        if !h2.transactions.is_empty() || !h2.frames.is_empty() {
-            return (h2.transactions, h2.frames);
-        }
-    }
-    if looks_like_http1(&outbound.bytes) || looks_like_http1(&inbound.bytes) {
-        let txs = dissect_http1_streams(outbound, inbound, default_scheme);
-        return (txs, Vec::new());
-    }
-    (Vec::new(), Vec::new())
 }
 
 fn packet_mentions_h2_alpn(pkt: &DecodedPacket) -> bool {
@@ -1071,7 +1154,7 @@ mod tests {
         assert_eq!(deep.transactions.len(), 1);
         assert_eq!(
             deep.transactions[0].version,
-            HttpVersion::Http2 { stream_id: 1 }
+            wirefin_protocol::HttpVersion::Http2 { stream_id: 1 }
         );
         let extra = deep.extra_layers_for_packet(PacketId(2));
         assert!(extra.iter().any(|l| l.title.contains("HTTP/2")));
@@ -1143,5 +1226,54 @@ mod tests {
         assert!(!from_client);
         assert_eq!(src.port, 443);
         assert_eq!(dst.port, 54321);
+    }
+
+    #[test]
+    fn dissects_redis_and_oracle_flows_through_unified_deep_pipeline() {
+        // 1. Redis GET returning JSON payload
+        let req = b"*2\r\n$3\r\nGET\r\n$7\r\nuser:42\r\n";
+        let resp = b"$22\r\n{\"id\":42,\"role\":\"ops\"}\r\n";
+        let redis_flow = wrap_flow(
+            AppProto::Redis,
+            vec![
+                make_flow_packet(1, Direction::Outbound, 100, 54321, 6379, req),
+                make_flow_packet(2, Direction::Inbound, 200, 6379, 54321, resp),
+            ],
+        );
+        let deep = analyze_flow_deep(&redis_flow, None);
+        assert_eq!(deep.detected_protocol, Some(ProtocolKind::Redis));
+        assert_eq!(deep.protocol_txs.len(), 1);
+        assert_eq!(deep.protocol_txs[0].operation, "GET");
+        let inspect = deep
+            .packet_payload_for(&redis_flow.stages[0].packets[1])
+            .expect("redis json reply");
+        assert!(matches!(inspect.payload, DecodedPayload::Json { .. }));
+        assert!(deep.extra_layers_for_packet(PacketId(1)).iter().any(|l| l.title.contains("Redis")));
+
+        // 2. Oracle TNS CONNECT -> ACCEPT
+        let desc = b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=ORCLPDB1)))";
+        let mut conn = vec![0u8; 58];
+        let total_len = (58 + desc.len()) as u16;
+        conn[0..2].copy_from_slice(&total_len.to_be_bytes());
+        conn[4] = 1; // CONNECT
+        conn[24..26].copy_from_slice(&(desc.len() as u16).to_be_bytes());
+        conn[26..28].copy_from_slice(&58u16.to_be_bytes());
+        conn.extend_from_slice(desc);
+        let mut accept = vec![0u8; 32];
+        accept[0..2].copy_from_slice(&32u16.to_be_bytes());
+        accept[4] = 2; // ACCEPT
+        accept[8..10].copy_from_slice(&315u16.to_be_bytes());
+
+        let oracle_flow = wrap_flow(
+            AppProto::Oracle,
+            vec![
+                make_flow_packet(10, Direction::Outbound, 1000, 54321, 1521, &conn),
+                make_flow_packet(11, Direction::Inbound, 2000, 1521, 54321, &accept),
+            ],
+        );
+        let ora_deep = analyze_flow_deep(&oracle_flow, None);
+        assert_eq!(ora_deep.detected_protocol, Some(ProtocolKind::Oracle));
+        assert_eq!(ora_deep.protocol_txs.len(), 1);
+        assert!(ora_deep.protocol_txs[0].target.contains("ORCLPDB1"));
     }
 }

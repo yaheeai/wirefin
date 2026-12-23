@@ -55,12 +55,17 @@ pub trait ProtocolDissector {
     fn dissect(&self, ctx: &DissectContext<'_>) -> Option<L7Output>;
 }
 
-/// Runs built-in L7 dissectors in deterministic order (`DNS -> TLS -> HTTP/1.1`).
+/// Runs built-in L7 dissectors in deterministic order (`DNS -> TLS -> HTTP/1.1 -> Enterprise TCP L7`).
 pub fn dissect_builtin_l7(ctx: &DissectContext<'_>) -> Option<L7Output> {
     if ctx.payload_range.is_empty() {
         return None;
     }
-    let dissectors: [&dyn ProtocolDissector; 3] = [&DnsDissector, &TlsDissector, &Http1Dissector];
+    let dissectors: [&dyn ProtocolDissector; 4] = [
+        &DnsDissector,
+        &TlsDissector,
+        &Http1Dissector,
+        &EnterpriseTcpL7Dissector,
+    ];
     for dissector in dissectors {
         if let Some(out) = dissector.dissect(ctx) {
             return Some(out);
@@ -774,8 +779,18 @@ impl ProtocolDissector for Http1Dissector {
             full_preview
         };
 
+        let is_ws_upgrade = meta.http_status == Some(101)
+            || headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("upgrade") && v.to_ascii_lowercase().contains("websocket")
+            });
+        let proto = if is_ws_upgrade {
+            AppProto::WebSocket
+        } else {
+            AppProto::Http1
+        };
+
         Some(L7Output {
-            proto: AppProto::Http1,
+            proto,
             summary,
             layer: LayerNode {
                 level: LayerLevel::L7,
@@ -789,6 +804,285 @@ impl ProtocolDissector for Http1Dissector {
             meta,
         })
     }
+}
+
+// ---------- Enterprise TCP L7 (MySQL / PostgreSQL / Redis / Oracle TNS / Kafka / HTTP/2-gRPC) ----------
+
+pub struct EnterpriseTcpL7Dissector;
+
+impl ProtocolDissector for EnterpriseTcpL7Dissector {
+    fn name(&self) -> &'static str {
+        "enterprise_tcp_l7"
+    }
+
+    fn dissect(&self, ctx: &DissectContext<'_>) -> Option<L7Output> {
+        if ctx.transport != TransportProto::Tcp {
+            return None;
+        }
+        let payload = ctx.payload();
+        if payload.len() < 4 {
+            return None;
+        }
+
+        // 1. Cleartext HTTP/2 / gRPC (h2c)
+        if crate::http2::looks_like_http2(payload) {
+            let is_grpc = payload
+                .windows(16)
+                .any(|w| w.eq_ignore_ascii_case(b"application/grpc"))
+                || matches!(ctx.src_port, 50051 | 9090)
+                || matches!(ctx.dst_port, 50051 | 9090);
+            let proto = if is_grpc {
+                AppProto::Grpc
+            } else {
+                AppProto::Http1
+            };
+            let title = if is_grpc { "gRPC / HTTP/2" } else { "HTTP/2" };
+            let summary = if payload.starts_with(crate::http2::HTTP2_CLIENT_PREFACE) {
+                format!("{title} Connection Preface ({}B)", payload.len())
+            } else {
+                format!("{title} Frame ({}B)", payload.len())
+            };
+            return Some(L7Output {
+                proto,
+                summary: summary.clone(),
+                layer: LayerNode {
+                    level: LayerLevel::L7,
+                    title: title.to_string(),
+                    byte_range: ctx.payload_range,
+                    source: ByteSource::Frame,
+                    fields: vec![FieldSpan {
+                        name: "Summary".to_string(),
+                        value: summary,
+                        byte_range: ctx.payload_range,
+                        source: ByteSource::Frame,
+                    }],
+                },
+                payload_preview: None,
+                curl: None,
+                meta: L7Meta::default(),
+            });
+        }
+
+        // 2. MySQL
+        if crate::mysql::looks_like_mysql_packet(payload, ctx.src_port, ctx.dst_port) {
+            let summary = quick_mysql_summary(payload);
+            return Some(make_enterprise_l7(
+                AppProto::MySql,
+                "MySQL",
+                summary,
+                ctx.payload_range,
+                payload,
+            ));
+        }
+
+        // 3. PostgreSQL
+        if crate::postgres::looks_like_postgres_packet(payload, ctx.src_port, ctx.dst_port) {
+            let summary = quick_postgres_summary(payload);
+            return Some(make_enterprise_l7(
+                AppProto::Postgres,
+                "PostgreSQL",
+                summary,
+                ctx.payload_range,
+                payload,
+            ));
+        }
+
+        // 4. Redis
+        if crate::redis::looks_like_redis_packet(payload, ctx.src_port, ctx.dst_port) {
+            let summary = quick_redis_summary(payload);
+            return Some(make_enterprise_l7(
+                AppProto::Redis,
+                "Redis",
+                summary,
+                ctx.payload_range,
+                payload,
+            ));
+        }
+
+        // 5. Oracle TNS
+        if crate::oracle::looks_like_oracle_packet(payload, ctx.src_port, ctx.dst_port) {
+            let summary = quick_oracle_summary(payload);
+            return Some(make_enterprise_l7(
+                AppProto::Oracle,
+                "Oracle TNS",
+                summary,
+                ctx.payload_range,
+                payload,
+            ));
+        }
+
+        // 6. Apache Kafka
+        if crate::kafka::looks_like_kafka_packet(payload, ctx.src_port, ctx.dst_port) {
+            let summary = quick_kafka_summary(payload);
+            return Some(make_enterprise_l7(
+                AppProto::Kafka,
+                "Kafka",
+                summary,
+                ctx.payload_range,
+                payload,
+            ));
+        }
+
+        None
+    }
+}
+
+fn make_enterprise_l7(
+    proto: AppProto,
+    title: &str,
+    summary: String,
+    byte_range: ByteRange,
+    payload: &[u8],
+) -> L7Output {
+    let preview = std::str::from_utf8(payload)
+        .ok()
+        .filter(|s| s.chars().take(64).all(|c| !c.is_control() || c == '\r' || c == '\n' || c == '\t'))
+        .map(|s| crate::transaction::truncate_preview(s, 200));
+    L7Output {
+        proto,
+        summary: summary.clone(),
+        layer: LayerNode {
+            level: LayerLevel::L7,
+            title: title.to_string(),
+            byte_range,
+            source: ByteSource::Frame,
+            fields: vec![FieldSpan {
+                name: "Summary".to_string(),
+                value: summary,
+                byte_range,
+                source: ByteSource::Frame,
+            }],
+        },
+        payload_preview: preview,
+        curl: None,
+        meta: L7Meta::default(),
+    }
+}
+
+fn quick_mysql_summary(p: &[u8]) -> String {
+    if p.len() < 5 {
+        return format!("MySQL ({}B)", p.len());
+    }
+    let seq = p[3];
+    let cmd = p[4];
+    if seq == 0 && cmd == 0x0a {
+        if let Some(nul) = p[5..].iter().position(|&b| b == 0) {
+            let ver = String::from_utf8_lossy(&p[5..5 + nul]);
+            return format!("MySQL Handshake {ver}");
+        }
+    }
+    match cmd {
+        0x03 if seq == 0 => {
+            let sql = String::from_utf8_lossy(&p[5..]);
+            let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("MySQL {}", crate::transaction::truncate_preview(&one_line, 72))
+        }
+        0x16 if seq == 0 => {
+            let sql = String::from_utf8_lossy(&p[5..]);
+            let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("MySQL PREPARE {}", crate::transaction::truncate_preview(&one_line, 64))
+        }
+        0x17 if seq == 0 => "MySQL STMT_EXECUTE".to_string(),
+        0x0e if seq == 0 => "MySQL PING".to_string(),
+        0x01 if seq == 0 => "MySQL QUIT".to_string(),
+        0xff if p.len() >= 7 => {
+            let code = u16::from_le_bytes([p[5], p[6]]);
+            let msg = String::from_utf8_lossy(&p[7..]);
+            format!("MySQL ERR {code}: {}", crate::transaction::truncate_preview(msg.trim(), 60))
+        }
+        0x00 if seq > 0 => "MySQL OK".to_string(),
+        _ => format!("MySQL Packet (seq={seq}, {}B)", p.len()),
+    }
+}
+
+fn quick_postgres_summary(p: &[u8]) -> String {
+    if p.len() >= 8 && p[4..8] == [0x00, 0x03, 0x00, 0x00] {
+        return "PG Startup".to_string();
+    }
+    if p.len() >= 8 && p[4..8] == [0x04, 0xd2, 0x16, 0x2f] {
+        return "PG SSLRequest".to_string();
+    }
+    match p[0] {
+        b'Q' if p.len() > 5 => {
+            let sql = String::from_utf8_lossy(&p[5..]).trim_end_matches('\0').to_string();
+            let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("PG {}", crate::transaction::truncate_preview(&one_line, 72))
+        }
+        b'P' => "PG Parse".to_string(),
+        b'B' => "PG Bind".to_string(),
+        b'E' => {
+            let txt = String::from_utf8_lossy(&p[5..]);
+            if txt.contains("ERROR") || txt.contains("FATAL") {
+                format!("PG Error ({}B)", p.len())
+            } else {
+                "PG Execute".to_string()
+            }
+        }
+        b'C' if p.len() > 5 => {
+            let tag = String::from_utf8_lossy(&p[5..]).trim_end_matches('\0').to_string();
+            format!("PG {tag}")
+        }
+        b'T' => format!("PG RowDescription ({}B)", p.len()),
+        b'D' => format!("PG DataRow ({}B)", p.len()),
+        b'R' => "PG Auth".to_string(),
+        b'X' => "PG Terminate".to_string(),
+        _ => format!("PG Message ({}B)", p.len()),
+    }
+}
+
+fn quick_redis_summary(p: &[u8]) -> String {
+    let text = String::from_utf8_lossy(p);
+    if let Some(rest) = text.strip_prefix('*') {
+        let mut lines = rest.lines();
+        let _cnt = lines.next();
+        let mut tokens = Vec::new();
+        while let Some(l) = lines.next() {
+            if l.starts_with('$') {
+                if let Some(val) = lines.next() {
+                    tokens.push(val);
+                    if tokens.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !tokens.is_empty() {
+            let cmd = tokens[0].to_ascii_uppercase();
+            if cmd == "AUTH" {
+                return "Redis AUTH ***".to_string();
+            }
+            return format!(
+                "Redis {}",
+                crate::transaction::truncate_preview(&tokens.join(" "), 72)
+            );
+        }
+    }
+    let first = text.lines().next().unwrap_or("").trim();
+    format!("Redis {}", crate::transaction::truncate_preview(first, 72))
+}
+
+fn quick_oracle_summary(p: &[u8]) -> String {
+    if p.len() < 8 {
+        return format!("Oracle TNS ({}B)", p.len());
+    }
+    let pkt_type = p[4];
+    let tname = crate::oracle::tns_packet_type_name(pkt_type);
+    format!("Oracle TNS {tname} ({}B)", p.len())
+}
+
+fn quick_kafka_summary(p: &[u8]) -> String {
+    if p.len() >= 12 {
+        let api_key = i16::from_be_bytes([p[4], p[5]]);
+        let api_ver = i16::from_be_bytes([p[6], p[7]]);
+        let corr = i32::from_be_bytes([p[8], p[9], p[10], p[11]]);
+        if (0..=75).contains(&api_key) && (0..=20).contains(&api_ver) {
+            return format!(
+                "Kafka {} v{api_ver} (corr={corr})",
+                crate::kafka::kafka_api_name(api_key)
+            );
+        }
+    }
+    format!("Kafka Frame ({}B)", p.len())
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

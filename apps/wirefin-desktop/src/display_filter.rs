@@ -49,6 +49,12 @@ pub enum ProtoFilter {
     Tls,
     Dns,
     WebSocket,
+    Grpc,
+    Redis,
+    MySql,
+    Postgres,
+    Kafka,
+    Oracle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +132,12 @@ impl FilterExpr {
                 ProtoFilter::Tls => matches!(flow.app_proto, AppProto::Tls | AppProto::Https),
                 ProtoFilter::Dns => matches!(flow.app_proto, AppProto::Dns),
                 ProtoFilter::WebSocket => matches!(flow.app_proto, AppProto::WebSocket),
+                ProtoFilter::Grpc => matches!(flow.app_proto, AppProto::Grpc),
+                ProtoFilter::Redis => matches!(flow.app_proto, AppProto::Redis),
+                ProtoFilter::MySql => matches!(flow.app_proto, AppProto::MySql),
+                ProtoFilter::Postgres => matches!(flow.app_proto, AppProto::Postgres),
+                ProtoFilter::Kafka => matches!(flow.app_proto, AppProto::Kafka),
+                ProtoFilter::Oracle => matches!(flow.app_proto, AppProto::Oracle),
             },
             Self::Ip(field, op, target) => {
                 let hit = match field {
@@ -279,7 +291,22 @@ fn looks_like_filter(input: &str) -> bool {
     let lower = t.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "tcp" | "udp" | "http" | "https" | "tls" | "dns" | "ws" | "websocket"
+        "tcp"
+            | "udp"
+            | "http"
+            | "https"
+            | "tls"
+            | "dns"
+            | "ws"
+            | "websocket"
+            | "grpc"
+            | "redis"
+            | "mysql"
+            | "postgres"
+            | "pg"
+            | "kafka"
+            | "oracle"
+            | "tns"
     ) {
         return true;
     }
@@ -397,6 +424,12 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         "tls" => return Ok(FilterExpr::Proto(ProtoFilter::Tls)),
         "dns" => return Ok(FilterExpr::Proto(ProtoFilter::Dns)),
         "ws" | "websocket" => return Ok(FilterExpr::Proto(ProtoFilter::WebSocket)),
+        "grpc" => return Ok(FilterExpr::Proto(ProtoFilter::Grpc)),
+        "redis" => return Ok(FilterExpr::Proto(ProtoFilter::Redis)),
+        "mysql" => return Ok(FilterExpr::Proto(ProtoFilter::MySql)),
+        "postgres" | "pg" => return Ok(FilterExpr::Proto(ProtoFilter::Postgres)),
+        "kafka" => return Ok(FilterExpr::Proto(ProtoFilter::Kafka)),
+        "oracle" | "tns" => return Ok(FilterExpr::Proto(ProtoFilter::Oracle)),
         "tcp.flags.reset" | "tcp.flags.rst" => return Ok(FilterExpr::TcpReset(true)),
         "tcp.flags.syn" => return Ok(FilterExpr::TcpSyn(true)),
         "tcp.flags.fin" => return Ok(FilterExpr::TcpFin(true)),

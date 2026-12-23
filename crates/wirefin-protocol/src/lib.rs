@@ -1,12 +1,21 @@
 //! Zero-copy L1-L7 protocol dissection outputting top-down `L7 -> L4 -> L3 -> L2 -> L1` layers.
 
+pub mod grpc;
 pub mod hpack;
 pub mod http1_stream;
 pub mod http2;
+pub mod kafka;
 pub mod l2_l4;
 pub mod l7;
+pub mod mysql;
+pub mod oracle;
 pub mod payload;
+pub mod postgres;
+pub mod protobuf;
 pub mod reassembly;
+pub mod redis;
+pub mod transaction;
+pub mod websocket;
 
 use std::sync::Arc;
 
@@ -14,23 +23,207 @@ use wirefin_core::{
     AppProto, CoreError, DecodedPacket, Direction, Endpoint, RawPacket, TransportProto,
 };
 
+pub use grpc::{decode_grpc_frames, grpc_status_name, is_grpc_http_tx, upgrade_http_to_grpc_tx};
 pub use hpack::{HpackDecoder, huffman_decode, huffman_encode};
 pub use http1_stream::{dissect_http1_streams, looks_like_http1, parse_http1_messages};
 pub use http2::{H2FlowAnalysis, H2FrameSummary, HTTP2_CLIENT_PREFACE, dissect_http2_streams, looks_like_http2};
+pub use kafka::{dissect_kafka_streams, kafka_api_name, kafka_error_name, looks_like_kafka, looks_like_kafka_packet};
 pub use l2_l4::{LowerLayers, TcpFlags, dissect_lower_layers};
 pub use l7::{
     DissectContext, DnsDissector, Http1Dissector, L7Meta, L7Output, ProtocolDissector,
     TlsDissector, dissect_builtin_l7,
+};
+pub use mysql::{dissect_mysql_streams, looks_like_mysql, looks_like_mysql_packet};
+pub use oracle::{
+    dissect_oracle_streams, looks_like_oracle, looks_like_oracle_packet, parse_tns_descriptor,
+    tns_packet_type_name,
 };
 pub use payload::{
     DecodedPayload, HttpMessage, HttpTransaction, HttpVersion, MAX_DECOMPRESSED_BYTES,
     MultipartPart, ReassembledStream, StreamSegment, decode_payload, decode_query_params,
     decompress_body, parse_urlencoded_pairs,
 };
+pub use postgres::{dissect_postgres_streams, looks_like_postgres, looks_like_postgres_packet};
+pub use protobuf::{decode_protobuf_payload, decode_protobuf_to_json};
 pub use reassembly::{
     MAX_REASSEMBLED_STREAM_BYTES, TcpFlowStreams, TcpSegmentInput, extract_tcp_segment_info,
     reassemble_directional_tcp, reassemble_tcp_flow,
 };
+pub use redis::{dissect_redis_streams, looks_like_redis, looks_like_redis_packet};
+pub use transaction::{
+    ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,
+};
+pub use websocket::{
+    dissect_websocket_streams, looks_like_raw_websocket, looks_like_websocket_upgrade,
+};
+
+/// Unified output of bidirectional L7 stream dissection shared across Desktop UI, MCP, CLI & AI.
+#[derive(Debug, Clone, Default)]
+pub struct StreamDissectOutput {
+    pub detected_protocol: Option<ProtocolKind>,
+    pub transactions: Vec<ProtocolTransaction>,
+    pub http_transactions: Vec<HttpTransaction>,
+    pub h2_frames: Vec<H2FrameSummary>,
+}
+
+/// Automatically detects and dissects bidirectional L7 streams (cleartext TCP or decrypted TLS/TLCP)
+/// across HTTP/2, gRPC/Protobuf, HTTP/1.1, WebSocket, MySQL, PostgreSQL, Redis, Oracle TNS, and Kafka.
+pub fn dissect_protocol_streams(
+    outbound: &ReassembledStream,
+    inbound: &ReassembledStream,
+    default_scheme: &str,
+    hint_h2: bool,
+) -> StreamDissectOutput {
+    // 1. HTTP/2 + gRPC (with Protobuf & trailer grpc-status upgrade)
+    if looks_like_http2(&outbound.bytes)
+        || looks_like_http2(&inbound.bytes)
+        || (hint_h2 && !looks_like_http1(&outbound.bytes) && !looks_like_http1(&inbound.bytes))
+    {
+        let h2 = dissect_http2_streams(outbound, inbound, default_scheme);
+        if !h2.transactions.is_empty() || !h2.frames.is_empty() {
+            let mut any_grpc = false;
+            let transactions: Vec<ProtocolTransaction> = h2
+                .transactions
+                .iter()
+                .map(|tx| {
+                    if is_grpc_http_tx(tx) {
+                        any_grpc = true;
+                        upgrade_http_to_grpc_tx(tx, default_scheme)
+                    } else {
+                        ProtocolTransaction::from_http(tx, default_scheme)
+                    }
+                })
+                .collect();
+            return StreamDissectOutput {
+                detected_protocol: Some(if any_grpc {
+                    ProtocolKind::Grpc
+                } else {
+                    ProtocolKind::Http2
+                }),
+                transactions,
+                http_transactions: h2.transactions,
+                h2_frames: h2.frames,
+            };
+        }
+    }
+
+    // 2. HTTP/1.1 (including HTTP 101 Upgrade -> WebSocket framed messages)
+    if looks_like_http1(&outbound.bytes) || looks_like_http1(&inbound.bytes) {
+        if let Some((out_off, in_off)) =
+            looks_like_websocket_upgrade(&outbound.bytes, &inbound.bytes)
+        {
+            let ws_txs = dissect_websocket_streams(outbound, inbound, out_off, in_off);
+            let http_txs = dissect_http1_streams(outbound, inbound, default_scheme);
+            let mut all_txs: Vec<ProtocolTransaction> = http_txs
+                .iter()
+                .take(1)
+                .map(|tx| ProtocolTransaction::from_http(tx, default_scheme))
+                .collect();
+            for mut ws in ws_txs {
+                ws.index = all_txs.len();
+                all_txs.push(ws);
+            }
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::WebSocket),
+                transactions: all_txs,
+                http_transactions: http_txs,
+                h2_frames: Vec::new(),
+            };
+        }
+
+        let http_txs = dissect_http1_streams(outbound, inbound, default_scheme);
+        let transactions = http_txs
+            .iter()
+            .map(|tx| ProtocolTransaction::from_http(tx, default_scheme))
+            .collect();
+        return StreamDissectOutput {
+            detected_protocol: Some(ProtocolKind::Http1),
+            transactions,
+            http_transactions: http_txs,
+            h2_frames: Vec::new(),
+        };
+    }
+
+    // 3. MySQL Wire Protocol
+    if looks_like_mysql(&outbound.bytes, &inbound.bytes) {
+        let transactions = dissect_mysql_streams(outbound, inbound);
+        if !transactions.is_empty() {
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::MySql),
+                transactions,
+                http_transactions: Vec::new(),
+                h2_frames: Vec::new(),
+            };
+        }
+    }
+
+    // 4. PostgreSQL Wire Protocol v3
+    if looks_like_postgres(&outbound.bytes, &inbound.bytes) {
+        let transactions = dissect_postgres_streams(outbound, inbound);
+        if !transactions.is_empty() {
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::Postgres),
+                transactions,
+                http_transactions: Vec::new(),
+                h2_frames: Vec::new(),
+            };
+        }
+    }
+
+    // 5. Redis RESP2 / RESP3
+    if looks_like_redis(&outbound.bytes, &inbound.bytes) {
+        let transactions = dissect_redis_streams(outbound, inbound);
+        if !transactions.is_empty() {
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::Redis),
+                transactions,
+                http_transactions: Vec::new(),
+                h2_frames: Vec::new(),
+            };
+        }
+    }
+
+    // 6. Oracle TNS / SQL*Net
+    if looks_like_oracle(&outbound.bytes, &inbound.bytes) {
+        let transactions = dissect_oracle_streams(outbound, inbound);
+        if !transactions.is_empty() {
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::Oracle),
+                transactions,
+                http_transactions: Vec::new(),
+                h2_frames: Vec::new(),
+            };
+        }
+    }
+
+    // 7. Apache Kafka Binary Wire Protocol
+    if looks_like_kafka(&outbound.bytes, &inbound.bytes) {
+        let transactions = dissect_kafka_streams(outbound, inbound);
+        if !transactions.is_empty() {
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::Kafka),
+                transactions,
+                http_transactions: Vec::new(),
+                h2_frames: Vec::new(),
+            };
+        }
+    }
+
+    // 8. Mid-stream standalone WebSocket (no HTTP 101 captured)
+    if looks_like_raw_websocket(&outbound.bytes) || looks_like_raw_websocket(&inbound.bytes) {
+        let transactions = dissect_websocket_streams(outbound, inbound, 0, 0);
+        if !transactions.is_empty() {
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::WebSocket),
+                transactions,
+                http_transactions: Vec::new(),
+                h2_frames: Vec::new(),
+            };
+        }
+    }
+
+    StreamDissectOutput::default()
+}
 
 /// Combined output consumed by `wirefin-analyzer` without reparsing packet bytes.
 #[derive(Debug, Clone)]

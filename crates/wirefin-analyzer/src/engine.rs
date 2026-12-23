@@ -147,10 +147,23 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             detected_service = Some(domain.clone());
             detected_app = Some(AppProto::Dns);
         }
-        if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
+        if pkt.app_proto == AppProto::WebSocket {
+            detected_app = Some(AppProto::WebSocket);
+        } else if pkt.app_proto == AppProto::Grpc {
+            detected_app = Some(AppProto::Grpc);
+        } else if matches!(
+            pkt.app_proto,
+            AppProto::Redis
+                | AppProto::MySql
+                | AppProto::Postgres
+                | AppProto::Kafka
+                | AppProto::Oracle
+        ) && detected_app.is_none()
+        {
+            detected_app = Some(pkt.app_proto);
+        } else if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
             detected_app = Some(AppProto::Http1);
-        }
-        if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
+        } else if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
             detected_app = Some(AppProto::Tls);
         }
         if title_hint.is_none() {
@@ -158,6 +171,16 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 title_hint = Some(format!("{method} {path}"));
             } else if let Some(ref domain) = pkt.l7_meta.dns_domain {
                 title_hint = Some(format!("DNS {domain}"));
+            } else if matches!(
+                pkt.app_proto,
+                AppProto::Redis
+                    | AppProto::MySql
+                    | AppProto::Postgres
+                    | AppProto::Kafka
+                    | AppProto::Oracle
+                    | AppProto::Grpc
+            ) {
+                title_hint = Some(pkt.decoded.summary.clone());
             }
         }
 

@@ -209,6 +209,19 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
             },
             detail: pkt.summary.clone(),
         });
+    } else if lower.contains("mysql err")
+        || lower.contains("pg error")
+        || lower.contains("redis -err")
+        || lower.contains("redis -wrongtype")
+        || lower.contains("tns refuse")
+        || lower.contains("ora-")
+    {
+        findings.push(PacketFinding {
+            severity: ExpertSeverity::Error,
+            category: ExpertCategory::HttpError,
+            title: crate::tr_fmt!("协议错误响应", "Protocol Error"),
+            detail: pkt.summary.clone(),
+        });
     } else if pkt.direction == Direction::Retransmission
         || lower.contains("retrans")
         || lower.contains("dup ack")
