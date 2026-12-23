@@ -877,7 +877,7 @@ impl ProtocolDissector for EnterpriseTcpL7Dissector {
 
         // 3. PostgreSQL
         if crate::postgres::looks_like_postgres_packet(payload, ctx.src_port, ctx.dst_port) {
-            let summary = quick_postgres_summary(payload);
+            let summary = quick_postgres_summary(payload, ctx.src_port, ctx.dst_port);
             return Some(make_enterprise_l7(
                 AppProto::Postgres,
                 "PostgreSQL",
@@ -963,70 +963,207 @@ fn quick_mysql_summary(p: &[u8]) -> String {
     if p.len() < 5 {
         return format!("MySQL ({}B)", p.len());
     }
+    let body_len = (p[0] as usize) | ((p[1] as usize) << 8) | ((p[2] as usize) << 16);
+    let pkt_end = 4usize.saturating_add(body_len).min(p.len());
     let seq = p[3];
     let cmd = p[4];
+    let body = &p[5..pkt_end];
     if seq == 0 && cmd == 0x0a {
-        if let Some(nul) = p[5..].iter().position(|&b| b == 0) {
-            let ver = String::from_utf8_lossy(&p[5..5 + nul]);
+        if let Some(nul) = body.iter().position(|&b| b == 0) {
+            let ver = String::from_utf8_lossy(&body[..nul]);
             return format!("MySQL Handshake {ver}");
         }
     }
     match cmd {
         0x03 if seq == 0 => {
-            let sql = String::from_utf8_lossy(&p[5..]);
+            let sql = String::from_utf8_lossy(body);
             let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
             format!("MySQL {}", crate::transaction::truncate_preview(&one_line, 72))
         }
         0x16 if seq == 0 => {
-            let sql = String::from_utf8_lossy(&p[5..]);
+            let sql = String::from_utf8_lossy(body);
             let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
             format!("MySQL PREPARE {}", crate::transaction::truncate_preview(&one_line, 64))
         }
         0x17 if seq == 0 => "MySQL STMT_EXECUTE".to_string(),
         0x0e if seq == 0 => "MySQL PING".to_string(),
         0x01 if seq == 0 => "MySQL QUIT".to_string(),
-        0xff if p.len() >= 7 => {
-            let code = u16::from_le_bytes([p[5], p[6]]);
-            let msg = String::from_utf8_lossy(&p[7..]);
-            format!("MySQL ERR {code}: {}", crate::transaction::truncate_preview(msg.trim(), 60))
+        0xff if body.len() >= 2 => {
+            let code = u16::from_le_bytes([body[0], body[1]]);
+            let msg_slice = if body.len() >= 8 && body[2] == b'#' {
+                &body[8..]
+            } else {
+                &body[2..]
+            };
+            let msg = String::from_utf8_lossy(msg_slice);
+            format!(
+                "MySQL ERR {code}: {}",
+                crate::transaction::truncate_preview(msg.trim(), 60)
+            )
         }
         0x00 if seq > 0 => "MySQL OK".to_string(),
         _ => format!("MySQL Packet (seq={seq}, {}B)", p.len()),
     }
 }
 
-fn quick_postgres_summary(p: &[u8]) -> String {
+fn quick_postgres_summary(p: &[u8], src_port: u16, dst_port: u16) -> String {
     if p.len() >= 8 && p[4..8] == [0x00, 0x03, 0x00, 0x00] {
         return "PG Startup".to_string();
     }
     if p.len() >= 8 && p[4..8] == [0x04, 0xd2, 0x16, 0x2f] {
         return "PG SSLRequest".to_string();
     }
-    match p[0] {
-        b'Q' if p.len() > 5 => {
-            let sql = String::from_utf8_lossy(&p[5..]).trim_end_matches('\0').to_string();
-            let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("PG {}", crate::transaction::truncate_preview(&one_line, 72))
+
+    let prefer_client = dst_port == 5432 && src_port != 5432;
+    let prefer_server = src_port == 5432 && dst_port != 5432;
+
+    let mut pos = 0usize;
+    let mut parts: Vec<String> = Vec::new();
+    let mut data_rows = 0usize;
+
+    while pos + 5 <= p.len() && parts.len() < 6 {
+        let tag = p[pos];
+        let len = u32::from_be_bytes([p[pos + 1], p[pos + 2], p[pos + 3], p[pos + 4]]) as usize;
+        if len < 4 || pos.saturating_add(1 + len) > p.len() {
+            break;
         }
-        b'P' => "PG Parse".to_string(),
-        b'B' => "PG Bind".to_string(),
-        b'E' => {
-            let txt = String::from_utf8_lossy(&p[5..]);
-            if txt.contains("ERROR") || txt.contains("FATAL") {
-                format!("PG Error ({}B)", p.len())
-            } else {
-                "PG Execute".to_string()
+        let body = &p[pos + 5..pos + 1 + len];
+        pos += 1 + len;
+
+        match tag {
+            b'Q' => {
+                let raw = cstr_lossy(body);
+                let one_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                parts.push(crate::transaction::truncate_preview(&one_line, 72));
             }
+            b'P' => {
+                // Parse: [stmt\0][sql\0][nparams: u16]
+                let stmt = cstr_lossy(body);
+                let sql_start = body.iter().position(|&b| b == 0).map(|i| i + 1).unwrap_or(body.len());
+                let sql = if sql_start < body.len() {
+                    cstr_lossy(&body[sql_start..])
+                } else {
+                    String::new()
+                };
+                let one_line: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !one_line.is_empty() {
+                    let prefix = if stmt.is_empty() {
+                        "Parse".to_string()
+                    } else {
+                        format!("Parse({stmt})")
+                    };
+                    parts.push(format!(
+                        "{prefix}: {}",
+                        crate::transaction::truncate_preview(&one_line, 64)
+                    ));
+                } else {
+                    parts.push("Parse".to_string());
+                }
+            }
+            b'B' => parts.push("Bind".to_string()),
+            b'D' => {
+                let is_client_describe = !prefer_server
+                    && (prefer_client
+                        || (body.len() >= 2
+                            && matches!(body[0], b'S' | b'P')
+                            && body.last() == Some(&0)
+                            && body[1..body.len() - 1].iter().all(|&b| (0x20..=0x7e).contains(&b))));
+                if is_client_describe {
+                    let name = cstr_lossy(&body[1..]);
+                    if name.is_empty() {
+                        parts.push("Describe".to_string());
+                    } else {
+                        parts.push(format!("Describe({name})"));
+                    }
+                } else {
+                    data_rows += 1;
+                }
+            }
+            b'E' => {
+                // Server ErrorResponse has NUL-terminated typed fields (e.g. S=ERROR, M=message);
+                // Client Execute has [portal\0][max_rows: u32].
+                let err_msg = extract_pg_error_msg(body);
+                if !prefer_client && let Some(msg) = err_msg {
+                    parts.push(format!(
+                        "Error: {}",
+                        crate::transaction::truncate_preview(&msg, 64)
+                    ));
+                } else {
+                    parts.push("Execute".to_string());
+                }
+            }
+            b'C' => {
+                let is_client_close = !prefer_server
+                    && (prefer_client
+                        || (body.len() >= 2
+                            && matches!(body[0], b'S' | b'P')
+                            && body.last() == Some(&0)
+                            && !body[1..].contains(&b' ')));
+                if is_client_close {
+                    let name = cstr_lossy(&body[1..]);
+                    if name.is_empty() {
+                        parts.push("Close".to_string());
+                    } else {
+                        parts.push(format!("Close({name})"));
+                    }
+                } else {
+                    let cmd_tag = cstr_lossy(body);
+                    if !cmd_tag.is_empty() {
+                        parts.push(cmd_tag);
+                    }
+                }
+            }
+            b'S' if body.is_empty() => parts.push("Sync".to_string()),
+            b'T' => parts.push("RowDescription".to_string()),
+            b'R' => parts.push("Auth".to_string()),
+            b'X' => parts.push("Terminate".to_string()),
+            b'Z' => {} // ReadyForQuery trailer — keep summary concise
+            b'1' => parts.push("ParseComplete".to_string()),
+            b'2' => parts.push("BindComplete".to_string()),
+            b'3' => parts.push("CloseComplete".to_string()),
+            _ => {}
         }
-        b'C' if p.len() > 5 => {
-            let tag = String::from_utf8_lossy(&p[5..]).trim_end_matches('\0').to_string();
-            format!("PG {tag}")
+    }
+
+    if data_rows > 0 {
+        parts.push(format!("DataRow ×{data_rows}"));
+    }
+
+    if parts.is_empty() {
+        format!("PG Message ({}B)", p.len())
+    } else {
+        format!("PG {}", parts.join(" · "))
+    }
+}
+
+fn cstr_lossy(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn extract_pg_error_msg(body: &[u8]) -> Option<String> {
+    let mut i = 0;
+    let mut sev = None;
+    let mut msg = None;
+    while i < body.len() {
+        let code = body[i];
+        if code == 0 {
+            break;
         }
-        b'T' => format!("PG RowDescription ({}B)", p.len()),
-        b'D' => format!("PG DataRow ({}B)", p.len()),
-        b'R' => "PG Auth".to_string(),
-        b'X' => "PG Terminate".to_string(),
-        _ => format!("PG Message ({}B)", p.len()),
+        i += 1;
+        let end = body[i..].iter().position(|&b| b == 0)? + i;
+        let val = std::str::from_utf8(&body[i..end]).ok()?;
+        match code {
+            b'S' | b'V' => sev = Some(val.to_string()),
+            b'M' => msg = Some(val.to_string()),
+            _ => {}
+        }
+        i = end + 1;
+    }
+    match (sev, msg) {
+        (Some(s), Some(m)) => Some(format!("{s}: {m}")),
+        (None, Some(m)) => Some(m),
+        _ => None,
     }
 }
 
@@ -1152,5 +1289,46 @@ mod tests {
                 .unwrap()
                 .contains("-d '{\"ok\":true}'")
         );
+    }
+
+    #[test]
+    fn postgres_pipelined_close_parse_describe_sync_has_no_garbled_bytes() {
+        let mut frame = Vec::new();
+        // 1. Close('S', "s24\0")
+        frame.push(b'C');
+        frame.extend_from_slice(&9u32.to_be_bytes());
+        frame.extend_from_slice(b"Ss24\0");
+        // 2. Parse("s25\0", long SQL >= 140 bytes so length byte > 0x80 like 0x99!)
+        let sql = "SELECT pg_backend_pid()::text, COALESCE(host(inet_server_addr()), 'unix'), COALESCE(inet_server_port()::text, current_setting('port')) FROM pg_stat_activity";
+        let mut pbody = Vec::new();
+        pbody.extend_from_slice(b"s25\0");
+        pbody.extend_from_slice(sql.as_bytes());
+        pbody.push(0);
+        pbody.extend_from_slice(&0u16.to_be_bytes());
+        frame.push(b'P');
+        frame.extend_from_slice(&((4 + pbody.len()) as u32).to_be_bytes());
+        frame.extend_from_slice(&pbody);
+        // 3. Describe('S', "s25\0")
+        frame.push(b'D');
+        frame.extend_from_slice(&9u32.to_be_bytes());
+        frame.extend_from_slice(b"Ss25\0");
+        // 4. Sync
+        frame.push(b'S');
+        frame.extend_from_slice(&4u32.to_be_bytes());
+
+        let ctx = DissectContext {
+            frame: &frame,
+            payload_range: ByteRange::new(0, frame.len()),
+            transport: TransportProto::Tcp,
+            src_port: 54000,
+            dst_port: 5432,
+        };
+        let out = dissect_builtin_l7(&ctx).expect("pg pipelined packet");
+        assert_eq!(out.proto, AppProto::Postgres);
+        assert!(!out.summary.contains('\u{FFFD}'));
+        assert!(out.summary.contains("Close(s24)"));
+        assert!(out.summary.contains("Parse(s25): SELECT pg_backend_pid()"));
+        assert!(out.summary.contains("Describe(s25)"));
+        assert!(out.summary.contains("Sync"));
     }
 }
