@@ -1,5 +1,6 @@
 mod app;
 mod app_menus;
+mod brand;
 mod display_filter;
 mod expert_info;
 mod flow_dissect;

@@ -1,4 +1,10 @@
-# Wirefin
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/wirefin-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/wirefin-lockup-light.svg">
+    <img alt="Wirefin" src="assets/brand/wirefin-lockup-light.svg" height="56">
+  </picture>
+</p>
 
 用 Rust + GPUI 原生构建的会话链优先网络抓包、全协议深度拆包与 AI/MCP 排障工具。它不以一维包表为中心，而是把数据包重组为**会话链**，按 DNS → TCP → TLS/TLCP → L7 协议事务展示双向时序与括号关联线，并标出延迟热点、重传、协议报错与中断断口。
 

@@ -59,6 +59,7 @@ use crate::app_menus::{
     OpenTcpTrend, OpenTlsKeylog, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating,
     ToggleAllStages, ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
+use crate::brand::{brand_icon, brand_lockup, brand_wordmark};
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{
     ExpertSeverity, LatencyLevel, classify_latency, collect_expert_info, diagnose_packet,
@@ -4212,32 +4213,7 @@ impl WirefinApp {
             .min_w_0()
             .gap(tokens::SPACE_2)
             .items_center()
-            .child(
-                h_flex()
-                    .gap(tokens::SPACE_1_5)
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(18.))
-                            .h(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(tokens::RADIUS_SM)
-                            .bg(pal.brand)
-                            .text_size(tokens::FONT_CAPTION)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(pal.primary_fg)
-                            .child("W"),
-                    )
-                    .child(
-                        div()
-                            .text_size(tokens::FONT_BODY)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.fg)
-                            .child("Wirefin"),
-                    ),
-            );
+            .child(brand_lockup(px(20.), px(15.), tokens::SPACE_1_5, dark));
 
         #[cfg(not(target_os = "macos"))]
         let left_area = left_area
@@ -16143,25 +16119,48 @@ impl WirefinApp {
                     .child(
                         v_flex()
                             .p(tokens::SPACE_4)
-                            .gap(tokens::SPACE_2)
+                            .gap(tokens::SPACE_3)
                             .rounded(tokens::RADIUS_LG)
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
                             .child(
-                                div()
-                                    .text_size(tokens::FONT_SUBHEAD)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.fg)
-                                    .child(SharedString::from(format!("Wirefin v{APP_VERSION}"))),
+                                h_flex()
+                                    .gap(tokens::SPACE_3)
+                                    .items_center()
+                                    .child(brand_icon(px(44.)))
+                                    .child(
+                                        v_flex()
+                                            .gap(tokens::SPACE_1)
+                                            .child(
+                                                h_flex()
+                                                    .gap(tokens::SPACE_2)
+                                                    .items_center()
+                                                    .child(brand_wordmark(
+                                                        px(20.),
+                                                        cx.theme().mode.is_dark(),
+                                                    ))
+                                                    .child(pill_badge(
+                                                        format!("v{APP_VERSION}"),
+                                                        pal.primary,
+                                                        pal.primary_bg,
+                                                        pal.primary_bd,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_color(muted)
+                                                    .child(crate::i18n::tr(
+                                                        "会话链优先的网络抓包与排障工具（Apache-2.0）",
+                                                    )),
+                                            ),
+                                    ),
                             )
-                            .child(div().text_size(tokens::FONT_BODY).text_color(muted).child(
-                                crate::i18n::tr("会话链优先的网络抓包与排障工具（Apache-2.0）"),
-                            ))
                             .child(
                                 div()
                                     .font_family(mono.clone())
-                                    .text_size(tokens::FONT_BODY)
+                                    .text_size(tokens::FONT_COMPACT)
                                     .text_color(muted)
                                     .child(crate::i18n::tr(
                                         "后端：macOS libpcap + libproc · MCP stdio",
@@ -19375,17 +19374,13 @@ impl WirefinApp {
                             .shadow_sm()
                             .child(
                                 div()
-                                    .w(px(40.))
-                                    .h(px(40.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(tokens::RADIUS_LG)
-                                    .bg(pal.brand)
-                                    .text_size(tokens::FONT_SUBHEAD)
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.primary_fg)
-                                    .child("W"),
+                                    .mb(tokens::SPACE_1)
+                                    .child(brand_lockup(
+                                        px(48.),
+                                        px(32.),
+                                        tokens::SPACE_3,
+                                        cx.theme().mode.is_dark(),
+                                    )),
                             )
                             .child(
                                 div()
