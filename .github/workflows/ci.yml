@@ -6,11 +6,13 @@ on:
     paths-ignore:
       - "**.md"
       - "docs/**"
+      - "assets/screenshots/**"
   pull_request:
     branches: [main]
     paths-ignore:
       - "**.md"
       - "docs/**"
+      - "assets/screenshots/**"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -30,29 +32,8 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
-  core-and-cli:
-    name: Core & CLI (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Linux capture dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpcap-dev pkg-config
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: core-cli-${{ matrix.os }}
-      - run: cargo test -p wirefin-core -p wirefin-protocol -p wirefin-analyzer -p wirefin-capture -p wirefin-ai -p wirefin-mcp -p wirefin-cli
-      - run: cargo build -p wirefin-cli
-
-  desktop:
-    name: Desktop (${{ matrix.os }})
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +56,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: desktop-${{ matrix.os }}
-      - run: cargo check -p wirefin-desktop --all-targets
-      - run: cargo test -p wirefin-desktop
+          key: ci-${{ matrix.os }}
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Build CLI & check Desktop targets
+        run: |
+          cargo build -p wirefin-cli
+          cargo check -p wirefin-desktop --all-targets
