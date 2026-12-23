@@ -147,6 +147,7 @@
   "分析当前上下文会话/报文是否存在异常或中断，给出最可能的根因和验证步骤。": "Analyze whether the current flows/packets have anomalies or interruptions, and provide the most likely root cause and verification steps.",
   "检查当前上下文的协议、加密状态与异常行为，指出潜在安全或配置风险。": "Inspect protocol usage, encryption state, and anomalous behavior in the current context, and highlight security or configuration risks.",
   "选择国密 SM2 加密私钥文件（.pem / .key / .der）": "Choose SM2 encryption private key file (.pem / .key / .der)",
+  "引擎：9 大 L7 协议 · TLS/TLCP 解密 · 双模式 MCP (16 工具)": "Engine: 9 L7 Protocols · TLS/TLCP Decryption · Dual-Mode MCP (16 Tools)",
   "键盘快捷键": "Keyboard Shortcuts",
   "文件与捕获": "File & Capture",
   "打开抓包文件 (.pcap / .pcapng)": "Open capture file (.pcap / .pcapng)",

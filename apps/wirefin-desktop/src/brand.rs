@@ -20,7 +20,9 @@ const WORDMARK_ASPECT: f32 = 768.0 / 204.0;
 
 fn icon_image() -> Arc<Image> {
     static CACHE: OnceLock<Arc<Image>> = OnceLock::new();
-    Arc::clone(CACHE.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, ICON_UI_PNG.to_vec()))))
+    Arc::clone(
+        CACHE.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, ICON_UI_PNG.to_vec()))),
+    )
 }
 
 fn wordmark_image(dark: bool) -> Arc<Image> {

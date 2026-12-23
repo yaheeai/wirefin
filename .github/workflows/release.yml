@@ -32,9 +32,14 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/wirefin dist/
-          cp target/${{ matrix.target }}/release/wirefin-desktop dist/
-          tar -czf wirefin-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist .
+          VER="${GITHUB_REF_NAME#v}"
+          ./scripts/package-macos-app.sh --skip-build \
+            --target-dir "target/${{ matrix.target }}/release" \
+            --out-dir dist \
+            --version "$VER"
+          cp "target/${{ matrix.target }}/release/wirefin" dist/
+          cp scripts/install-mcp.sh dist/
+          tar -czf "wirefin-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist .
       - name: Stage release archives (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

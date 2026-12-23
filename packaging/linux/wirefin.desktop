@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Wirefin
+GenericName=Network Packet Analyzer
+Comment=Flow-first network packet analyzer, multi-protocol dissector, and AI/MCP workbench
+Exec=wirefin-desktop %f
+Icon=wirefin
+Terminal=false
+Categories=Development;Network;Monitor;
+MimeType=application/vnd.tcpdump.pcap;application/x-pcapng;
+StartupNotify=true
+StartupWMClass=wirefin-desktop

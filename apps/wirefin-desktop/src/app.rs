@@ -11790,20 +11790,30 @@ impl WirefinApp {
                             .gap(tokens::SPACE_2)
                             .child(
                                 div()
-                                    .w(px(36.))
-                                    .h(px(36.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(tokens::RADIUS_LG)
-                                    .border_1()
-                                    .border_color(pal.violet_bd)
-                                    .bg(pal.violet_bg)
-                                    .child(wf_icon_colored(
-                                        IconName::Sparkles,
-                                        tokens::ICON_MD,
-                                        pal.violet,
-                                    )),
+                                    .relative()
+                                    .w(px(40.))
+                                    .h(px(40.))
+                                    .child(brand_icon(px(40.)))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right(px(-3.))
+                                            .bottom(px(-3.))
+                                            .w(px(18.))
+                                            .h(px(18.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(pal.violet_bd)
+                                            .bg(pal.surface)
+                                            .child(wf_icon_colored(
+                                                IconName::Sparkles,
+                                                px(10.),
+                                                pal.violet,
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
@@ -16163,7 +16173,7 @@ impl WirefinApp {
                                     .text_size(tokens::FONT_COMPACT)
                                     .text_color(muted)
                                     .child(crate::i18n::tr(
-                                        "后端：macOS libpcap + libproc · MCP stdio",
+                                        "引擎：9 大 L7 协议 · TLS/TLCP 解密 · 双模式 MCP (16 工具)",
                                     )),
                             ),
                     )
@@ -16389,7 +16399,34 @@ impl WirefinApp {
                                         self.t("settings.tab.update"),
                                         self.settings_tab == "update",
                                         cx,
-                                    )),
+                                    ))
+                                    .child(div().flex_1())
+                                    .child(
+                                        h_flex()
+                                            .px(tokens::SPACE_2)
+                                            .pt(tokens::SPACE_2)
+                                            .border_t_1()
+                                            .border_color(pal.border)
+                                            .gap(tokens::SPACE_1_5)
+                                            .items_center()
+                                            .child(brand_icon(px(16.)))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.muted)
+                                                    .child("Wirefin"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(mono)
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(pal.faint)
+                                                    .child(SharedString::from(format!(
+                                                        "v{APP_VERSION}"
+                                                    ))),
+                                            ),
+                                    ),
                             )
                             .child(content),
                     ),
@@ -18752,11 +18789,6 @@ impl WirefinApp {
             }
         );
 
-        let header_icon = if is_downloaded {
-            wf_icon_colored(IconName::Check, tokens::ICON_SM, pal.green)
-        } else {
-            wf_icon_colored(IconName::Download, tokens::ICON_SM, pal.primary)
-        };
         let badge_text = format!("v{APP_VERSION} → v{}", release.version);
         let (badge_fg, badge_bg, badge_bd) = if is_downloaded {
             (pal.green, pal.green_bg, pal.green_bd)
@@ -18870,7 +18902,7 @@ impl WirefinApp {
                                     .min_w_0()
                                     .gap(tokens::SPACE_2)
                                     .items_center()
-                                    .child(header_icon)
+                                    .child(brand_icon(px(24.)))
                                     .child(modal_title(self.t("update.modal.title"), pal))
                                     .child(div().font_family(mono.clone()).child(pill_badge(
                                         badge_text, badge_fg, badge_bg, badge_bd,
@@ -19372,16 +19404,12 @@ impl WirefinApp {
                             .border_color(pal.border)
                             .bg(pal.surface)
                             .shadow_sm()
-                            .child(
-                                div()
-                                    .mb(tokens::SPACE_1)
-                                    .child(brand_lockup(
-                                        px(48.),
-                                        px(32.),
-                                        tokens::SPACE_3,
-                                        cx.theme().mode.is_dark(),
-                                    )),
-                            )
+                            .child(div().mb(tokens::SPACE_1).child(brand_lockup(
+                                px(48.),
+                                px(32.),
+                                tokens::SPACE_3,
+                                cx.theme().mode.is_dark(),
+                            )))
                             .child(
                                 div()
                                     .text_size(tokens::FONT_SUBHEAD)

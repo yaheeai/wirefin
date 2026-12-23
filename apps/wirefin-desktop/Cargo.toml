@@ -36,3 +36,6 @@ wirefin-protocol = { path = "../../crates/wirefin-protocol" }
 
 [dev-dependencies]
 flate2 = "1.1.11"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
