@@ -3511,7 +3511,6 @@ impl WirefinApp {
             flow.app_proto,
             AppProto::Https | AppProto::Tls
         ) || Self::flow_is_tlcp(flow);
-        let is_tlcp_flow = Self::flow_is_tlcp(flow);
         let flow_id_for_key = flow.id;
         let has_decrypted = tls_decrypted.as_ref().is_some_and(|r| r.decrypted_count > 0);
         let tls_badge = tls_decrypted
@@ -3751,11 +3750,7 @@ impl WirefinApp {
                                     Button::new("fs-import-key")
                                         .outline()
                                         .small()
-                                        .label(if is_tlcp_flow {
-                                            crate::i18n::tr("导入 TLCP 密钥…")
-                                        } else {
-                                            crate::i18n::tr("导入 TLS 密钥…")
-                                        })
+                                        .label(crate::i18n::tr("导入密钥…"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.follow_stream_open = false;
                                             this.open_sslkeylog_modal(Some(flow_id_for_key), window, cx);

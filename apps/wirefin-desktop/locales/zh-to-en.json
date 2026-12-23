@@ -310,6 +310,7 @@
   "设为默认": "Set Default",
   "移除": "Remove",
   "当前为加密流量（未导入密钥），握手 SNI 可见，应用数据为密文；导入密钥后即可查看解密明文。": "Encrypted traffic (no key loaded). Handshake SNI is visible while application data is encrypted; import a key to decrypt.",
+  "导入密钥…": "Import Key…",
   "导入 TLCP 密钥…": "Import TLCP Key…",
   "导入 TLS 密钥…": "Import TLS Key…",
   "刷新模型": "Refresh Models",
