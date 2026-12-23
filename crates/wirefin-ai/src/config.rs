@@ -415,6 +415,20 @@ impl ProviderConfig {
         }
     }
 
+    /// Resolves the exact HTTP URL for a streaming chat/generation request.
+    ///
+    /// Identical to [`Self::chat_url`] for OpenAI/Anthropic, and switches Gemini
+    /// from `:generateContent` to `:streamGenerateContent?alt=sse`.
+    pub fn stream_chat_url(&self, model: &str) -> String {
+        let base_url = self.chat_url(model);
+        if self.protocol == ApiProtocol::GeminiGenerateContent
+            && let Some(prefix) = base_url.strip_suffix(":generateContent")
+        {
+            return format!("{prefix}:streamGenerateContent?alt=sse");
+        }
+        base_url
+    }
+
     /// Resolves the HTTP URL used to list available models (honoring explicit `models_url` override).
     pub fn resolved_models_url(&self) -> String {
         if let Some(custom) = self

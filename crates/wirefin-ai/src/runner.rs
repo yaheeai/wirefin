@@ -1,12 +1,22 @@
 //! Zero-dependency LLM HTTP request builders and external CLI agent command runners.
 
 use std::env;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::cli_detect::cli_search_dirs;
 use crate::config::{ApiProtocol, CliAgentConfig, CliAgentKind, ProviderConfig};
 use crate::json::{JsonVal, parse_json};
+
+/// Incremental chunk emitted while streaming an LLM HTTP or CLI response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiStreamChunk {
+    /// Incremental chain-of-thought / reasoning token.
+    Thinking(String),
+    /// Incremental final assistant reply token.
+    Content(String),
+}
 
 /// Prepared HTTP request specification for a direct LLM API call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +46,32 @@ pub fn build_http_request(
     system_prompt: &str,
     user_prompt: &str,
 ) -> HttpChatRequest {
+    build_http_request_inner(provider, model, system_prompt, user_prompt, false)
+}
+
+/// Builds a streaming (SSE) protocol-specific HTTP JSON request across all 4 supported protocols.
+pub fn build_http_stream_request(
+    provider: &ProviderConfig,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> HttpChatRequest {
+    build_http_request_inner(provider, model, system_prompt, user_prompt, true)
+}
+
+fn build_http_request_inner(
+    provider: &ProviderConfig,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    stream: bool,
+) -> HttpChatRequest {
     let (resolved_key, missing_api_key_env) = provider.resolve_api_key();
-    let url = provider.chat_url(model);
+    let url = if stream {
+        provider.stream_chat_url(model)
+    } else {
+        provider.chat_url(model)
+    };
     let proxy_url = provider
         .proxy_url
         .as_deref()
@@ -46,14 +80,18 @@ pub fn build_http_request(
         .map(str::to_string);
     let timeout_secs = provider.effective_timeout_secs();
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    if stream {
+        headers.push(("Accept".to_string(), "text/event-stream".to_string()));
+    }
 
+    let stream_field = if stream { ",\"stream\":true" } else { "" };
     let body_json = match provider.protocol {
         ApiProtocol::OpenAiChatCompletions => {
             if let Some(ref key) = resolved_key {
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")));
             }
             format!(
-                "{{\"model\":{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
+                "{{\"model\":{}{stream_field},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
                 json_escape(model),
                 json_escape(system_prompt),
                 json_escape(user_prompt),
@@ -64,7 +102,7 @@ pub fn build_http_request(
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")));
             }
             format!(
-                "{{\"model\":{},\"instructions\":{},\"input\":{}}}",
+                "{{\"model\":{}{stream_field},\"instructions\":{},\"input\":{}}}",
                 json_escape(model),
                 json_escape(system_prompt),
                 json_escape(user_prompt),
@@ -75,8 +113,9 @@ pub fn build_http_request(
             if let Some(ref key) = resolved_key {
                 headers.push(("x-api-key".to_string(), key.clone()));
             }
+            let max_tokens = if stream { 4096 } else { 1024 };
             format!(
-                "{{\"model\":{},\"max_tokens\":1024,\"system\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}]}}",
+                "{{\"model\":{},\"max_tokens\":{max_tokens}{stream_field},\"system\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}]}}",
                 json_escape(model),
                 json_escape(system_prompt),
                 json_escape(user_prompt),
@@ -196,6 +235,616 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Streams stdout from an external CLI agent incrementally into `on_chunk`, splitting any inline
+/// `<think>...</think>` blocks into [`AiStreamChunk::Thinking`] and supporting cancellation.
+pub fn run_cli_agent_stream<F>(
+    agent: &CliAgentConfig,
+    prompt: &str,
+    cancel: &AtomicBool,
+    mut on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(AiStreamChunk),
+{
+    if !agent.enabled {
+        return Err(format!("CLI Agent「{}」已禁用", agent.display_name));
+    }
+    if agent.executable.trim().is_empty() {
+        return Err(format!(
+            "CLI Agent「{}」未配置可执行文件路径",
+            agent.display_name
+        ));
+    }
+    let inv = build_cli_command(agent, prompt);
+    let mut cmd = Command::new(&inv.program);
+    cmd.args(&inv.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Ok(joined_path) = env::join_paths(cli_search_dirs()) {
+        cmd.env("PATH", joined_path);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 `{}` 失败：{e}", inv.program))?;
+
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err_pipe.read_to_string(&mut s);
+            s
+        })
+    });
+
+    let mut splitter = ThinkTagSplitter::new();
+    let mut emitted_any = false;
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut read_buf = [0u8; 1024];
+        let mut utf8_pending: Vec<u8> = Vec::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                splitter.finish(&mut |c| on_chunk(c));
+                return Ok(());
+            }
+            match stdout.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    utf8_pending.extend_from_slice(&read_buf[..n]);
+                    let text = drain_valid_utf8(&mut utf8_pending);
+                    if !text.is_empty() {
+                        emitted_any = true;
+                        splitter.push(&text, &mut on_chunk);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("读取 `{}` 输出失败：{e}", inv.program));
+                }
+            }
+        }
+        if !utf8_pending.is_empty() {
+            let tail = String::from_utf8_lossy(&utf8_pending).into_owned();
+            if !tail.is_empty() {
+                emitted_any = true;
+                splitter.push(&tail, &mut on_chunk);
+            }
+        }
+    }
+    splitter.finish(&mut on_chunk);
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待 `{}` 退出失败：{e}", inv.program))?;
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if !status.success() && !emitted_any {
+        let detail = stderr_text.trim();
+        return Err(if detail.is_empty() {
+            format!("`{}` 退出码异常：{:?}", inv.program, status.code())
+        } else {
+            format!("`{}` 执行失败：{detail}", inv.program)
+        });
+    }
+    Ok(())
+}
+
+fn drain_valid_utf8(buf: &mut Vec<u8>) -> String {
+    match std::str::from_utf8(buf) {
+        Ok(s) => {
+            let out = s.to_string();
+            buf.clear();
+            out
+        }
+        Err(err) => {
+            let valid_up_to = err.valid_up_to();
+            if valid_up_to > 0 {
+                let out = std::str::from_utf8(&buf[..valid_up_to])
+                    .unwrap_or("")
+                    .to_string();
+                buf.drain(..valid_up_to);
+                out
+            } else if let Some(invalid_len) = err.error_len() {
+                buf.drain(..invalid_len);
+                "\u{FFFD}".to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+/// Streams a prepared HTTP LLM request via `curl -N` (SSE), emitting real-time thinking & content
+/// chunks into `on_chunk`, falling back cleanly to non-streaming JSON responses and HTTP errors.
+pub fn run_http_request_stream<F>(
+    protocol: ApiProtocol,
+    req: &HttpChatRequest,
+    cancel: &AtomicBool,
+    mut on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(AiStreamChunk),
+{
+    const STATUS_SENTINEL: &str = "__WIREFIN_HTTP_STATUS__:";
+
+    if let Some(ref env_var) = req.missing_api_key_env {
+        return Err(format!(
+            "缺少 API 密钥（环境变量 {env_var} 未设置），请在设置中填写 API 密钥"
+        ));
+    }
+
+    let mut curl_cfg = String::new();
+    for (k, v) in &req.headers {
+        curl_cfg.push_str(&format!(
+            "header = {}\n",
+            curl_config_quote(&format!("{k}: {v}"))
+        ));
+    }
+    if let Some(ref proxy) = req.proxy_url
+        && !proxy.trim().is_empty()
+    {
+        curl_cfg.push_str(&format!("proxy = {}\n", curl_config_quote(proxy.trim())));
+    }
+    let timeout_str = req.timeout_secs.clamp(5, 600).to_string();
+
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-N",
+            "--max-time",
+            &timeout_str,
+            "-w",
+            "\n__WIREFIN_HTTP_STATUS__:%{http_code}\n",
+            "-X",
+            "POST",
+            "-K",
+            "-",
+            "--data-binary",
+            &req.body_json,
+            &req.url,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 curl 失败：{e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(curl_cfg.as_bytes())
+            .map_err(|e| format!("写入请求配置失败：{e}"))?;
+    }
+
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err_pipe.read_to_string(&mut s);
+            s
+        })
+    });
+
+    let mut splitter = ThinkTagSplitter::new();
+    let mut http_status: Option<u16> = None;
+    let mut saw_sse_data = false;
+    let mut emitted_any = false;
+    let mut sse_error: Option<String> = None;
+    let mut non_sse_body = String::new();
+
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                splitter.finish(&mut on_chunk);
+                return Ok(());
+            }
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let trimmed_end = line.trim_end_matches(['\r', '\n']);
+                    if let Some(code_str) = trimmed_end.strip_prefix(STATUS_SENTINEL) {
+                        if let Ok(code) = code_str.trim().parse::<u16>()
+                            && (100..=599).contains(&code)
+                        {
+                            http_status = Some(code);
+                        }
+                        continue;
+                    }
+                    if let Some(data_payload) = trimmed_end
+                        .strip_prefix("data:")
+                        .map(str::trim)
+                    {
+                        saw_sse_data = true;
+                        if data_payload.is_empty() || data_payload == "[DONE]" {
+                            continue;
+                        }
+                        match parse_sse_data_line(protocol, data_payload, emitted_any) {
+                            Ok(chunks) => {
+                                for chunk in chunks {
+                                    emitted_any = true;
+                                    match chunk {
+                                        AiStreamChunk::Thinking(t) => {
+                                            if !t.is_empty() {
+                                                on_chunk(AiStreamChunk::Thinking(t));
+                                            }
+                                        }
+                                        AiStreamChunk::Content(c) => {
+                                            if !c.is_empty() {
+                                                splitter.push(&c, &mut on_chunk);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                sse_error = Some(err);
+                            }
+                        }
+                    } else if !trimmed_end.is_empty()
+                        && !trimmed_end.starts_with("event:")
+                        && !trimmed_end.starts_with("id:")
+                        && !trimmed_end.starts_with("retry:")
+                        && !trimmed_end.starts_with(':')
+                    {
+                        non_sse_body.push_str(trimmed_end);
+                        non_sse_body.push('\n');
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("读取流式响应失败：{e}"));
+                }
+            }
+        }
+    }
+    splitter.finish(&mut on_chunk);
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待 curl 响应失败：{e}"))?;
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Some(ref err) = sse_error
+        && !emitted_any
+    {
+        return Err(err.clone());
+    }
+    if !status.success() && !emitted_any {
+        return Err(format!("HTTP 请求失败：{}", stderr_text.trim()));
+    }
+
+    // Fallback: gateway returned an error JSON or ignored `stream: true` and returned a full JSON.
+    if !saw_sse_data || (!emitted_any && !non_sse_body.trim().is_empty()) {
+        let (thinking, content) =
+            parse_http_response_parts_with_status(protocol, http_status, &non_sse_body)?;
+        if let Some(t) = thinking
+            && !t.is_empty()
+        {
+            on_chunk(AiStreamChunk::Thinking(t));
+        }
+        if !content.is_empty() {
+            let mut fb_split = ThinkTagSplitter::new();
+            fb_split.push(&content, &mut on_chunk);
+            fb_split.finish(&mut on_chunk);
+        }
+        return Ok(());
+    }
+
+    if let Some(code) = http_status
+        && code >= 400
+        && !emitted_any
+    {
+        return Err(format_http_error(protocol, code, sse_error.as_deref()));
+    }
+
+    if !emitted_any {
+        return Err("服务端未返回有效内容".to_string());
+    }
+
+    Ok(())
+}
+
+/// Parses a single SSE `data:` JSON payload into zero or more incremental [`AiStreamChunk`]s.
+pub(crate) fn parse_sse_data_line(
+    protocol: ApiProtocol,
+    data_json: &str,
+    already_emitted: bool,
+) -> Result<Vec<AiStreamChunk>, String> {
+    let Ok(root) = parse_json(data_json) else {
+        return Ok(Vec::new());
+    };
+    if let Some(err_msg) = extract_api_error(&root) {
+        return Err(format!("API 返回错误：{err_msg}"));
+    }
+    let event_type = root.get("type").and_then(JsonVal::as_str).unwrap_or("");
+    if event_type == "error" || event_type == "response.failed" {
+        let msg = root
+            .get("response")
+            .and_then(extract_api_error)
+            .or_else(|| {
+                root.get("message")
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "流式生成失败".to_string());
+        return Err(format!("API 返回错误：{msg}"));
+    }
+
+    let mut out = Vec::new();
+    match protocol {
+        ApiProtocol::OpenAiChatCompletions => {
+            if let Some(delta) = root
+                .get("choices")
+                .and_then(JsonVal::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("delta").or_else(|| c.get("message")))
+            {
+                if let Some(r) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(JsonVal::as_str)
+                    && !r.is_empty()
+                {
+                    out.push(AiStreamChunk::Thinking(r.to_string()));
+                }
+                if let Some(c) = delta.get("content").and_then(JsonVal::as_str)
+                    && !c.is_empty()
+                {
+                    out.push(AiStreamChunk::Content(c.to_string()));
+                }
+            }
+        }
+        ApiProtocol::OpenAiResponses => {
+            if matches!(
+                event_type,
+                "response.reasoning_summary_text.delta"
+                    | "response.reasoning_text.delta"
+                    | "response.reasoning.delta"
+            ) {
+                if let Some(d) = root.get("delta").and_then(JsonVal::as_str)
+                    && !d.is_empty()
+                {
+                    out.push(AiStreamChunk::Thinking(d.to_string()));
+                }
+            } else if event_type == "response.output_text.delta" {
+                if let Some(d) = root.get("delta").and_then(JsonVal::as_str)
+                    && !d.is_empty()
+                {
+                    out.push(AiStreamChunk::Content(d.to_string()));
+                }
+            } else if event_type == "response.completed" && !already_emitted {
+                if let Some(resp) = root.get("response") {
+                    if let Some(r) = extract_openai_responses_reasoning(resp) {
+                        out.push(AiStreamChunk::Thinking(r));
+                    }
+                    if let Some(t) = extract_openai_responses_text(resp) {
+                        out.push(AiStreamChunk::Content(t));
+                    }
+                }
+            } else if let Some(delta) = root
+                .get("choices")
+                .and_then(JsonVal::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("delta"))
+            {
+                // Compatibility for gateways emitting Chat Completions SSE on `/responses`.
+                if let Some(r) = delta
+                    .get("reasoning_content")
+                    .or_else(|| delta.get("reasoning"))
+                    .and_then(JsonVal::as_str)
+                    && !r.is_empty()
+                {
+                    out.push(AiStreamChunk::Thinking(r.to_string()));
+                }
+                if let Some(c) = delta.get("content").and_then(JsonVal::as_str)
+                    && !c.is_empty()
+                {
+                    out.push(AiStreamChunk::Content(c.to_string()));
+                }
+            }
+        }
+        ApiProtocol::AnthropicMessages => {
+            if event_type == "content_block_delta"
+                && let Some(delta) = root.get("delta")
+            {
+                let dtype = delta.get("type").and_then(JsonVal::as_str).unwrap_or("");
+                if dtype == "thinking_delta"
+                    && let Some(t) = delta.get("thinking").and_then(JsonVal::as_str)
+                    && !t.is_empty()
+                {
+                    out.push(AiStreamChunk::Thinking(t.to_string()));
+                } else if dtype == "text_delta"
+                    && let Some(t) = delta.get("text").and_then(JsonVal::as_str)
+                    && !t.is_empty()
+                {
+                    out.push(AiStreamChunk::Content(t.to_string()));
+                }
+            }
+        }
+        ApiProtocol::GeminiGenerateContent => {
+            if let Some(parts) = root
+                .get("candidates")
+                .and_then(JsonVal::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(JsonVal::as_array)
+            {
+                for part in parts {
+                    if let Some(t) = part.get("text").and_then(JsonVal::as_str)
+                        && !t.is_empty()
+                    {
+                        if part.get("thought").and_then(JsonVal::as_bool) == Some(true) {
+                            out.push(AiStreamChunk::Thinking(t.to_string()));
+                        } else {
+                            out.push(AiStreamChunk::Content(t.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Stateful streaming splitter for inline `<think>...</think>` reasoning tags emitted by
+/// open-weights models (DeepSeek-R1 distills, Qwen3, Ollama, vLLM).
+pub(crate) struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+}
+
+impl ThinkTagSplitter {
+    pub(crate) fn new() -> Self {
+        Self {
+            in_think: false,
+            pending: String::new(),
+        }
+    }
+
+    pub(crate) fn push<F: FnMut(AiStreamChunk)>(&mut self, text: &str, emit: &mut F) {
+        self.pending.push_str(text);
+        loop {
+            let tag = if self.in_think { "</think>" } else { "<think>" };
+            if let Some(idx) = self.pending.find(tag) {
+                let before = self.pending[..idx].to_string();
+                self.pending.drain(..idx + tag.len());
+                if !before.is_empty() {
+                    if self.in_think {
+                        emit(AiStreamChunk::Thinking(before));
+                    } else {
+                        emit(AiStreamChunk::Content(before));
+                    }
+                }
+                self.in_think = !self.in_think;
+                continue;
+            }
+            // Keep up to `tag.len() - 1` trailing bytes that might form a split prefix of `tag`.
+            let keep = trailing_tag_prefix_len(&self.pending, tag);
+            let flush_len = self.pending.len().saturating_sub(keep);
+            if flush_len > 0 {
+                let chunk = self.pending[..flush_len].to_string();
+                self.pending.drain(..flush_len);
+                if self.in_think {
+                    emit(AiStreamChunk::Thinking(chunk));
+                } else {
+                    emit(AiStreamChunk::Content(chunk));
+                }
+            }
+            break;
+        }
+    }
+
+    pub(crate) fn finish<F: FnMut(AiStreamChunk)>(&mut self, emit: &mut F) {
+        if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            if self.in_think {
+                emit(AiStreamChunk::Thinking(tail));
+            } else {
+                emit(AiStreamChunk::Content(tail));
+            }
+        }
+    }
+}
+
+fn trailing_tag_prefix_len(s: &str, tag: &str) -> usize {
+    let max_k = (tag.len() - 1).min(s.len());
+    for k in (1..=max_k).rev() {
+        if s.is_char_boundary(s.len() - k) && s.ends_with(&tag[..k]) {
+            return k;
+        }
+    }
+    0
+}
+
+fn parse_http_response_parts_with_status(
+    protocol: ApiProtocol,
+    status_code: Option<u16>,
+    body_json: &str,
+) -> Result<(Option<String>, String), String> {
+    let content = parse_http_response_with_status(protocol, status_code, body_json)?;
+    let thinking = parse_json(body_json.trim()).ok().and_then(|root| match protocol {
+        ApiProtocol::OpenAiChatCompletions => root
+            .get("choices")
+            .and_then(JsonVal::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+            .and_then(JsonVal::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ApiProtocol::OpenAiResponses => extract_openai_responses_reasoning(&root),
+        ApiProtocol::AnthropicMessages => root.get("content").and_then(JsonVal::as_array).and_then(
+            |blocks| {
+                let parts: Vec<&str> = blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(JsonVal::as_str) == Some("thinking"))
+                    .filter_map(|b| b.get("thinking").and_then(JsonVal::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join("\n"))
+            },
+        ),
+        ApiProtocol::GeminiGenerateContent => root
+            .get("candidates")
+            .and_then(JsonVal::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(JsonVal::as_array)
+            .and_then(|parts| {
+                let thoughts: Vec<&str> = parts
+                    .iter()
+                    .filter(|p| p.get("thought").and_then(JsonVal::as_bool) == Some(true))
+                    .filter_map(|p| p.get("text").and_then(JsonVal::as_str))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                (!thoughts.is_empty()).then(|| thoughts.join("\n"))
+            }),
+    });
+    Ok((thinking, content))
+}
+
+fn extract_openai_responses_reasoning(root: &JsonVal) -> Option<String> {
+    let output = root.get("output")?.as_array()?;
+    let mut parts: Vec<String> = Vec::new();
+    for item in output {
+        if item.get("type").and_then(JsonVal::as_str) != Some("reasoning") {
+            continue;
+        }
+        for field in ["summary", "content"] {
+            if let Some(arr) = item.get(field).and_then(JsonVal::as_array) {
+                for entry in arr {
+                    if let Some(t) = entry.get("text").and_then(JsonVal::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
 /// Executes a prepared HTTP LLM request via system `curl`, passing headers and optional proxy
@@ -826,5 +1475,116 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k == "X-Title" && v == "Wirefin"));
+
+        let sreq = build_http_stream_request(&p, "deepseek-chat", "sys", "hi");
+        assert!(sreq.body_json.contains("\"stream\":true"));
+        assert!(sreq
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Accept" && v == "text/event-stream"));
+    }
+
+    #[test]
+    fn parses_sse_streaming_chunks_and_think_tags() {
+        // 1. OpenAI Chat Completions with DeepSeek reasoning_content + content
+        let r_chunks = parse_sse_data_line(
+            ApiProtocol::OpenAiChatCompletions,
+            r#"{"choices":[{"delta":{"reasoning_content":"先看三次握手"}}]}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            r_chunks,
+            vec![AiStreamChunk::Thinking("先看三次握手".to_string())]
+        );
+
+        let c_chunks = parse_sse_data_line(
+            ApiProtocol::OpenAiChatCompletions,
+            r#"{"choices":[{"delta":{"content":"结论：服务端发送了 RST"}}]}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            c_chunks,
+            vec![AiStreamChunk::Content("结论：服务端发送了 RST".to_string())]
+        );
+
+        // 2. OpenAI Responses reasoning + output_text deltas
+        assert_eq!(
+            parse_sse_data_line(
+                ApiProtocol::OpenAiResponses,
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"检查 RTT"}"#,
+                false,
+            )
+            .unwrap(),
+            vec![AiStreamChunk::Thinking("检查 RTT".to_string())]
+        );
+        assert_eq!(
+            parse_sse_data_line(
+                ApiProtocol::OpenAiResponses,
+                r#"{"type":"response.output_text.delta","delta":"平均延迟 12ms"}"#,
+                true,
+            )
+            .unwrap(),
+            vec![AiStreamChunk::Content("平均延迟 12ms".to_string())]
+        );
+
+        // 3. Anthropic thinking_delta + text_delta
+        assert_eq!(
+            parse_sse_data_line(
+                ApiProtocol::AnthropicMessages,
+                r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Step 1"}}"#,
+                false,
+            )
+            .unwrap(),
+            vec![AiStreamChunk::Thinking("Step 1".to_string())]
+        );
+        assert_eq!(
+            parse_sse_data_line(
+                ApiProtocol::AnthropicMessages,
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Answer"}}"#,
+                true,
+            )
+            .unwrap(),
+            vec![AiStreamChunk::Content("Answer".to_string())]
+        );
+
+        // 4. Gemini thought + normal part
+        assert_eq!(
+            parse_sse_data_line(
+                ApiProtocol::GeminiGenerateContent,
+                r#"{"candidates":[{"content":{"parts":[{"text":"Thinking","thought":true},{"text":"Final"}]}}]}"#,
+                false,
+            )
+            .unwrap(),
+            vec![
+                AiStreamChunk::Thinking("Thinking".to_string()),
+                AiStreamChunk::Content("Final".to_string()),
+            ]
+        );
+
+        // 5. ThinkTagSplitter across awkward split boundaries
+        let mut splitter = ThinkTagSplitter::new();
+        let mut collected = Vec::new();
+        for piece in ["<th", "ink>分析中", "...</th", "ink>最终", "结论"] {
+            splitter.push(piece, &mut |c| collected.push(c));
+        }
+        splitter.finish(&mut |c| collected.push(c));
+        let thinking: String = collected
+            .iter()
+            .filter_map(|c| match c {
+                AiStreamChunk::Thinking(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content: String = collected
+            .iter()
+            .filter_map(|c| match c {
+                AiStreamChunk::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thinking, "分析中...");
+        assert_eq!(content, "最终结论");
     }
 }

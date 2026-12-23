@@ -19,8 +19,9 @@ pub use context::{AiAttachment, AiContextScope, build_flow_digest};
 pub use persist::{default_settings_path, load_settings, save_settings};
 pub use redactor::SecretRedactor;
 pub use runner::{
-    CliInvocation, HttpChatRequest, build_cli_command, build_http_request, parse_http_response,
-    run_cli_agent, run_http_request,
+    AiStreamChunk, CliInvocation, HttpChatRequest, build_cli_command, build_http_request,
+    build_http_stream_request, parse_http_response, run_cli_agent, run_cli_agent_stream,
+    run_http_request, run_http_request_stream,
 };
 
 #[cfg(test)]
