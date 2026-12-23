@@ -3436,6 +3436,7 @@ impl WirefinApp {
         div().bg(pal.shell).child(
             TitleBar::new().child(left_area).child(
                 h_flex()
+                    .pr(tokens::SPACE_3)
                     .gap(tokens::SPACE_1)
                     .items_center()
                     .when_some(update_pill, |el, (icon, label, active, fg, bg, bd, start_dl)| {
