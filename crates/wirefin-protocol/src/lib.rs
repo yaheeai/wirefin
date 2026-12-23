@@ -1,7 +1,12 @@
 //! Zero-copy L1-L7 protocol dissection outputting top-down `L7 -> L4 -> L3 -> L2 -> L1` layers.
 
+pub mod hpack;
+pub mod http1_stream;
+pub mod http2;
 pub mod l2_l4;
 pub mod l7;
+pub mod payload;
+pub mod reassembly;
 
 use std::sync::Arc;
 
@@ -9,10 +14,22 @@ use wirefin_core::{
     AppProto, CoreError, DecodedPacket, Direction, Endpoint, RawPacket, TransportProto,
 };
 
+pub use hpack::{HpackDecoder, huffman_decode, huffman_encode};
+pub use http1_stream::{dissect_http1_streams, looks_like_http1, parse_http1_messages};
+pub use http2::{H2FlowAnalysis, H2FrameSummary, HTTP2_CLIENT_PREFACE, dissect_http2_streams, looks_like_http2};
 pub use l2_l4::{LowerLayers, TcpFlags, dissect_lower_layers};
 pub use l7::{
     DissectContext, DnsDissector, Http1Dissector, L7Meta, L7Output, ProtocolDissector,
     TlsDissector, dissect_builtin_l7,
+};
+pub use payload::{
+    DecodedPayload, HttpMessage, HttpTransaction, HttpVersion, MAX_DECOMPRESSED_BYTES,
+    MultipartPart, ReassembledStream, StreamSegment, decode_payload, decode_query_params,
+    decompress_body, parse_urlencoded_pairs,
+};
+pub use reassembly::{
+    MAX_REASSEMBLED_STREAM_BYTES, TcpFlowStreams, TcpSegmentInput, extract_tcp_segment_info,
+    reassemble_directional_tcp, reassemble_tcp_flow,
 };
 
 /// Combined output consumed by `wirefin-analyzer` without reparsing packet bytes.

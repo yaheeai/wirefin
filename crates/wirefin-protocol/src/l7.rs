@@ -572,14 +572,29 @@ impl ProtocolDissector for Http1Dissector {
             return None;
         }
         let payload = ctx.payload();
-        let text = std::str::from_utf8(payload).ok()?;
-        let first_line_end = text.find("\r\n").or_else(|| text.find('\n'))?;
-        let first_line = &text[..first_line_end];
         let base = ctx.payload_range.start;
+
+        // Split header block and body on raw bytes so binary/gzip bodies don't reject HTTP/1.x packets.
+        let (header_block_end, body_offset) =
+            if let Some(pos) = find_bytes(payload, b"\r\n\r\n") {
+                (pos, Some(pos + 4))
+            } else if let Some(pos) = find_bytes(payload, b"\n\n") {
+                (pos, Some(pos + 2))
+            } else {
+                (payload.len(), None)
+            };
+
+        let header_bytes = &payload[..header_block_end];
+        let header_text = String::from_utf8_lossy(header_bytes);
+        let first_line_end = header_text
+            .find("\r\n")
+            .or_else(|| header_text.find('\n'))
+            .unwrap_or(header_text.len());
+        let first_line = &header_text[..first_line_end];
 
         let is_request = matches!(
             first_line.split_whitespace().next(),
-            Some("GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS")
+            Some("GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE")
         ) && first_line.contains("HTTP/1.");
         let is_response = first_line.starts_with("HTTP/1.");
 
@@ -608,6 +623,14 @@ impl ProtocolDissector for Http1Dissector {
                 byte_range: ByteRange::new(base, base + first_line_end),
                 source: ByteSource::Frame,
             });
+            for (qk, qv) in crate::payload::decode_query_params(path) {
+                fields.push(FieldSpan {
+                    name: format!("Query Param ({qk})"),
+                    value: qv,
+                    byte_range: ByteRange::new(base, base + first_line_end),
+                    source: ByteSource::Frame,
+                });
+            }
             ("HTTP/1.1 (Request)".to_string(), format!("{method} {path}"))
         } else {
             let mut parts = first_line.split_whitespace();
@@ -624,35 +647,95 @@ impl ProtocolDissector for Http1Dissector {
         };
 
         let mut headers = Vec::new();
-        let header_sep = text.find("\r\n\r\n");
-        let header_block_end = header_sep.unwrap_or(text.len());
-        let mut line_start = first_line_end
-            + if text[first_line_end..].starts_with("\r\n") {
-                2
-            } else {
-                1
-            };
-        while line_start < header_block_end {
-            let rel_end = text[line_start..header_block_end]
-                .find("\r\n")
-                .or_else(|| text[line_start..header_block_end].find('\n'))
-                .unwrap_or(header_block_end - line_start);
-            let line = &text[line_start..line_start + rel_end];
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim();
-                let val = v.trim();
-                if key.eq_ignore_ascii_case("host") {
-                    meta.http_host = Some(val.to_string());
+        let mut content_type: Option<String> = None;
+        let mut content_encoding: Option<String> = None;
+        if first_line_end < header_text.len() {
+            let mut line_start = first_line_end
+                + if header_text[first_line_end..].starts_with("\r\n") {
+                    2
+                } else {
+                    1
+                };
+            while line_start < header_text.len() {
+                let slice = &header_text[line_start..];
+                let (rel_end, sep_len) = if let Some(pos) = slice.find("\r\n") {
+                    (pos, 2)
+                } else if let Some(pos) = slice.find('\n') {
+                    (pos, 1)
+                } else {
+                    (slice.len(), 0)
+                };
+                let line = &slice[..rel_end];
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("host") {
+                        meta.http_host = Some(val.to_string());
+                    } else if key.eq_ignore_ascii_case("content-type") {
+                        content_type = Some(val.to_string());
+                    } else if key.eq_ignore_ascii_case("content-encoding") {
+                        content_encoding = Some(val.to_string());
+                    }
+                    fields.push(FieldSpan {
+                        name: key.to_string(),
+                        value: val.to_string(),
+                        byte_range: ByteRange::new(base + line_start, base + line_start + rel_end),
+                        source: ByteSource::Frame,
+                    });
+                    headers.push((key.to_string(), val.to_string()));
                 }
-                fields.push(FieldSpan {
-                    name: key.to_string(),
-                    value: val.to_string(),
-                    byte_range: ByteRange::new(base + line_start, base + line_start + rel_end),
-                    source: ByteSource::Frame,
-                });
-                headers.push((key.to_string(), val.to_string()));
+                if sep_len == 0 {
+                    break;
+                }
+                line_start += rel_end + sep_len;
             }
-            line_start += rel_end + 2;
+        }
+
+        let (body_slice, body_start_offset) = match body_offset {
+            Some(off) if off < payload.len() => (&payload[off..], Some(off)),
+            _ => (&[][..], None),
+        };
+
+        let mut decoded_body_text: Option<String> = None;
+        if let Some(off) = body_start_offset {
+            let mut body_meta = Vec::new();
+            if let Some(ct) = content_type.as_deref() {
+                let mime = ct.split(';').next().unwrap_or(ct).trim();
+                if !mime.is_empty() {
+                    body_meta.push(mime.to_string());
+                }
+            }
+            if let Some(ce) = content_encoding.as_deref() {
+                let enc = ce.trim();
+                if !enc.is_empty() {
+                    body_meta.push(enc.to_string());
+                }
+            }
+            let body_label = if body_meta.is_empty() {
+                format!("{} bytes", body_slice.len())
+            } else {
+                format!("{} bytes ({})", body_slice.len(), body_meta.join(", "))
+            };
+            fields.push(FieldSpan {
+                name: "Body".to_string(),
+                value: body_label,
+                byte_range: ByteRange::new(base + off, base + payload.len()),
+                source: ByteSource::Frame,
+            });
+
+            let (decompressed, err) =
+                crate::payload::decompress_body(body_slice, content_encoding.as_deref());
+            if err.is_none()
+                && let Ok(text) = std::str::from_utf8(&decompressed)
+            {
+                let ctrl = text
+                    .chars()
+                    .filter(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                    .count();
+                if ctrl == 0 {
+                    decoded_body_text = Some(text.to_string());
+                }
+            }
         }
 
         let curl = if is_request {
@@ -665,15 +748,30 @@ impl ProtocolDissector for Http1Dissector {
                     cmd.push_str(&format!(" -H '{k}: {v}'"));
                 }
             }
+            if let Some(body_str) = decoded_body_text.as_deref()
+                && !body_str.is_empty()
+                && body_str.len() <= 2048
+            {
+                let escaped = body_str.replace('\'', "'\\''");
+                cmd.push_str(&format!(" -d '{escaped}'"));
+            }
             Some(cmd)
         } else {
             None
         };
 
-        let preview = if text.len() > 240 {
-            format!("{}…", &text[..240])
+        let full_preview = match decoded_body_text.as_deref() {
+            Some(body_str) if !body_str.is_empty() => format!("{header_text}\r\n\r\n{body_str}"),
+            _ if !body_slice.is_empty() => {
+                format!("{header_text}\r\n\r\n[{} bytes binary/encoded body]", body_slice.len())
+            }
+            _ => header_text.into_owned(),
+        };
+        let preview = if full_preview.chars().count() > 240 {
+            let truncated: String = full_preview.chars().take(240).collect();
+            format!("{truncated}…")
         } else {
-            text.to_string()
+            full_preview
         };
 
         Some(L7Output {
@@ -690,5 +788,75 @@ impl ProtocolDissector for Http1Dissector {
             curl,
             meta,
         })
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    use super::*;
+
+    #[test]
+    fn http1_dissector_parses_gzip_body_and_query_params() {
+        let raw_json = br#"{"ok":true}"#;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw_json).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(
+            b"POST /api/save?dry_run=1 HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n\r\n",
+        );
+        let body_start = payload.len();
+        payload.extend_from_slice(&gz);
+
+        let ctx = DissectContext {
+            frame: &payload,
+            payload_range: ByteRange::new(0, payload.len()),
+            transport: TransportProto::Tcp,
+            src_port: 50000,
+            dst_port: 80,
+        };
+        let out = Http1Dissector.dissect(&ctx).expect("should parse gzip HTTP/1.1");
+        assert_eq!(out.proto, AppProto::Http1);
+        assert_eq!(out.meta.http_method.as_deref(), Some("POST"));
+        assert!(
+            out.layer
+                .fields
+                .iter()
+                .any(|f| f.name == "Query Param (dry_run)" && f.value == "1")
+        );
+        let body_field = out
+            .layer
+            .fields
+            .iter()
+            .find(|f| f.name == "Body")
+            .expect("body field");
+        assert_eq!(body_field.byte_range, ByteRange::new(body_start, payload.len()));
+        assert!(body_field.value.contains("application/json"));
+        assert!(body_field.value.contains("gzip"));
+        assert!(
+            out.payload_preview
+                .as_deref()
+                .unwrap()
+                .contains("{\"ok\":true}")
+        );
+        assert!(
+            out.curl
+                .as_deref()
+                .unwrap()
+                .contains("-d '{\"ok\":true}'")
+        );
     }
 }

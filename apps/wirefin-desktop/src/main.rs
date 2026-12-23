@@ -2,6 +2,7 @@ mod app;
 mod app_menus;
 mod display_filter;
 mod expert_info;
+mod flow_dissect;
 mod i18n;
 mod layout_tree;
 mod settings;

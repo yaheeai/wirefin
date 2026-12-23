@@ -38,9 +38,11 @@ use wirefin_capture::{
     check_capture_permission, default_interfaces,
 };
 use wirefin_core::{
-    AppProto, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange, LayerLevel,
-    LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder, StageId, TimeDisplayMode,
+    AppProto, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange,
+    LayerLevel, LayerNode, LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder,
+    StageId, TimeDisplayMode,
 };
+use wirefin_protocol::DecodedPayload;
 
 use crate::app_menus::{
     AppMenuState, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
@@ -54,6 +56,7 @@ use crate::expert_info::{
     ExpertSeverity, LatencyLevel, classify_latency, collect_expert_info, diagnose_packet,
     highest_packet_severity, latency_share_pct,
 };
+use crate::flow_dissect::{FlowDeepAnalysis, PacketPayloadInspect, analyze_flow_deep};
 use crate::i18n::{self, LanguagePreference, UiLang};
 use crate::layout_tree::{DropZone, FloatingRect, LayoutNode, PaneKind, SplitAxis, compute_drop_zone};
 use crate::settings::{AppSettings, Sm2KeyBinding, ThemePreference};
@@ -79,7 +82,7 @@ use crate::ui_kit::modal::{
 use crate::ui_kit::panel::pane_header;
 use crate::ui_kit::platform_shortcut;
 use crate::ui_tokens::{
-    apply_wirefin_theme, layer_badge_colors, proto_badge_colors, tokens, ui_palette,
+    UiPalette, apply_wirefin_theme, layer_badge_colors, proto_badge_colors, tokens, ui_palette,
 };
 use crate::updater::{
     UpdatePhase, UpdateReleaseInfo, check_for_update_blocking, download_update_blocking,
@@ -684,7 +687,11 @@ pub(crate) struct WirefinApp {
     hovered_flow_dot: Option<usize>,
     hovered_tf_dot: Option<usize>,
     follow_stream_open: bool,
-    follow_stream_hex: bool,
+    follow_stream_mode: &'static str,
+    packet_payload_tab: &'static str,
+    packet_hex_source: &'static str,
+    decrypt_cache_epoch: u64,
+    cached_deep_flow: Option<(FlowId, usize, u64, FlowDeepAnalysis)>,
     expert_info_open: bool,
     expert_info_filter: Option<ExpertSeverity>,
     stats_open: bool,
@@ -997,7 +1004,11 @@ impl WirefinApp {
             hovered_flow_dot: None,
             hovered_tf_dot: None,
             follow_stream_open: false,
-            follow_stream_hex: false,
+            follow_stream_mode: "text",
+            packet_payload_tab: "pretty",
+            packet_hex_source: "frame",
+            decrypt_cache_epoch: 0,
+            cached_deep_flow: None,
             expert_info_open: false,
             expert_info_filter: None,
             stats_open: false,
@@ -1036,6 +1047,42 @@ impl WirefinApp {
             #[cfg(not(target_os = "macos"))]
             app_menu_bar,
         }
+    }
+
+    fn invalidate_deep_flow_cache(&mut self) {
+        self.decrypt_cache_epoch = self.decrypt_cache_epoch.wrapping_add(1);
+        self.cached_deep_flow = None;
+    }
+
+    fn ensure_current_flow_deep_cached(&mut self) {
+        let Some(flow_idx) = self
+            .selection
+            .selected_flow
+            .and_then(|fid| self.flows.iter().position(|f| f.id == fid))
+        else {
+            self.cached_deep_flow = None;
+            return;
+        };
+        let fid = self.flows[flow_idx].id;
+        let pkt_count = self.flows[flow_idx].packet_count();
+        let epoch = self.decrypt_cache_epoch;
+        if let Some((cfid, ccnt, cepoch, _)) = &self.cached_deep_flow
+            && *cfid == fid
+            && *ccnt == pkt_count
+            && *cepoch == epoch
+        {
+            return;
+        }
+        let tls_dec = self.decrypt_flow_effective(&self.flows[flow_idx]);
+        let deep = analyze_flow_deep(&self.flows[flow_idx], tls_dec.as_ref());
+        self.cached_deep_flow = Some((fid, pkt_count, epoch, deep));
+    }
+
+    fn current_flow_deep(&self) -> Option<&FlowDeepAnalysis> {
+        let flow = self.current_flow()?;
+        let (cfid, ccnt, cepoch, deep) = self.cached_deep_flow.as_ref()?;
+        (*cfid == flow.id && *ccnt == flow.packet_count() && *cepoch == self.decrypt_cache_epoch)
+            .then_some(deep)
     }
 
     fn refresh_expert_counts(&mut self) {
@@ -1219,6 +1266,7 @@ impl WirefinApp {
                 };
                 self.sslkeylog_status = msg.clone();
                 self.update_status = msg;
+                self.invalidate_deep_flow_cache();
             }
             Err(err) => {
                 self.sslkeylog_status = err;
@@ -1242,6 +1290,7 @@ impl WirefinApp {
                 self.tlcp_keylog = Some(log);
                 self.sslkeylog_status = msg.clone();
                 self.update_status = msg;
+                self.invalidate_deep_flow_cache();
             }
             Err(err) => {
                 self.sslkeylog_status = err;
@@ -1286,6 +1335,7 @@ impl WirefinApp {
                 );
                 self.sslkeylog_status = msg.clone();
                 self.update_status = msg;
+                self.invalidate_deep_flow_cache();
             }
             Err(err) => {
                 self.sslkeylog_status = err;
@@ -1309,6 +1359,7 @@ impl WirefinApp {
                 }
             }
             let _ = self.app_settings.save();
+            self.invalidate_deep_flow_cache();
             cx.notify();
         }
     }
@@ -1331,6 +1382,7 @@ impl WirefinApp {
                 "Removed SM2 key binding ({})",
                 removed.endpoint
             );
+            self.invalidate_deep_flow_cache();
             cx.notify();
         }
     }
@@ -1382,6 +1434,7 @@ impl WirefinApp {
         } else {
             errs.join(" · ")
         };
+        self.invalidate_deep_flow_cache();
         cx.notify();
     }
 
@@ -1840,17 +1893,30 @@ impl WirefinApp {
                 }
             }
         }
-        let payload_text = self
-            .decrypt_flow_effective(flow)
-            .and_then(|dec| dec.by_packet.get(&pkt.id).cloned())
-            .map(|plain| format_decrypted_text(&plain, 1200))
-            .or_else(|| extract_full_l7_text(pkt, 1200))
+        let deep_for_flow = self
+            .current_flow_deep()
+            .filter(|_| self.selection.selected_flow == Some(flow.id))
+            .cloned()
+            .unwrap_or_else(|| {
+                let dec = self.decrypt_flow_effective(flow);
+                analyze_flow_deep(flow, dec.as_ref())
+            });
+        let payload_text = deep_for_flow
+            .packet_payload_for(pkt)
+            .and_then(|ins| ins.payload.formatted_text().or(ins.raw_text))
+            .or_else(|| {
+                deep_for_flow
+                    .decrypted_by_packet
+                    .get(&pkt.id)
+                    .map(|plain| format_decrypted_text(plain, 1600))
+            })
+            .or_else(|| extract_full_l7_text(pkt, 1600))
             .or_else(|| pkt.payload_preview.clone());
         if let Some(p) = payload_text
             && !p.trim().is_empty()
         {
             out.push_str("  payload:\n");
-            for line in redactor.redact_text(&p).lines().take(24) {
+            for line in redactor.redact_text(&p).lines().take(32) {
                 out.push_str("    ");
                 out.push_str(line);
                 out.push('\n');
@@ -1904,7 +1970,21 @@ impl WirefinApp {
                     if included_flows.insert(fid)
                         && let Some(flow) = self.flows.iter().find(|f| f.id == fid)
                     {
-                        parts.push(build_flow_digest(flow, &redactor));
+                        let mut flow_text = build_flow_digest(flow, &redactor);
+                        let deep = self
+                            .current_flow_deep()
+                            .filter(|_| self.selection.selected_flow == Some(fid))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                let dec = self.decrypt_flow_effective(flow);
+                                analyze_flow_deep(flow, dec.as_ref())
+                            });
+                        let tx_digest = deep.ai_transactions_digest(&redactor, 6);
+                        if !tx_digest.is_empty() {
+                            flow_text.push_str("\nDecoded HTTP / Payload Transactions:\n");
+                            flow_text.push_str(&tx_digest);
+                        }
+                        parts.push(flow_text);
                     }
                 }
                 AiAttachment::Packet { flow_id, packet_id } => {
@@ -2188,6 +2268,7 @@ impl WirefinApp {
             self.stop_live_capture(cx);
         }
         self.flows.clear();
+        self.invalidate_deep_flow_cache();
         self.refresh_expert_counts();
         self.pinned_flows.clear();
         self.flows_render_limit = 120;
@@ -2214,6 +2295,7 @@ impl WirefinApp {
         {
             Ok(capture) => {
                 self.flows = analyze_packets(&capture.packets);
+                self.invalidate_deep_flow_cache();
                 self.refresh_expert_counts();
                 let mut dsb_log: Option<SslKeyLog> = None;
                 for secret_text in &capture.tls_keylog_secrets {
@@ -2359,6 +2441,7 @@ impl WirefinApp {
                 src.stop();
             });
             self.flows.clear();
+            self.invalidate_deep_flow_cache();
             self.refresh_expert_counts();
             self.pinned_flows.clear();
             self.flows_render_limit = 120;
@@ -2438,6 +2521,7 @@ impl WirefinApp {
         let prev_flow = self.selection.selected_flow;
         let prev_pkt = self.selection.selected_packet;
         self.flows = analyze_packets(&snapshot);
+        self.invalidate_deep_flow_cache();
         self.refresh_expert_counts();
         self.last_captured_len = pkt_count;
         self.source_label = crate::tr_fmt!("实时抓包 · {} ({pkt_count} pkts)", "Live capture · {} ({pkt_count} pkts)", self.selected_iface);
@@ -3429,7 +3513,9 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
-        let hex_mode = self.follow_stream_hex;
+        let mode = self.follow_stream_mode;
+        let hex_mode = mode == "hex";
+        let json_mode = mode == "json";
 
         let Some(flow) = self.current_flow() else {
             return div().id("follow-stream-empty");
@@ -3437,7 +3523,17 @@ impl WirefinApp {
 
         let title = format!("Follow Stream · {} ↔ {}", flow.key.client, flow.key.server);
         let proto = flow.app_proto.label();
-        let tls_decrypted = self.decrypt_flow_effective(flow);
+        let owned_deep;
+        let deep = if let Some(cached) = self.current_flow_deep() {
+            cached
+        } else {
+            let tls_dec = self.decrypt_flow_effective(flow);
+            owned_deep = analyze_flow_deep(flow, tls_dec.as_ref());
+            &owned_deep
+        };
+        let tx_count = deep.transactions.len();
+        let has_decrypted = deep.is_decrypted_stream;
+        let default_scheme = if has_decrypted { "https" } else { "http" };
 
         const MAX_STREAM_CHUNKS: usize = 120;
         const MAX_STREAM_TEXT_CHARS: usize = 16_384;
@@ -3446,89 +3542,102 @@ impl WirefinApp {
         let mut copy_buf = String::new();
         let mut truncated = false;
 
-        'outer: for st in &flow.stages {
-            for pkt in &st.packets {
-                let text = if hex_mode {
-                    let slice = &pkt.raw_bytes[..pkt.raw_bytes.len().min(256)];
-                    if slice.is_empty() {
+        if json_mode {
+            let mut all_tx_vals: Vec<serde_json::Value> = Vec::new();
+            for tx in &deep.transactions {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&tx.to_pretty_json()) {
+                    all_tx_vals.push(v);
+                }
+            }
+            copy_buf = serde_json::to_string_pretty(&all_tx_vals).unwrap_or_else(|_| "[]".into());
+        } else {
+            'outer: for st in &flow.stages {
+                for pkt in &st.packets {
+                    let text = if hex_mode {
+                        let slice = &pkt.raw_bytes[..pkt.raw_bytes.len().min(256)];
+                        if slice.is_empty() {
+                            continue;
+                        }
+                        let mut h = format_raw_hex(slice);
+                        if pkt.raw_bytes.len() > 256 {
+                            h.push_str(&format!(
+                                "\n… (截断显示前 256 / 共 {} B)",
+                                pkt.raw_bytes.len()
+                            ));
+                        }
+                        h
+                    } else if let Some(plain_bytes) = deep.decrypted_by_packet.get(&pkt.id) {
+                        format_decrypted_text(plain_bytes, MAX_STREAM_TEXT_CHARS)
+                    } else if let Some(full_l7) = extract_full_l7_text(pkt, MAX_STREAM_TEXT_CHARS) {
+                        full_l7
+                    } else if let Some(ref preview) = pkt.payload_preview
+                        && !preview.trim().is_empty()
+                    {
+                        preview.clone()
+                    } else {
                         continue;
-                    }
-                    let mut h = format_raw_hex(slice);
-                    if pkt.raw_bytes.len() > 256 {
-                        h.push_str(&format!(
-                            "\n… (截断显示前 256 / 共 {} B)",
-                            pkt.raw_bytes.len()
+                    };
+
+                    total_bytes += pkt.wire_len as usize;
+                    let dir_tag = match pkt.direction {
+                        Direction::Outbound => "C→S",
+                        Direction::Inbound => "S→C",
+                        Direction::Retransmission => "RET",
+                        Direction::Error => "ERR",
+                    };
+                    if copy_buf.len() < 120_000 {
+                        copy_buf.push_str(&format!(
+                            "[{dir_tag} #{} +{} {}B]\n{}\n\n",
+                            pkt.frame_no,
+                            format_duration_ns(pkt.rel_ns),
+                            pkt.wire_len,
+                            text
                         ));
                     }
-                    h
-                } else if let Some(plain_bytes) = tls_decrypted
-                    .as_ref()
-                    .and_then(|r| r.by_packet.get(&pkt.id))
-                {
-                    format_decrypted_text(plain_bytes, MAX_STREAM_TEXT_CHARS)
-                } else if let Some(full_l7) = extract_full_l7_text(pkt, MAX_STREAM_TEXT_CHARS) {
-                    full_l7
-                } else if let Some(ref preview) = pkt.payload_preview
-                    && !preview.trim().is_empty()
-                {
-                    preview.clone()
-                } else {
-                    continue;
-                };
-
-                total_bytes += pkt.wire_len as usize;
-                let dir_tag = match pkt.direction {
-                    Direction::Outbound => "C→S",
-                    Direction::Inbound => "S→C",
-                    Direction::Retransmission => "RET",
-                    Direction::Error => "ERR",
-                };
-                if copy_buf.len() < 120_000 {
-                    copy_buf.push_str(&format!(
-                        "[{dir_tag} #{} +{} {}B]\n{}\n\n",
+                    chunks.push((
+                        pkt.id,
                         pkt.frame_no,
-                        format_duration_ns(pkt.rel_ns),
-                        pkt.wire_len,
-                        text
+                        pkt.rel_ns,
+                        pkt.direction,
+                        pkt.wire_len as usize,
+                        text,
                     ));
-                }
-                chunks.push((
-                    pkt.id,
-                    pkt.frame_no,
-                    pkt.rel_ns,
-                    pkt.direction,
-                    pkt.wire_len as usize,
-                    text,
-                ));
-                if chunks.len() >= MAX_STREAM_CHUNKS {
-                    truncated = true;
-                    break 'outer;
+                    if chunks.len() >= MAX_STREAM_CHUNKS {
+                        truncated = true;
+                        break 'outer;
+                    }
                 }
             }
         }
 
-        let is_encrypted_proto = matches!(
-            flow.app_proto,
-            AppProto::Https | AppProto::Tls
-        ) || Self::flow_is_tlcp(flow);
+        let is_encrypted_proto = matches!(flow.app_proto, AppProto::Https | AppProto::Tls)
+            || Self::flow_is_tlcp(flow);
         let flow_id_for_key = flow.id;
-        let has_decrypted = tls_decrypted.as_ref().is_some_and(|r| r.decrypted_count > 0);
-        let tls_badge = tls_decrypted
-            .as_ref()
-            .filter(|r| r.decrypted_count > 0)
-            .map(|r| format!(" · 已解密 {} 条 ({})", r.decrypted_count, r.cipher_name))
+        let tls_badge = deep
+            .decrypted_cipher
+            .map(|cipher| format!(" · 已解密 ({cipher})"))
             .unwrap_or_default();
-        let meta_text = format!(
-            "{proto} · {} 个载荷片段 · 约 {} B{}{}",
-            chunks.len(),
-            total_bytes,
-            if truncated {
-                crate::i18n::tr("（已截取前 120 段）")
-            } else {
-                ""
-            },
-            tls_badge
-        );
+        let tx_badge = if tx_count > 0 {
+            format!(" · {tx_count} 条 HTTP 事务")
+        } else {
+            String::new()
+        };
+        let meta_text = if json_mode {
+            format!("{proto}{tx_badge}{tls_badge}")
+        } else {
+            format!(
+                "{proto} · {} 个载荷片段 · 约 {} B{}{}{}",
+                chunks.len(),
+                total_bytes,
+                if truncated {
+                    crate::i18n::tr("（已截取前 120 段）")
+                } else {
+                    ""
+                },
+                tx_badge,
+                tls_badge
+            )
+        };
 
         let mut body = v_flex()
             .id("follow-stream-scroll")
@@ -3538,7 +3647,126 @@ impl WirefinApp {
             .p_3()
             .gap_2();
 
-        if chunks.is_empty() {
+        if json_mode {
+            if deep.transactions.is_empty() {
+                body = body.child(
+                    v_flex()
+                        .py_8()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_COMPACT)
+                                .text_color(pal.muted)
+                                .child(self.t("fs.no_tx")),
+                        ),
+                );
+            } else {
+                for (ti, tx) in deep.transactions.iter().enumerate() {
+                    let tx_json = tx.to_pretty_json();
+                    let tx_json_copy = tx_json.clone();
+                    let tx_curl = tx.request.as_ref().and_then(|r| r.to_curl(default_scheme));
+                    let dur_label = tx
+                        .duration_ns
+                        .map(format_duration_ns)
+                        .unwrap_or_default();
+                    let display_json = clip_string_chars(&tx_json, 24_000);
+                    let fenced = format!("```json\n{display_json}\n```");
+
+                    body = body.child(
+                        v_flex()
+                            .w_full()
+                            .rounded(tokens::RADIUS_MD)
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.shell)
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_3()
+                                    .py(tokens::SPACE_1_5)
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded_t(tokens::RADIUS_SM)
+                                    .border_b_1()
+                                    .border_color(pal.border)
+                                    .bg(pal.surface)
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(tokens::SPACE_1_5)
+                                            .items_center()
+                                            .child(pill_badge(
+                                                tx.version.label(),
+                                                pal.blue,
+                                                pal.blue_bg,
+                                                pal.blue_bd,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child(SharedString::from(format!(
+                                                        "#{} {}",
+                                                        ti + 1,
+                                                        tx.title()
+                                                    ))),
+                                            )
+                                            .when(!dur_label.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_family(mono.clone())
+                                                        .text_size(tokens::FONT_CAPTION)
+                                                        .text_color(pal.muted)
+                                                        .child(SharedString::from(dur_label)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap(tokens::SPACE_1)
+                                            .items_center()
+                                            .when_some(tx_curl, |el, curl| {
+                                                el.child(
+                                                    Clipboard::new(("fs-tx-curl", ti))
+                                                        .value(SharedString::from(curl))
+                                                        .label("cURL"),
+                                                )
+                                            })
+                                            .child(
+                                                Clipboard::new(("fs-tx-json", ti))
+                                                    .value(SharedString::from(tx_json_copy))
+                                                    .label(self.t("payload.copy_json")),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div().w_full().p(tokens::SPACE_2).child(
+                                    TextView::markdown(
+                                        ("fs-tx-md", ti),
+                                        SharedString::from(fenced),
+                                    )
+                                    .selectable(true)
+                                    .selection_format(SelectionFormat::Plain)
+                                    .style(ai_markdown_style(dark))
+                                    .w_full()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(pal.fg),
+                                ),
+                            ),
+                    );
+                }
+            }
+        } else if chunks.is_empty() {
             body = body.child(
                 v_flex()
                     .py_8()
@@ -3685,18 +3913,50 @@ impl WirefinApp {
                                     .gap(tokens::SPACE_2)
                                     .items_center()
                                     .child(
-                                        Button::new("fs-toggle-mode")
-                                            .outline()
-                                            .small()
-                                            .label(if hex_mode {
-                                                crate::i18n::tr("切到文本")
-                                            } else {
-                                                crate::i18n::tr("切到 Hex")
-                                            })
-                                            .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.follow_stream_hex = !this.follow_stream_hex;
-                                                cx.notify();
-                                            })),
+                                        segmented_track(pal)
+                                            .child(
+                                                segmented_item(
+                                                    "fs-mode-text",
+                                                    self.t("fs.mode.text"),
+                                                    mode == "text",
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.follow_stream_mode = "text";
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "fs-mode-json",
+                                                    if tx_count > 0 {
+                                                        format!(
+                                                            "{} ({tx_count})",
+                                                            self.t("fs.mode.json")
+                                                        )
+                                                    } else {
+                                                        self.t("fs.mode.json").to_string()
+                                                    },
+                                                    mode == "json",
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.follow_stream_mode = "json";
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                segmented_item(
+                                                    "fs-mode-hex",
+                                                    self.t("fs.mode.hex"),
+                                                    mode == "hex",
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.follow_stream_mode = "hex";
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     )
                                     .child(
                                         Button::new("fs-copy-all")
@@ -6521,12 +6781,46 @@ impl WirefinApp {
         let Some(pkt) = self.current_packet() else {
             return v_flex().size_full().bg(bg);
         };
+        let deep = self.current_flow_deep();
+        let payload_inspect = deep.and_then(|d| d.packet_payload_for(pkt));
+        let extra_layers: Vec<LayerNode> = deep
+            .map(|d| d.extra_layers_for_packet(pkt.id))
+            .unwrap_or_default();
         let peer_info = self
             .current_flow()
             .and_then(|f| f.find_peer(pkt.id))
             .map(|p| (p.id, p.frame_no));
-        let curl_cmd = self.current_flow().and_then(|f| build_curl_command(f, pkt));
-        let raw_hex = format_raw_hex(&pkt.raw_bytes);
+        let curl_cmd = payload_inspect
+            .as_ref()
+            .and_then(|p| p.curl.clone())
+            .or_else(|| self.current_flow().and_then(|f| build_curl_command(f, pkt)));
+
+        let reassembled_hex = deep.and_then(|d| d.reassembled_bytes_for_packet(pkt));
+        let decrypted_hex = deep
+            .and_then(|d| d.decrypted_by_packet.get(&pkt.id).map(Vec::as_slice))
+            .filter(|b| !b.is_empty());
+        let active_hex_source: &'static str = match self.packet_hex_source {
+            "decrypted" if decrypted_hex.is_some() => "decrypted",
+            "reassembled" if reassembled_hex.is_some() => "reassembled",
+            _ => "frame",
+        };
+        let (hex_bytes, hex_source_desc): (&[u8], Option<String>) = match active_hex_source {
+            "decrypted" => (
+                decrypted_hex.unwrap_or(&pkt.raw_bytes),
+                Some(format!(
+                    "{} · {} B",
+                    deep.and_then(|d| d.decrypted_cipher).unwrap_or("Decrypted"),
+                    decrypted_hex.map(|b| b.len()).unwrap_or(0)
+                )),
+            ),
+            "reassembled" => match &reassembled_hex {
+                Some((slice, lbl)) => (*slice, Some(lbl.clone())),
+                None => (&pkt.raw_bytes, None),
+            },
+            _ => (&pkt.raw_bytes, None),
+        };
+        let has_extra_hex_tabs = reassembled_hex.is_some() || decrypted_hex.is_some();
+        let raw_hex = format_raw_hex(hex_bytes);
         let pkt_no = pkt.frame_no;
         let header_title = format!(
             "#{} · +{} · {}B",
@@ -6535,10 +6829,24 @@ impl WirefinApp {
             pkt.wire_len
         );
         let active_focus = self.selection.active_hex_focus();
-        let focus_range = active_focus.map(|f| f.range);
-        let focus_label = active_focus
-            .map(|f| f.label.clone())
-            .unwrap_or_else(|| crate::tr_fmt!("Hex ({} B) · 点击字段或字节联动高亮", "Hex ({} B) · Click field or byte to highlight", pkt.raw_bytes.len()));
+        let focus_range = if active_hex_source == "frame" {
+            active_focus.map(|f| f.range)
+        } else {
+            None
+        };
+        let focus_label = if let Some(desc) = hex_source_desc {
+            desc
+        } else {
+            active_focus
+                .map(|f| f.label.clone())
+                .unwrap_or_else(|| {
+                    crate::tr_fmt!(
+                        "Hex ({} B) · 点击字段或字节联动高亮",
+                        "Hex ({} B) · Click field or byte to highlight",
+                        pkt.raw_bytes.len()
+                    )
+                })
+        };
         let focus_offset_text = focus_range
             .map(|r| format!("0x{:02x}..0x{:02x}", r.start, r.end))
             .unwrap_or_default();
@@ -6550,71 +6858,6 @@ impl WirefinApp {
             .overflow_y_scroll()
             .p_2()
             .gap_1();
-
-        // 已解密 TLS / TLCP 应用数据卡片（统一走单流覆盖 > PCAPNG DSB > 协议 KeyLog > SM2 静态私钥）
-        if let Some(flow) = self.current_flow()
-            && let Some(dec) = self.decrypt_flow_effective(flow)
-            && let Some(plain_bytes) = dec.by_packet.get(&pkt.id)
-        {
-            let dec_text = format_decrypted_text(plain_bytes, 4096);
-            let dec_copy = dec_text.clone();
-            let dec_title = crate::tr_fmt!("已解密载荷 · {} ({} B)", "Decrypted Payload · {} ({} B)", dec.cipher_name, plain_bytes.len());
-            tree = tree.child(
-                v_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_1()
-                    .rounded(tokens::RADIUS_MD)
-                    .border_1()
-                    .border_color(pal.green_bd)
-                    .bg(pal.green_bg)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.green)
-                                    .child(SharedString::from(dec_title)),
-                            )
-                            .child(
-                                div()
-                                    .id("pkt-dec-copy")
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded(tokens::RADIUS_SM)
-                                    .cursor_pointer()
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .text_color(pal.green)
-                                    .hover(|s| s.bg(pal.surface_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _window, cx| {
-                                            cx.stop_propagation();
-                                            cx.write_to_clipboard(
-                                                gpui_kit::ClipboardItem::new_string(
-                                                    dec_copy.clone(),
-                                                ),
-                                            );
-                                            this.update_status = crate::i18n::tr("已复制解密载荷文本").to_string();
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(crate::i18n::tr("复制")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_COMPACT)
-                            .text_color(pal.fg)
-                            .child(SharedString::from(dec_text)),
-                    ),
-            );
-        }
 
         // 统一诊断提示条（与中栏 TIMEFLOW 和专家信息同源：RST / TLS / DNS / HTTP 4xx-5xx / 重传 / ≥100ms 延迟 / ≥500ms 卡顿）
         let flow_dur_ns = self.current_flow().map(|f| f.duration_ns()).unwrap_or(0);
@@ -6886,9 +7129,27 @@ impl WirefinApp {
                 ),
         );
 
-        // 内层在上、外层在下（L7 应用层 → L4 TCP/UDP → L3 IP → L2 Ethernet → L1 Frame）
-        for (display_idx, (orig_idx, layer)) in pkt.layers.iter().enumerate().enumerate() {
+        // 结构化载荷查看器（自动解析 HTTP/1.1 chunked+gzip、解密后 HTTP/2 HPACK、JSON / Form / Multipart / Headers）
+        if let Some(ref inspect) = payload_inspect {
+            tree = tree.child(
+                self.render_payload_inspector_card(pkt.id, inspect, pal, dark, mono.clone(), cx),
+            );
+        }
+
+        // 内层在上、外层在下（已解密/已重组 L7 → 原生 L7 → L4 TCP/UDP → L3 IP → L2 Ethernet → L1 Frame）
+        let mut combined_layers: Vec<(usize, &LayerNode, bool)> = Vec::with_capacity(
+            extra_layers.len() + pkt.layers.len(),
+        );
+        for (ei, layer) in extra_layers.iter().enumerate() {
+            combined_layers.push((10_000 + ei, layer, true));
+        }
+        for (orig_idx, layer) in pkt.layers.iter().enumerate() {
+            combined_layers.push((orig_idx, layer, false));
+        }
+
+        for (display_idx, (layer_uid, layer, is_extra)) in combined_layers.into_iter().enumerate() {
             let level = layer.level;
+            let layer_source = layer.source;
             let layer_anomaly = layer.fields.iter().find_map(|f| {
                 classify_field_anomaly(&layer.title, &f.name, &f.value, pkt.direction)
             });
@@ -6897,12 +7158,15 @@ impl WirefinApp {
             // 若该层存在异常且用户未手动折叠，优先展开以便排障
             let open = if has_anomaly && !self.toggled_layers.contains(&level) {
                 true
+            } else if is_extra {
+                self.is_layer_open(0, level)
             } else {
-                self.is_layer_open(orig_idx, level)
+                self.is_layer_open(layer_uid, level)
             };
             let l_range = layer.byte_range;
             let l_label = format!("{} · {}", level.label(), layer.title);
-            let is_layer_focused = focus_range == Some(l_range);
+            let is_layer_focused =
+                matches!(layer_source, ByteSource::Frame) && focus_range == Some(l_range);
             let (layer_fg, layer_bg, layer_bd) = layer_badge_colors(level, dark);
             let card_border = if has_anomaly {
                 if anomaly_is_err {
@@ -6910,6 +7174,8 @@ impl WirefinApp {
                 } else {
                     pal.amber
                 }
+            } else if matches!(layer_source, ByteSource::Decrypted { .. }) {
+                pal.green_bd
             } else {
                 border
             };
@@ -6921,6 +7187,8 @@ impl WirefinApp {
                 } else {
                     pal.amber_bg
                 }
+            } else if matches!(layer_source, ByteSource::Decrypted { .. }) {
+                pal.green_bg
             } else {
                 cx.theme().sidebar
             };
@@ -6931,7 +7199,7 @@ impl WirefinApp {
                 .border_color(card_border)
                 .child(
                     h_flex()
-                        .id(("layer-hdr", orig_idx))
+                        .id(("layer-hdr", layer_uid))
                         .px_2()
                         .py_1()
                         .justify_between()
@@ -6941,7 +7209,20 @@ impl WirefinApp {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.toggle_layer(level, cx);
-                            this.pin_hex_range(l_range, l_label.clone(), cx);
+                            match layer_source {
+                                ByteSource::Frame => {
+                                    this.packet_hex_source = "frame";
+                                    this.pin_hex_range(l_range, l_label.clone(), cx);
+                                }
+                                ByteSource::Decrypted { .. } => {
+                                    this.packet_hex_source = "decrypted";
+                                    cx.notify();
+                                }
+                                ByteSource::Reassembled { .. } => {
+                                    this.packet_hex_source = "reassembled";
+                                    cx.notify();
+                                }
+                            }
                         }))
                         .child(
                             h_flex()
@@ -7009,8 +7290,10 @@ impl WirefinApp {
             if open && !layer.fields.is_empty() {
                 for (fi, field) in layer.fields.iter().enumerate() {
                     let fr = field.byte_range;
+                    let fsrc = field.source;
                     let flabel = format!("{} · {}: {}", level.label(), field.name, field.value);
-                    let f_focused = focus_range == Some(fr);
+                    let f_focused =
+                        matches!(fsrc, ByteSource::Frame) && focus_range == Some(fr);
                     let field_anom = classify_field_anomaly(
                         &layer.title,
                         &field.name,
@@ -7035,7 +7318,7 @@ impl WirefinApp {
                         let copy_val = field.value.clone();
                         card = card.child(
                             v_flex()
-                                .id(("field-row", orig_idx * 1000 + fi))
+                                .id(("field-row", layer_uid * 1000 + fi))
                                 .px_3()
                                 .py(px(4.))
                                 .gap(px(2.))
@@ -7044,7 +7327,20 @@ impl WirefinApp {
                                 .bg(row_bg)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.pin_hex_range(fr, flabel.clone(), cx);
+                                    match fsrc {
+                                        ByteSource::Frame => {
+                                            this.packet_hex_source = "frame";
+                                            this.pin_hex_range(fr, flabel.clone(), cx);
+                                        }
+                                        ByteSource::Decrypted { .. } => {
+                                            this.packet_hex_source = "decrypted";
+                                            cx.notify();
+                                        }
+                                        ByteSource::Reassembled { .. } => {
+                                            this.packet_hex_source = "reassembled";
+                                            cx.notify();
+                                        }
+                                    }
                                 }))
                                 .child(
                                     h_flex()
@@ -7086,7 +7382,7 @@ impl WirefinApp {
                                         )
                                         .child(
                                             div()
-                                                .id(("field-copy", orig_idx * 1000 + fi))
+                                                .id(("field-copy", layer_uid * 1000 + fi))
                                                 .flex_shrink_0()
                                                 .px(px(5.))
                                                 .rounded(tokens::RADIUS_XS)
@@ -7128,7 +7424,7 @@ impl WirefinApp {
                     } else {
                         card = card.child(
                             h_flex()
-                                .id(("field-row", orig_idx * 1000 + fi))
+                                .id(("field-row", layer_uid * 1000 + fi))
                                 .px_3()
                                 .py(px(3.))
                                 .justify_between()
@@ -7139,7 +7435,20 @@ impl WirefinApp {
                                 .bg(row_bg)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _window, cx| {
-                                    this.pin_hex_range(fr, flabel.clone(), cx);
+                                    match fsrc {
+                                        ByteSource::Frame => {
+                                            this.packet_hex_source = "frame";
+                                            this.pin_hex_range(fr, flabel.clone(), cx);
+                                        }
+                                        ByteSource::Decrypted { .. } => {
+                                            this.packet_hex_source = "decrypted";
+                                            cx.notify();
+                                        }
+                                        ByteSource::Reassembled { .. } => {
+                                            this.packet_hex_source = "reassembled";
+                                            cx.notify();
+                                        }
+                                    }
                                 }))
                                 .child(
                                     h_flex()
@@ -7200,7 +7509,8 @@ impl WirefinApp {
             );
         }
 
-        if let Some(ref preview) = pkt.payload_preview
+        if payload_inspect.is_none()
+            && let Some(ref preview) = pkt.payload_preview
             && !preview.trim().is_empty()
         {
             let truncated_preview = if preview.len() > 800 {
@@ -7239,8 +7549,8 @@ impl WirefinApp {
             );
         }
 
-        // Bottom-docked Hex + ASCII grid（单帧最多渲染 64 行 / 1024B，避免超大帧或 TSO 帧导致掉帧）
-        let all_hex_rows = build_hex_rows(&pkt.raw_bytes);
+        // Bottom-docked Hex + ASCII grid（支持原始帧 / 重组流 / 解密明文多源切换，单次窗口化最多渲染 64 行 / 1024B 防掉帧）
+        let all_hex_rows = build_hex_rows(hex_bytes);
         const MAX_HEX_ROWS: usize = 64;
         let total_hex_rows = all_hex_rows.len();
         let hex_start_row = if total_hex_rows <= MAX_HEX_ROWS {
@@ -7274,6 +7584,7 @@ impl WirefinApp {
                 if let Some((offset, b)) = row.bytes.get(col).copied() {
                     let focused = focus_range.is_some_and(|r| r.contains(offset));
                     let cell_bg = if focused { pal.hex_focus } else { bg };
+                    let hex_is_frame = active_hex_source == "frame";
                     byte_cells = byte_cells.child(
                         div()
                             .id(("hex-b", offset))
@@ -7284,14 +7595,17 @@ impl WirefinApp {
                             .bg(cell_bg)
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_COMPACT)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                if let Some(p) = this.current_packet()
-                                    && let Some(hit) = p.resolve_hex_offset(offset)
-                                {
-                                    this.pin_hex_range(hit.byte_range, hit.label(), cx);
-                                }
-                            }))
+                            .when(hex_is_frame, |el| {
+                                el.cursor_pointer().on_click(cx.listener(
+                                    move |this, _, _window, cx| {
+                                        if let Some(p) = this.current_packet()
+                                            && let Some(hit) = p.resolve_hex_offset(offset)
+                                        {
+                                            this.pin_hex_range(hit.byte_range, hit.label(), cx);
+                                        }
+                                    },
+                                ))
+                            })
                             .child(SharedString::from(format!("{b:02x}"))),
                     );
                     ascii_cells = ascii_cells.child(
@@ -7338,8 +7652,8 @@ impl WirefinApp {
                     .child(SharedString::from(format!(
                         "仅渲染 0x{:04x}–0x{:04x} / 共 {} 字节（大帧已窗口化防掉帧）",
                         hex_start_row * 16,
-                        (hex_end_row * 16).min(pkt.raw_bytes.len()),
-                        pkt.raw_bytes.len()
+                        (hex_end_row * 16).min(hex_bytes.len()),
+                        hex_bytes.len()
                     ))),
             );
         }
@@ -7452,11 +7766,63 @@ impl WirefinApp {
                     .bg(cx.theme().sidebar)
                     .child(
                         h_flex()
-                            .h(px(26.))
+                            .h(if has_extra_hex_tabs {
+                                tokens::CONTROL_H_MD
+                            } else {
+                                px(26.)
+                            })
                             .px_3()
+                            .gap(tokens::SPACE_2)
+                            .items_center()
                             .justify_between()
                             .border_b_1()
                             .border_color(border)
+                            .when(has_extra_hex_tabs, |el| {
+                                el.child(
+                                    segmented_track(pal)
+                                        .flex_shrink_0()
+                                        .child(
+                                            segmented_item(
+                                                "hex-src-frame",
+                                                self.t("hex.source.frame"),
+                                                active_hex_source == "frame",
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.packet_hex_source = "frame";
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .when(reassembled_hex.is_some(), |tr| {
+                                            tr.child(
+                                                segmented_item(
+                                                    "hex-src-reassembled",
+                                                    self.t("hex.source.reassembled"),
+                                                    active_hex_source == "reassembled",
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.packet_hex_source = "reassembled";
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        })
+                                        .when(decrypted_hex.is_some(), |tr| {
+                                            tr.child(
+                                                segmented_item(
+                                                    "hex-src-decrypted",
+                                                    self.t("hex.source.decrypted"),
+                                                    active_hex_source == "decrypted",
+                                                    pal,
+                                                )
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.packet_hex_source = "decrypted";
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        }),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -7467,16 +7833,576 @@ impl WirefinApp {
                                     .text_color(muted)
                                     .child(SharedString::from(focus_label)),
                             )
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .text_color(muted)
-                                    .child(SharedString::from(focus_offset_text)),
-                            ),
+                            .when(!focus_offset_text.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .child(SharedString::from(focus_offset_text)),
+                                )
+                            }),
                     )
                     .child(hex_grid),
             )
+    }
+
+    fn render_payload_inspector_card(
+        &self,
+        pkt_id: PacketId,
+        inspect: &PacketPayloadInspect,
+        pal: UiPalette,
+        dark: bool,
+        mono: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let has_headers = !inspect.headers.is_empty() || !inspect.query_params.is_empty();
+        let has_tx_json = inspect.transaction_json.is_some();
+        let has_raw = inspect.raw_text.as_ref().is_some_and(|s| !s.is_empty());
+
+        let active_tab: &'static str = match self.packet_payload_tab {
+            "headers" if has_headers => "headers",
+            "tx_json" if has_tx_json => "tx_json",
+            "raw" if has_raw => "raw",
+            _ => "pretty",
+        };
+
+        let is_decrypted = inspect.badges.iter().any(|b| b.starts_with("已解密"));
+        let card_bd = if is_decrypted { pal.green_bd } else { pal.border };
+        let hdr_bg = if is_decrypted { pal.green_bg } else { pal.surface };
+        let title_col = if is_decrypted { pal.green } else { pal.fg };
+
+        let (copy_text, copy_label): (Option<String>, &'static str) = match active_tab {
+            "tx_json" => (
+                inspect.transaction_json.clone(),
+                self.t("payload.copy_json"),
+            ),
+            "headers" => {
+                let mut lines = Vec::new();
+                for (k, v) in &inspect.query_params {
+                    lines.push(format!("?{k}={v}"));
+                }
+                for (k, v) in &inspect.headers {
+                    lines.push(format!("{k}: {v}"));
+                }
+                (
+                    (!lines.is_empty()).then(|| lines.join("\n")),
+                    self.t("payload.copy_body"),
+                )
+            }
+            "raw" => (inspect.raw_text.clone(), self.t("payload.copy_body")),
+            _ => match &inspect.payload {
+                DecodedPayload::Json { pretty, .. } => {
+                    (Some(pretty.clone()), self.t("payload.copy_json"))
+                }
+                DecodedPayload::FormUrlEncoded { as_json, .. } => {
+                    (Some(as_json.clone()), self.t("payload.copy_json"))
+                }
+                DecodedPayload::Multipart { summary_json, .. } => {
+                    (Some(summary_json.clone()), self.t("payload.copy_json"))
+                }
+                DecodedPayload::Text { text, .. } => {
+                    (Some(text.clone()), self.t("payload.copy_body"))
+                }
+                _ => (
+                    inspect.transaction_json.clone(),
+                    self.t("payload.copy_json"),
+                ),
+            },
+        };
+
+        let mut badges_row = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap(tokens::SPACE_1);
+        for badge in &inspect.badges {
+            let (bfg, bbg, bbd) = if badge.starts_with("已解密") {
+                (pal.green, pal.green_bg, pal.green_bd)
+            } else if badge.starts_with("HTTP/") || badge == "JSON" {
+                (pal.blue, pal.blue_bg, pal.blue_bd)
+            } else if badge == "chunked" || badge.starts_with("gzip") || badge.starts_with("deflate")
+            {
+                (pal.amber, pal.amber_bg, pal.amber_bd)
+            } else {
+                (pal.muted, pal.shell, pal.border)
+            };
+            badges_row = badges_row.child(pill_badge(badge.clone(), bfg, bbg, bbd));
+        }
+
+        let headers_tab_label = if inspect.headers.is_empty() {
+            format!("{} ({})", self.t("payload.tab.headers"), inspect.query_params.len())
+        } else {
+            format!("{} ({})", self.t("payload.tab.headers"), inspect.headers.len())
+        };
+
+        let show_tabs = has_headers || has_tx_json || has_raw;
+        let tab_bar = if show_tabs {
+            Some(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py(tokens::SPACE_1)
+                    .items_center()
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(
+                        segmented_track(pal)
+                            .child(
+                                segmented_item(
+                                    "payload-tab-pretty",
+                                    self.t("payload.tab.pretty"),
+                                    active_tab == "pretty",
+                                    pal,
+                                )
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.packet_payload_tab = "pretty";
+                                    cx.notify();
+                                })),
+                            )
+                            .when(has_headers, |tr| {
+                                tr.child(
+                                    segmented_item(
+                                        "payload-tab-headers",
+                                        headers_tab_label.clone(),
+                                        active_tab == "headers",
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.packet_payload_tab = "headers";
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(has_tx_json, |tr| {
+                                tr.child(
+                                    segmented_item(
+                                        "payload-tab-tx-json",
+                                        self.t("payload.tab.tx_json"),
+                                        active_tab == "tx_json",
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.packet_payload_tab = "tx_json";
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(has_raw, |tr| {
+                                tr.child(
+                                    segmented_item(
+                                        "payload-tab-raw",
+                                        self.t("payload.tab.raw"),
+                                        active_tab == "raw",
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.packet_payload_tab = "raw";
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let mut content = v_flex().w_full().p(tokens::SPACE_2).gap(tokens::SPACE_1_5);
+        let pid_usize = pkt_id.0 as usize;
+
+        match active_tab {
+            "headers" => {
+                if !inspect.query_params.is_empty() {
+                    content = content.child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.blue)
+                            .child(self.t("payload.query_title")),
+                    );
+                    let mut q_box = v_flex()
+                        .w_full()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.workspace);
+                    for (qi, (qk, qv)) in inspect.query_params.iter().enumerate() {
+                        q_box = q_box.child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .py(tokens::SPACE_1)
+                                .gap(tokens::SPACE_2)
+                                .items_start()
+                                .when(qi > 0, |el| el.border_t_1().border_color(pal.border))
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.blue)
+                                        .child(SharedString::from(qk.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(qv.clone())),
+                                ),
+                        );
+                    }
+                    content = content.child(q_box);
+                }
+                if !inspect.headers.is_empty() {
+                    content = content.child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child(self.t("payload.headers_title")),
+                    );
+                    let mut h_box = v_flex()
+                        .w_full()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.workspace);
+                    for (hi, (hk, hv)) in inspect.headers.iter().enumerate() {
+                        h_box = h_box.child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .py(tokens::SPACE_1)
+                                .gap(tokens::SPACE_2)
+                                .items_start()
+                                .when(hi > 0, |el| el.border_t_1().border_color(pal.border))
+                                .child(
+                                    div()
+                                        .w(px(130.))
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(hk.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(hv.clone())),
+                                ),
+                        );
+                    }
+                    content = content.child(h_box);
+                }
+            }
+            "tx_json" => {
+                if let Some(ref tx_json) = inspect.transaction_json {
+                    let fenced = format!("```json\n{}\n```", clip_string_chars(tx_json, 24_000));
+                    content = content.child(
+                        TextView::markdown(("pkt-tx-json-md", pid_usize), SharedString::from(fenced))
+                            .selectable(true)
+                            .selection_format(SelectionFormat::Plain)
+                            .style(ai_markdown_style(dark))
+                            .w_full()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.fg),
+                    );
+                }
+            }
+            "raw" => {
+                if let Some(ref raw) = inspect.raw_text {
+                    let fenced = format!("```text\n{}\n```", clip_string_chars(raw, 20_000));
+                    content = content.child(
+                        TextView::markdown(("pkt-raw-md", pid_usize), SharedString::from(fenced))
+                            .selectable(true)
+                            .selection_format(SelectionFormat::Plain)
+                            .style(ai_markdown_style(dark))
+                            .w_full()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.fg),
+                    );
+                }
+            }
+            _ => match &inspect.payload {
+                DecodedPayload::Json { pretty, .. } => {
+                    let fenced = format!("```json\n{}\n```", clip_string_chars(pretty, 20_000));
+                    content = content.child(
+                        TextView::markdown(("pkt-json-md", pid_usize), SharedString::from(fenced))
+                            .selectable(true)
+                            .selection_format(SelectionFormat::Plain)
+                            .style(ai_markdown_style(dark))
+                            .w_full()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.fg),
+                    );
+                }
+                DecodedPayload::FormUrlEncoded { pairs, .. } => {
+                    let mut f_box = v_flex()
+                        .w_full()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.border)
+                        .bg(pal.workspace);
+                    for (fi, (fk, fv)) in pairs.iter().enumerate() {
+                        f_box = f_box.child(
+                            h_flex()
+                                .w_full()
+                                .px_2()
+                                .py(tokens::SPACE_1)
+                                .gap(tokens::SPACE_2)
+                                .items_start()
+                                .when(fi > 0, |el| el.border_t_1().border_color(pal.border))
+                                .child(
+                                    div()
+                                        .w(px(120.))
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.blue)
+                                        .child(SharedString::from(fk.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(fv.clone())),
+                                ),
+                        );
+                    }
+                    content = content.child(f_box);
+                }
+                DecodedPayload::Multipart {
+                    boundary, parts, ..
+                } => {
+                    content = content.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.muted)
+                            .child(SharedString::from(format!(
+                                "boundary={boundary} · {} parts",
+                                parts.len()
+                            ))),
+                    );
+                    for part in parts {
+                        let meta = match (&part.filename, &part.content_type) {
+                            (Some(f), Some(ct)) => format!("{f} · {ct} · {} B", part.size),
+                            (Some(f), None) => format!("{f} · {} B", part.size),
+                            (None, Some(ct)) => format!("{ct} · {} B", part.size),
+                            (None, None) => format!("{} B", part.size),
+                        };
+                        content = content.child(
+                            v_flex()
+                                .w_full()
+                                .px_2()
+                                .py(tokens::SPACE_1_5)
+                                .gap(tokens::SPACE_1)
+                                .rounded(tokens::RADIUS_SM)
+                                .border_1()
+                                .border_color(pal.border)
+                                .bg(pal.workspace)
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .gap(tokens::SPACE_2)
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.fg)
+                                                .child(SharedString::from(part.name.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_CAPTION)
+                                                .text_color(pal.muted)
+                                                .child(SharedString::from(meta)),
+                                        ),
+                                )
+                                .when_some(part.text_preview.clone(), |el, preview| {
+                                    el.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(clip_string_chars(
+                                                &preview, 2000,
+                                            ))),
+                                    )
+                                }),
+                        );
+                    }
+                }
+                DecodedPayload::Text { subtype, text } => {
+                    let lang = match subtype.as_str() {
+                        "xml" | "html" | "javascript" | "css" | "yaml" => subtype.as_str(),
+                        _ => "text",
+                    };
+                    let fenced = format!("```{lang}\n{}\n```", clip_string_chars(text, 16_000));
+                    content = content.child(
+                        TextView::markdown(("pkt-text-md", pid_usize), SharedString::from(fenced))
+                            .selectable(true)
+                            .selection_format(SelectionFormat::Plain)
+                            .style(ai_markdown_style(dark))
+                            .w_full()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.fg),
+                    );
+                }
+                DecodedPayload::Binary {
+                    mime,
+                    size,
+                    magic_hint,
+                } => {
+                    let hint = magic_hint
+                        .as_deref()
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
+                    content = content.child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.muted)
+                            .child(SharedString::from(format!(
+                                "Binary · {mime}{hint} · {size} B"
+                            ))),
+                    );
+                }
+                DecodedPayload::Empty => {
+                    if !inspect.query_params.is_empty() {
+                        let mut q_box = v_flex()
+                            .w_full()
+                            .rounded(tokens::RADIUS_SM)
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.workspace);
+                        for (qi, (qk, qv)) in inspect.query_params.iter().enumerate() {
+                            q_box = q_box.child(
+                                h_flex()
+                                    .w_full()
+                                    .px_2()
+                                    .py(tokens::SPACE_1)
+                                    .gap(tokens::SPACE_2)
+                                    .items_start()
+                                    .when(qi > 0, |el| el.border_t_1().border_color(pal.border))
+                                    .child(
+                                        div()
+                                            .w(px(110.))
+                                            .flex_shrink_0()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(pal.blue)
+                                            .child(SharedString::from(qk.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(qv.clone())),
+                                    ),
+                            );
+                        }
+                        content = content.child(q_box);
+                    }
+                    content = content.child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.muted)
+                            .child(self.t("payload.empty_body")),
+                    );
+                }
+            },
+        }
+
+        v_flex()
+            .w_full()
+            .rounded(tokens::RADIUS_MD)
+            .border_1()
+            .border_color(card_bd)
+            .bg(pal.shell)
+            .child(
+                v_flex()
+                    .w_full()
+                    .px_3()
+                    .py(tokens::SPACE_1_5)
+                    .gap(tokens::SPACE_1)
+                    .rounded_t(tokens::RADIUS_SM)
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .bg(hdr_bg)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono)
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(title_col)
+                                    .child(SharedString::from(inspect.title.clone())),
+                            )
+                            .when_some(copy_text, |el, val| {
+                                el.child(
+                                    Clipboard::new(("pkt-payload-copy", pid_usize))
+                                        .value(SharedString::from(val))
+                                        .label(copy_label),
+                                )
+                            }),
+                    )
+                    .when(!inspect.badges.is_empty(), |el| el.child(badges_row)),
+            )
+            .when_some(tab_bar, |el, bar| el.child(bar))
+            .when_some(inspect.note.clone(), |el, note| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py(tokens::SPACE_1)
+                        .gap(tokens::SPACE_1_5)
+                        .items_center()
+                        .border_b_1()
+                        .border_color(pal.amber_bd)
+                        .bg(pal.amber_bg)
+                        .child(wf_icon_colored(
+                            IconName::TriangleAlert,
+                            tokens::ICON_XS,
+                            pal.amber,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(pal.amber)
+                                .child(SharedString::from(note)),
+                        ),
+                )
+            })
+            .child(content)
     }
 
     #[allow(dead_code)]
@@ -13911,6 +14837,7 @@ impl WirefinApp {
                                                 .label(self.t("decrypt.btn.clear"))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.sslkeylog = None;
+                                                    this.invalidate_deep_flow_cache();
                                                     this.app_settings
                                                         .decryption
                                                         .tls_keylog_path
@@ -14002,6 +14929,7 @@ impl WirefinApp {
                                         this.app_settings.decryption.tlcp_share_tls_keylog =
                                             !this.app_settings.decryption.tlcp_share_tls_keylog;
                                         let _ = this.app_settings.save();
+                                        this.invalidate_deep_flow_cache();
                                         cx.notify();
                                     }))
                                     .when(share_tls, |el| {
@@ -14106,6 +15034,7 @@ impl WirefinApp {
                                                 .label(self.t("decrypt.btn.clear"))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.tlcp_keylog = None;
+                                                    this.invalidate_deep_flow_cache();
                                                     this.app_settings
                                                         .decryption
                                                         .tlcp_keylog_path
@@ -15213,6 +16142,7 @@ impl Render for WirefinApp {
             window.request_animation_frame();
         }
         self.reconcile_selection();
+        self.ensure_current_flow_deep_cached();
         let menu_state = self.current_menu_state();
         self.sync_native_menus_if_needed(cx);
 
@@ -15770,6 +16700,15 @@ fn extract_full_l7_text(pkt: &DecodedPacket, max_chars: usize) -> Option<String>
         ));
     }
     Some(out)
+}
+
+fn clip_string_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars).collect();
+    out.push_str("\n… (已截断显示)");
+    out
 }
 
 fn ai_markdown_style(dark: bool) -> TextViewStyle {

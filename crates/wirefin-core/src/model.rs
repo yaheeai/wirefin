@@ -158,13 +158,16 @@ impl ByteRange {
     }
 }
 
-/// Identifies whether a byte offset belongs to the single frame or a reassembled TCP/TLS stream.
+/// Identifies whether a byte offset belongs to the single frame, a reassembled TCP stream,
+/// or a decrypted TLS/TLCP plaintext stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ByteSource {
     /// Byte offsets directly index `DecodedPacket::raw_bytes`.
     Frame,
-    /// Byte offsets index a cross-packet reassembled stream buffer.
+    /// Byte offsets index a cross-packet reassembled TCP stream buffer.
     Reassembled { stream_id: u64, offset: usize },
+    /// Byte offsets index a decrypted TLS/TLCP plaintext buffer.
+    Decrypted { stream_id: u64, offset: usize },
 }
 
 /// A single decoded protocol field tied to a byte span.
