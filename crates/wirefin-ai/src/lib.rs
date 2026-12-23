@@ -185,7 +185,12 @@ mod tests {
         p1.display_name = "中文模型 \"网关\"".to_string();
         p1.endpoint = EndpointSpec::new(false, "127.0.0.1", Some(11434), "/v1/responses");
         p1.protocol = ApiProtocol::OpenAiResponses;
+        p1.models_url = Some("http://127.0.0.1:11434/v1/models".to_string());
+        p1.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
+        p1.api_key = Some("sk-local-test-key".to_string());
         p1.api_key_env = Some("MY_CUSTOM_KEY".to_string());
+        p1.extra_headers = vec![("X-Title".to_string(), "Wirefin".to_string())];
+        p1.timeout_secs = Some(90);
         p1.enabled = false;
 
         let agent = CliAgentConfig {
@@ -212,6 +217,23 @@ mod tests {
         assert_eq!(loaded.providers[0].display_name, "中文模型 \"网关\"");
         assert_eq!(loaded.providers[0].endpoint.port, Some(11434));
         assert_eq!(loaded.providers[0].protocol, ApiProtocol::OpenAiResponses);
+        assert_eq!(
+            loaded.providers[0].models_url.as_deref(),
+            Some("http://127.0.0.1:11434/v1/models")
+        );
+        assert_eq!(
+            loaded.providers[0].proxy_url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(
+            loaded.providers[0].api_key.as_deref(),
+            Some("sk-local-test-key")
+        );
+        assert_eq!(
+            loaded.providers[0].extra_headers,
+            vec![("X-Title".to_string(), "Wirefin".to_string())]
+        );
+        assert_eq!(loaded.providers[0].timeout_secs, Some(90));
         assert!(!loaded.providers[0].enabled);
         assert_eq!(loaded.cli_agents.len(), 1);
         assert_eq!(loaded.cli_agents[0].extra_args, vec!["--model", "sonnet"]);

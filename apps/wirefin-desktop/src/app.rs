@@ -23,8 +23,8 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use wirefin_ai::{
-    AiSettings, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig, ProviderPreset,
-    SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
+    AiSettings, ApiProtocol, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
+    ProviderPreset, SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
     discover_installed_cli_agents, is_cli_installed, load_settings, run_cli_agent,
     run_http_request, save_settings, sync_installed_cli_agents,
 };
@@ -611,11 +611,23 @@ pub(crate) struct WirefinApp {
     ai_selected_cli_id: Option<String>,
     ai_pending: Arc<Mutex<Option<(String, Result<String, String>)>>>,
     ai_in_flight: bool,
+    ai_prov_name_input: Entity<InputState>,
     ai_endpoint_input: Entity<InputState>,
+    ai_prov_models_url_input: Entity<InputState>,
+    ai_prov_proxy_input: Entity<InputState>,
+    ai_prov_api_key_input: Entity<InputState>,
     ai_env_input: Entity<InputState>,
+    ai_prov_timeout_input: Entity<InputState>,
+    ai_prov_headers_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
     ai_custom_cli_input: Entity<InputState>,
     ai_custom_counter: usize,
+    ai_prov_modal_open: bool,
+    ai_prov_modal_is_new: bool,
+    ai_prov_modal_id: String,
+    ai_prov_modal_preset: ProviderPreset,
+    ai_prov_modal_protocol: ApiProtocol,
+    ai_prov_modal_status: Option<(bool, String)>,
     settings_status: Option<String>,
     update_status: String,
     update_phase: UpdatePhase,
@@ -635,7 +647,6 @@ pub(crate) struct WirefinApp {
     last_captured_len: usize,
     app_settings: AppSettings,
     ai_settings_subtab: &'static str,
-    ai_editing_provider: Option<String>,
     iface_picker_open: bool,
     settings_open: bool,
     settings_tab: &'static str,
@@ -717,11 +728,38 @@ impl WirefinApp {
             }
         })
         .detach();
-        let ai_endpoint_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("输入新的 Endpoint 后点保存")));
-        let ai_env_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("例如 OPENAI_API_KEY（留空清除）")));
         let initial_lang_for_ai = initial_settings.language.resolve();
+        let ai_prov_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.name_ph"))
+        });
+        let ai_endpoint_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.base_url_ph"))
+        });
+        let ai_prov_models_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.models_url_ph"))
+        });
+        let ai_prov_proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.proxy_ph"))
+        });
+        let ai_prov_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.api_key_ph"))
+        });
+        let ai_env_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.env_fallback_ph"))
+        });
+        let ai_prov_timeout_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("60"));
+        let ai_prov_headers_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::t(initial_lang_for_ai, "ai.prov.field.headers_ph"))
+        });
         let ai_prompt_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(4, 8)
@@ -883,11 +921,23 @@ impl WirefinApp {
             ai_selected_cli_id: initial_selected_cli_id,
             ai_pending: Arc::new(Mutex::new(None)),
             ai_in_flight: false,
+            ai_prov_name_input,
             ai_endpoint_input,
+            ai_prov_models_url_input,
+            ai_prov_proxy_input,
+            ai_prov_api_key_input,
             ai_env_input,
+            ai_prov_timeout_input,
+            ai_prov_headers_input,
             ai_model_input,
             ai_custom_cli_input,
             ai_custom_counter: 1,
+            ai_prov_modal_open: false,
+            ai_prov_modal_is_new: false,
+            ai_prov_modal_id: String::new(),
+            ai_prov_modal_preset: ProviderPreset::Custom,
+            ai_prov_modal_protocol: ApiProtocol::OpenAiChatCompletions,
+            ai_prov_modal_status: None,
             settings_status: None,
             update_status: format!("v{APP_VERSION}"),
             update_phase: initial_update_phase,
@@ -907,7 +957,6 @@ impl WirefinApp {
             last_captured_len: 0,
             app_settings: initial_settings,
             ai_settings_subtab: "providers",
-            ai_editing_provider: None,
             iface_picker_open: false,
             settings_open: false,
             settings_tab: "ai",
@@ -2746,6 +2795,10 @@ impl WirefinApp {
         } else if self.ai_history_open || self.ai_model_picker_open {
             self.ai_history_open = false;
             self.ai_model_picker_open = false;
+            cx.notify();
+        } else if self.ai_prov_modal_open {
+            self.ai_prov_modal_open = false;
+            self.ai_prov_modal_status = None;
             cx.notify();
         } else if self.update_modal_open {
             self.update_modal_open = false;
@@ -8953,6 +9006,722 @@ impl WirefinApp {
             )
     }
 
+    fn open_provider_editor(
+        &mut self,
+        prov: &ProviderConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ai_prov_modal_open = true;
+        self.ai_prov_modal_is_new = false;
+        self.ai_prov_modal_id = prov.id.clone();
+        self.ai_prov_modal_preset = prov.preset;
+        self.ai_prov_modal_protocol = prov.protocol;
+        self.ai_prov_modal_status = None;
+
+        let name = prov.display_name.clone();
+        let base_url = prov.display_base_url();
+        let models_url = prov.models_url.clone().unwrap_or_default();
+        let proxy_url = prov.proxy_url.clone().unwrap_or_default();
+        let api_key = prov.api_key.clone().unwrap_or_default();
+        let api_key_env = prov.api_key_env.clone().unwrap_or_default();
+        let timeout = prov.effective_timeout_secs().to_string();
+        let headers = ProviderConfig::format_headers_input(&prov.extra_headers);
+
+        self.ai_prov_name_input
+            .update(cx, |inp, cx| inp.set_value(name, window, cx));
+        self.ai_endpoint_input
+            .update(cx, |inp, cx| inp.set_value(base_url, window, cx));
+        self.ai_prov_models_url_input
+            .update(cx, |inp, cx| inp.set_value(models_url, window, cx));
+        self.ai_prov_proxy_input
+            .update(cx, |inp, cx| inp.set_value(proxy_url, window, cx));
+        self.ai_prov_api_key_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value(api_key, window, cx);
+        });
+        self.ai_env_input
+            .update(cx, |inp, cx| inp.set_value(api_key_env, window, cx));
+        self.ai_prov_timeout_input
+            .update(cx, |inp, cx| inp.set_value(timeout, window, cx));
+        self.ai_prov_headers_input
+            .update(cx, |inp, cx| inp.set_value(headers, window, cx));
+        cx.notify();
+    }
+
+    fn open_new_provider_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.ai_custom_counter;
+        self.ai_prov_modal_open = true;
+        self.ai_prov_modal_is_new = true;
+        self.ai_prov_modal_id = format!("custom-{n}");
+        self.ai_prov_modal_preset = ProviderPreset::Custom;
+        self.ai_prov_modal_protocol = ApiProtocol::OpenAiChatCompletions;
+        self.ai_prov_modal_status = None;
+
+        self.ai_prov_name_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        self.ai_endpoint_input.update(cx, |inp, cx| {
+            inp.set_value("https://api.openai.com/v1".to_string(), window, cx)
+        });
+        self.ai_prov_models_url_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        self.ai_prov_proxy_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        self.ai_prov_api_key_input.update(cx, |inp, cx| {
+            inp.set_masked(true, window, cx);
+            inp.set_value(String::new(), window, cx);
+        });
+        self.ai_env_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        self.ai_prov_timeout_input
+            .update(cx, |inp, cx| inp.set_value("60".to_string(), window, cx));
+        self.ai_prov_headers_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    fn apply_provider_preset_to_modal(
+        &mut self,
+        preset: ProviderPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sample = ProviderConfig::from_preset("tmp", preset, Vec::new());
+        self.ai_prov_modal_preset = preset;
+        self.ai_prov_modal_protocol = sample.protocol;
+        let name = if preset == ProviderPreset::Custom {
+            String::new()
+        } else {
+            sample.display_name.clone()
+        };
+        let base_url = sample.display_base_url();
+        let env_val = sample.api_key_env.clone().unwrap_or_default();
+        self.ai_prov_name_input
+            .update(cx, |inp, cx| inp.set_value(name, window, cx));
+        self.ai_endpoint_input
+            .update(cx, |inp, cx| inp.set_value(base_url, window, cx));
+        self.ai_env_input
+            .update(cx, |inp, cx| inp.set_value(env_val, window, cx));
+        self.ai_prov_modal_status = None;
+        cx.notify();
+    }
+
+    fn set_modal_interface_family(
+        &mut self,
+        next_proto: ApiProtocol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_url = self.ai_endpoint_input.read(cx).value().trim().to_string();
+        let is_default_url = cur_url.is_empty()
+            || matches!(
+                cur_url.as_str(),
+                "https://api.openai.com/v1"
+                    | "https://api.anthropic.com"
+                    | "https://api.anthropic.com/v1"
+                    | "https://generativelanguage.googleapis.com/v1beta"
+                    | "https://localhost/v1"
+            );
+        self.ai_prov_modal_protocol = next_proto;
+        if is_default_url {
+            let suggested = match next_proto {
+                ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses => {
+                    "https://api.openai.com/v1"
+                }
+                ApiProtocol::AnthropicMessages => "https://api.anthropic.com",
+                ApiProtocol::GeminiGenerateContent => {
+                    "https://generativelanguage.googleapis.com/v1beta"
+                }
+            };
+            self.ai_endpoint_input
+                .update(cx, |inp, cx| inp.set_value(suggested.to_string(), window, cx));
+        }
+        cx.notify();
+    }
+
+    fn build_provider_from_modal(&self, cx: &App) -> Result<ProviderConfig, String> {
+        let name = self.ai_prov_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return Err(crate::i18n::tr("请填写服务商名称").to_string());
+        }
+        let raw_url = self.ai_endpoint_input.read(cx).value().trim().to_string();
+        let Some(endpoint) = EndpointSpec::parse_endpoint(&raw_url) else {
+            return Err(
+                crate::i18n::tr("基础地址格式无效，请填写如 https://api.deepseek.com/v1").to_string(),
+            );
+        };
+        let models_url = {
+            let v = self
+                .ai_prov_models_url_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let proxy_url = {
+            let v = self.ai_prov_proxy_input.read(cx).value().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let api_key = {
+            let v = self
+                .ai_prov_api_key_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let api_key_env = {
+            let v = self.ai_env_input.read(cx).value().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let timeout_raw = self
+            .ai_prov_timeout_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let timeout_secs = if timeout_raw.is_empty() {
+            None
+        } else {
+            match timeout_raw.parse::<u32>() {
+                Ok(n) if (5..=600).contains(&n) => Some(n),
+                _ => {
+                    return Err(crate::i18n::tr("超时时间请填写 5–600 之间的整数秒").to_string());
+                }
+            }
+        };
+        let headers_raw = self.ai_prov_headers_input.read(cx).value().to_string();
+        let extra_headers = ProviderConfig::parse_headers_input(&headers_raw);
+
+        let existing = self
+            .ai_settings
+            .providers
+            .iter()
+            .find(|p| !self.ai_prov_modal_is_new && p.id == self.ai_prov_modal_id);
+
+        Ok(ProviderConfig {
+            id: self.ai_prov_modal_id.clone(),
+            display_name: name,
+            preset: self.ai_prov_modal_preset,
+            protocol: self.ai_prov_modal_protocol,
+            endpoint,
+            models_url,
+            proxy_url,
+            api_key,
+            api_key_env,
+            extra_headers,
+            timeout_secs,
+            models: existing.map(|p| p.models.clone()).unwrap_or_default(),
+            enabled: existing.map(|p| p.enabled).unwrap_or(true),
+        })
+    }
+
+    fn save_provider_modal(&mut self, cx: &mut Context<Self>) {
+        match self.build_provider_from_modal(cx) {
+            Ok(updated) => {
+                let target_id = updated.id.clone();
+                let target_name = updated.display_name.clone();
+                if self.ai_prov_modal_is_new {
+                    self.ai_custom_counter += 1;
+                    self.ai_settings.providers.push(updated);
+                } else if let Some(slot) = self
+                    .ai_settings
+                    .providers
+                    .iter_mut()
+                    .find(|p| p.id == target_id)
+                {
+                    *slot = updated;
+                }
+                self.ai_settings.inspect_provider(&target_id);
+                self.persist_ai_settings();
+                self.ai_prov_modal_open = false;
+                self.ai_prov_modal_status = None;
+                self.settings_status = Some(crate::tr_fmt!(
+                    "已保存服务商「{target_name}」",
+                    "Saved provider \"{target_name}\""
+                ));
+                cx.notify();
+            }
+            Err(err) => {
+                self.ai_prov_modal_status = Some((false, err));
+                cx.notify();
+            }
+        }
+    }
+
+    fn test_provider_modal(&mut self, cx: &mut Context<Self>) {
+        let draft = match self.build_provider_from_modal(cx) {
+            Ok(p) => p,
+            Err(err) => {
+                self.ai_prov_modal_status = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        match fetch_provider_models_live(&draft) {
+            Ok(models) => {
+                let count = models.len();
+                self.ai_prov_modal_status = Some((
+                    true,
+                    crate::tr_fmt!(
+                        "连接成功，获取到 {count} 个可用模型（点击「保存」生效）",
+                        "Connected: found {count} model(s) (click Save to apply)"
+                    ),
+                ));
+                // If editing an existing provider and it had no models yet, populate them directly
+                if !self.ai_prov_modal_is_new
+                    && !models.is_empty()
+                    && let Some(slot) = self
+                        .ai_settings
+                        .providers
+                        .iter_mut()
+                        .find(|p| p.id == draft.id)
+                    && slot.models.is_empty()
+                {
+                    slot.models = models;
+                }
+            }
+            Err(err) => {
+                self.ai_prov_modal_status = Some((
+                    false,
+                    crate::tr_fmt!("连接测试失败：{err}", "Connection test failed: {err}"),
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_provider_editor_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(dark);
+        let mono = cx.theme().mono_font_family.clone();
+        let is_openai_family = matches!(
+            self.ai_prov_modal_protocol,
+            ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses
+        );
+        let is_anthropic = self.ai_prov_modal_protocol == ApiProtocol::AnthropicMessages;
+        let is_gemini = self.ai_prov_modal_protocol == ApiProtocol::GeminiGenerateContent;
+
+        let label_with_tip = |label: &'static str, tip: Option<&'static str>, id: &'static str| {
+            h_flex()
+                .items_center()
+                .gap(tokens::SPACE_1)
+                .child(
+                    div()
+                        .text_size(tokens::FONT_COMPACT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.fg)
+                        .child(label),
+                )
+                .when_some(tip, |el, tip_text| {
+                    el.child(
+                        div()
+                            .id(id)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(pal.muted)
+                            .hover(|s| s.text_color(pal.fg))
+                            .tooltip(move |window, cx| Tooltip::new(tip_text).build(window, cx))
+                            .child(wf_icon(IconName::Info, tokens::ICON_XS)),
+                    )
+                })
+        };
+
+        let mut body = v_flex()
+            .id("ai-prov-modal-body")
+            .w_full()
+            .flex_shrink(1.0)
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(tokens::SPACE_4)
+            .gap(tokens::SPACE_3);
+
+        // Quick Preset chips when creating a new provider
+        if self.ai_prov_modal_is_new {
+            let presets = [
+                ProviderPreset::OpenAi,
+                ProviderPreset::DeepSeek,
+                ProviderPreset::Anthropic,
+                ProviderPreset::GoogleGemini,
+                ProviderPreset::Ollama,
+                ProviderPreset::Custom,
+            ];
+            let mut preset_row = h_flex().flex_wrap().gap(tokens::SPACE_1_5);
+            for (idx, preset) in presets.into_iter().enumerate() {
+                let active = self.ai_prov_modal_preset == preset;
+                preset_row = preset_row.child(
+                    Button::new(("prov-preset-chip", idx))
+                        .small()
+                        .when(active, |b| b.primary())
+                        .when(!active, |b| b.outline())
+                        .label(preset.label())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.apply_provider_preset_to_modal(preset, window, cx);
+                        })),
+                );
+            }
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap(tokens::SPACE_1_5)
+                    .child(label_with_tip(
+                        self.t("ai.prov.field.preset"),
+                        None,
+                        "tip-prov-preset",
+                    ))
+                    .child(preset_row),
+            );
+        }
+
+        // 1. Name
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(tokens::SPACE_1_5)
+                .child(label_with_tip(
+                    self.t("ai.prov.field.name"),
+                    None,
+                    "tip-prov-name",
+                ))
+                .child(wf_input(&self.ai_prov_name_input)),
+        );
+
+        // 2. Interface Type (OpenAI Compatible | Anthropic | Google Gemini)
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(tokens::SPACE_1_5)
+                .child(label_with_tip(
+                    self.t("ai.prov.field.interface"),
+                    None,
+                    "tip-prov-iface",
+                ))
+                .child(
+                    segmented_track(pal)
+                        .w_full()
+                        .child(
+                            segmented_item(
+                                "prov-iface-openai",
+                                self.t("ai.prov.iface.openai"),
+                                is_openai_family,
+                                pal,
+                            )
+                            .flex_1()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let next = if matches!(
+                                    this.ai_prov_modal_protocol,
+                                    ApiProtocol::OpenAiResponses
+                                ) {
+                                    ApiProtocol::OpenAiResponses
+                                } else {
+                                    ApiProtocol::OpenAiChatCompletions
+                                };
+                                this.set_modal_interface_family(next, window, cx);
+                            })),
+                        )
+                        .child(
+                            segmented_item(
+                                "prov-iface-anthropic",
+                                self.t("ai.prov.iface.anthropic"),
+                                is_anthropic,
+                                pal,
+                            )
+                            .flex_1()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_modal_interface_family(
+                                    ApiProtocol::AnthropicMessages,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .child(
+                            segmented_item(
+                                "prov-iface-gemini",
+                                self.t("ai.prov.iface.gemini"),
+                                is_gemini,
+                                pal,
+                            )
+                            .flex_1()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.set_modal_interface_family(
+                                    ApiProtocol::GeminiGenerateContent,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        ),
+                ),
+        );
+
+        // 3. Request Format (Chat Completions | Responses) for OpenAI-compatible providers
+        if is_openai_family {
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap(tokens::SPACE_1_5)
+                    .child(label_with_tip(
+                        self.t("ai.prov.field.req_format"),
+                        Some(self.t("ai.prov.field.req_format_tip")),
+                        "tip-prov-format",
+                    ))
+                    .child(
+                        segmented_track(pal)
+                            .w_full()
+                            .child(
+                                segmented_item(
+                                    "prov-fmt-chat",
+                                    "Chat Completions",
+                                    self.ai_prov_modal_protocol
+                                        == ApiProtocol::OpenAiChatCompletions,
+                                    pal,
+                                )
+                                .flex_1()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.ai_prov_modal_protocol =
+                                        ApiProtocol::OpenAiChatCompletions;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                segmented_item(
+                                    "prov-fmt-responses",
+                                    "Responses",
+                                    self.ai_prov_modal_protocol == ApiProtocol::OpenAiResponses,
+                                    pal,
+                                )
+                                .flex_1()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.ai_prov_modal_protocol = ApiProtocol::OpenAiResponses;
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            );
+        }
+
+        // 4. Base URL
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(tokens::SPACE_1_5)
+                .child(label_with_tip(
+                    self.t("ai.prov.field.base_url"),
+                    None,
+                    "tip-prov-base-url",
+                ))
+                .child(wf_input(&self.ai_endpoint_input).font_family(mono.clone())),
+        );
+
+        // 5. Models List URL override
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(tokens::SPACE_1_5)
+                .child(label_with_tip(
+                    self.t("ai.prov.field.models_url"),
+                    Some(self.t("ai.prov.field.models_url_tip")),
+                    "tip-prov-models-url",
+                ))
+                .child(wf_input(&self.ai_prov_models_url_input).font_family(mono.clone())),
+        );
+
+        // 6. Proxy
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(tokens::SPACE_1_5)
+                .child(label_with_tip(
+                    self.t("ai.prov.field.proxy"),
+                    Some(self.t("ai.prov.field.proxy_tip")),
+                    "tip-prov-proxy",
+                ))
+                .child(wf_input(&self.ai_prov_proxy_input).font_family(mono.clone())),
+        );
+
+        // 7. API Key (masked with built-in eye show/hide toggle)
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(tokens::SPACE_1_5)
+                .child(label_with_tip(
+                    self.t("ai.prov.field.api_key"),
+                    None,
+                    "tip-prov-api-key",
+                ))
+                .child(
+                    wf_input(&self.ai_prov_api_key_input)
+                        .mask_toggle()
+                        .font_family(mono.clone()),
+                ),
+        );
+
+        // 8. Env Var Fallback + Timeout (compact two-column row)
+        body = body.child(
+            h_flex()
+                .w_full()
+                .gap(tokens::SPACE_3)
+                .items_end()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(tokens::SPACE_1_5)
+                        .child(label_with_tip(
+                            self.t("ai.prov.field.env_fallback"),
+                            None,
+                            "tip-prov-env",
+                        ))
+                        .child(wf_input(&self.ai_env_input).font_family(mono.clone())),
+                )
+                .child(
+                    v_flex()
+                        .w(px(110.))
+                        .flex_shrink_0()
+                        .gap(tokens::SPACE_1_5)
+                        .child(label_with_tip(
+                            self.t("ai.prov.field.timeout"),
+                            None,
+                            "tip-prov-timeout",
+                        ))
+                        .child(wf_input(&self.ai_prov_timeout_input).font_family(mono.clone())),
+                ),
+        );
+
+        // 9. Custom Headers (optional)
+        body = body.child(
+            v_flex()
+                .w_full()
+                .gap(tokens::SPACE_1_5)
+                .child(label_with_tip(
+                    self.t("ai.prov.field.headers"),
+                    Some(self.t("ai.prov.field.headers_tip")),
+                    "tip-prov-headers",
+                ))
+                .child(wf_input(&self.ai_prov_headers_input).font_family(mono)),
+        );
+
+        // Optional inline status / test feedback banner
+        if let Some((ok, ref msg)) = self.ai_prov_modal_status {
+            body = body.child(
+                h_flex()
+                    .w_full()
+                    .px(tokens::SPACE_3)
+                    .py(tokens::SPACE_2)
+                    .gap(tokens::SPACE_1_5)
+                    .items_center()
+                    .rounded(tokens::RADIUS_MD)
+                    .border_1()
+                    .border_color(if ok { pal.green_bd } else { pal.red_bd })
+                    .bg(if ok { pal.green_bg } else { pal.red_bg })
+                    .child(status_dot(if ok { pal.green } else { pal.red }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(if ok { pal.green } else { pal.red })
+                            .child(SharedString::from(msg.clone())),
+                    ),
+            );
+        }
+
+        let title = if self.ai_prov_modal_is_new {
+            self.t("ai.prov.modal.add_title")
+        } else {
+            self.t("ai.prov.modal.edit_title")
+        };
+
+        modal_overlay("ai-prov-modal-backdrop", dark)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _window, cx| {
+                    cx.stop_propagation();
+                    this.ai_prov_modal_open = false;
+                    this.ai_prov_modal_status = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                modal_card_auto("ai-prov-modal-card", ModalTier::Compact, pal)
+                    .max_h_full()
+                    .child(
+                        modal_header_bar(pal)
+                            .h_auto()
+                            .py(tokens::SPACE_3)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_0_5)
+                                    .child(modal_title(title, pal))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.muted)
+                                            .child(self.t("ai.prov.modal.subtitle")),
+                                    ),
+                            )
+                            .child(modal_close_btn("ai-prov-modal-close", pal).on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.ai_prov_modal_open = false;
+                                    this.ai_prov_modal_status = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(body)
+                    .child(
+                        modal_footer_bar(pal)
+                            .child(
+                                Button::new("ai-prov-modal-test")
+                                    .outline()
+                                    .small()
+                                    .icon(IconName::Plug)
+                                    .label(self.t("ai.prov.btn.test"))
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.test_provider_modal(cx);
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .items_center()
+                                    .child(
+                                        Button::new("ai-prov-modal-cancel")
+                                            .ghost()
+                                            .small()
+                                            .label(self.t("common.cancel"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.ai_prov_modal_open = false;
+                                                this.ai_prov_modal_status = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ai-prov-modal-save")
+                                            .primary()
+                                            .small()
+                                            .label(self.t("common.save"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.save_provider_modal(cx);
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
@@ -9191,23 +9960,31 @@ impl WirefinApp {
 
                     for (pi, prov) in self.ai_settings.providers.iter().enumerate() {
                         let pid = prov.id.clone();
-                        let pid_edit = prov.id.clone();
+                        let prov_for_edit = prov.clone();
                         let pid_toggle = prov.id.clone();
                         let pid_del = prov.id.clone();
                         let is_sel = resolved_id.as_deref() == Some(prov.id.as_str());
-                        let is_editing = self.ai_editing_provider.as_deref() == Some(prov.id.as_str());
                         let prov_enabled = prov.enabled;
-                        let ep_display = prov.endpoint.format_endpoint();
-                        let key_display = prov
+                        let ep_display = prov.display_base_url();
+                        let has_direct_key = prov
+                            .api_key
+                            .as_deref()
+                            .is_some_and(|k| !k.trim().is_empty());
+                        let has_env_key = prov
                             .api_key_env
                             .as_deref()
-                            .unwrap_or(crate::i18n::tr("无需 API Key"));
-                        let meta_line = format!(
-                            "{}  ·  {}  ·  {}",
-                            prov.protocol.label(),
-                            ep_display,
-                            key_display
-                        );
+                            .is_some_and(|k| !k.trim().is_empty());
+                        let has_proxy = prov
+                            .proxy_url
+                            .as_deref()
+                            .is_some_and(|p| !p.trim().is_empty());
+                        let proto_short = match prov.protocol {
+                            ApiProtocol::OpenAiChatCompletions => "OpenAI · Chat",
+                            ApiProtocol::OpenAiResponses => "OpenAI · Responses",
+                            ApiProtocol::AnthropicMessages => "Anthropic",
+                            ApiProtocol::GeminiGenerateContent => "Gemini",
+                        };
+                        let meta_line = format!("{proto_short}  ·  {ep_display}");
 
                         providers_card = providers_card.child(
                             h_flex()
@@ -9239,7 +10016,8 @@ impl WirefinApp {
                                         .child(
                                             h_flex()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap(tokens::SPACE_1_5)
+                                                .flex_wrap()
                                                 .child(
                                                     div()
                                                         .text_size(tokens::FONT_BODY)
@@ -9254,16 +10032,42 @@ impl WirefinApp {
                                                         )),
                                                 )
                                                 .when(is_sel, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .px(px(6.))
-                                                            .py(px(1.))
-                                                            .rounded(tokens::RADIUS_SM)
-                                                            .bg(pal.surface_selected)
-                                                            .text_size(tokens::FONT_CAPTION)
-                                                            .text_color(pal.primary)
-                                                            .child(crate::i18n::tr("当前选中")),
+                                                    el.child(pill_badge(
+                                                        crate::i18n::tr("当前选中"),
+                                                        pal.primary,
+                                                        pal.primary_bg,
+                                                        pal.primary_bd,
+                                                    ))
+                                                })
+                                                .child(if has_direct_key {
+                                                    pill_badge(
+                                                        self.t("ai.prov.badge.key_set"),
+                                                        pal.green,
+                                                        pal.green_bg,
+                                                        pal.green_bd,
                                                     )
+                                                } else if has_env_key {
+                                                    pill_badge(
+                                                        self.t("ai.prov.badge.env_key"),
+                                                        pal.blue,
+                                                        pal.blue_bg,
+                                                        pal.blue_bd,
+                                                    )
+                                                } else {
+                                                    pill_badge(
+                                                        self.t("ai.prov.badge.no_key"),
+                                                        pal.muted,
+                                                        pal.shell,
+                                                        pal.border,
+                                                    )
+                                                })
+                                                .when(has_proxy, |el| {
+                                                    el.child(pill_badge(
+                                                        self.t("ai.prov.badge.proxy"),
+                                                        pal.violet,
+                                                        pal.violet_bg,
+                                                        pal.violet_bd,
+                                                    ))
                                                 }),
                                         )
                                         .child(
@@ -9284,24 +10088,19 @@ impl WirefinApp {
                                             Button::new(("prov-edit", pi))
                                                 .outline()
                                                 .small()
-                                                .label(if is_editing {
-                                                    crate::i18n::tr("收起")
-                                                } else {
-                                                    crate::i18n::tr("配置")
-                                                })
-                                                .on_click(cx.listener(move |this, _, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.ai_settings.inspect_provider(&pid_edit);
-                                                    if this.ai_editing_provider.as_deref()
-                                                        == Some(pid_edit.as_str())
-                                                    {
-                                                        this.ai_editing_provider = None;
-                                                    } else {
-                                                        this.ai_editing_provider =
-                                                            Some(pid_edit.clone());
-                                                    }
-                                                    cx.notify();
-                                                })),
+                                                .label(crate::i18n::tr("配置"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.ai_settings
+                                                            .inspect_provider(&prov_for_edit.id);
+                                                        this.open_provider_editor(
+                                                            &prov_for_edit,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
                                         .when(prov_count > 1, |el| {
                                             el.child(
@@ -9314,11 +10113,6 @@ impl WirefinApp {
                                                             cx.stop_propagation();
                                                             this.ai_settings
                                                                 .remove_provider(&pid_del);
-                                                            if this.ai_editing_provider.as_deref()
-                                                                == Some(pid_del.as_str())
-                                                            {
-                                                                this.ai_editing_provider = None;
-                                                            }
                                                             this.settings_status = Some(
                                                                 crate::i18n::tr("已删除服务商（已保存）")
                                                                     .to_string(),
@@ -9329,7 +10123,7 @@ impl WirefinApp {
                                                     )),
                                             )
                                         })
-                                        // Motty-style pill toggle switch
+                                        // Pill toggle switch
                                         .child(
                                             div()
                                                 .id(("prov-switch", pi))
@@ -9399,158 +10193,6 @@ impl WirefinApp {
                                         ),
                                 ),
                         );
-
-                        // Inline collapsible editor drawer (Motty edit mode)
-                        if is_editing {
-                            let supported = prov.preset.supported_protocols();
-                            let mut proto_row = h_flex().flex_wrap().gap_1();
-                            for (pidx, &proto) in supported.iter().enumerate() {
-                                let pid_p = prov.id.clone();
-                                let active_proto = prov.protocol == proto;
-                                let mut btn = Button::new(("proto-opt", pidx))
-                                    .small()
-                                    .label(proto.label());
-                                btn = if active_proto {
-                                    btn.outline()
-                                } else {
-                                    btn.ghost()
-                                };
-                                proto_row = proto_row.child(btn.on_click(cx.listener(
-                                    move |this, _, _window, cx| {
-                                        if let Some(p) = this
-                                            .ai_settings
-                                            .providers
-                                            .iter_mut()
-                                            .find(|x| x.id == pid_p)
-                                        {
-                                            p.set_protocol(proto);
-                                            this.settings_status = Some(format!(
-                                                "已切换协议为 {}（已保存）",
-                                                proto.label()
-                                            ));
-                                        }
-                                        this.persist_ai_settings();
-                                        cx.notify();
-                                    },
-                                )));
-                            }
-
-                            let prov_id_save = prov.id.clone();
-                            providers_card = providers_card.child(
-                                v_flex()
-                                    .w_full()
-                                    .px_4()
-                                    .py_3()
-                                    .gap_3()
-                                    .bg(sidebar)
-                                    .border_b_1()
-                                    .border_color(border)
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .text_color(muted)
-                                                    .child(crate::i18n::tr("API 协议")),
-                                            )
-                                            .child(proto_row),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .w_full()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .text_color(muted)
-                                                    .child("Endpoint"),
-                                            )
-                                            .child(wf_input(&self.ai_endpoint_input)),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_end()
-                                            .gap_2()
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .text_size(tokens::FONT_CAPTION)
-                                                            .text_color(muted)
-                                                            .child(crate::i18n::tr("凭证环境变量")),
-                                                    )
-                                                    .child(wf_input(&self.ai_env_input)),
-                                            )
-                                            .child(
-                                                Button::new("prov-save-fields")
-                                                    .outline()
-                                                    .small()
-                                                    .label(crate::i18n::tr("保存修改"))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _window, cx| {
-                                                            let ep_val = this
-                                                                .ai_endpoint_input
-                                                                .read(cx)
-                                                                .value()
-                                                                .to_string();
-                                                            let env_val = this
-                                                                .ai_env_input
-                                                                .read(cx)
-                                                                .value()
-                                                                .to_string();
-                                                            if let Some(p) = this
-                                                                .ai_settings
-                                                                .providers
-                                                                .iter_mut()
-                                                                .find(|x| x.id == prov_id_save)
-                                                            {
-                                                                if !ep_val.trim().is_empty() {
-                                                                    if let Some(parsed) =
-                                                                        EndpointSpec::parse_endpoint(
-                                                                            &ep_val,
-                                                                        )
-                                                                    {
-                                                                        p.endpoint = parsed;
-                                                                    } else {
-                                                                        this.settings_status = Some(
-                                                                            crate::i18n::tr(
-                                                                                "Endpoint 格式无效，请填写 host/path",
-                                                                            )
-                                                                            .to_string(),
-                                                                        );
-                                                                        cx.notify();
-                                                                        return;
-                                                                    }
-                                                                }
-                                                                if !env_val.trim().is_empty() {
-                                                                    p.api_key_env = Some(
-                                                                        env_val.trim().to_string(),
-                                                                    );
-                                                                }
-                                                                this.settings_status = Some(
-                                                                    crate::i18n::tr(
-                                                                        "已更新服务商配置（已保存）",
-                                                                    )
-                                                                    .to_string(),
-                                                                );
-                                                            }
-                                                            this.persist_ai_settings();
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            );
-                        }
                     }
 
                     // Providers card footer: right-aligned "+ 添加服务商"
@@ -9565,25 +10207,8 @@ impl WirefinApp {
                                     .outline()
                                     .small()
                                     .label(crate::i18n::tr("+ 添加服务商"))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        let n = this.ai_custom_counter;
-                                        this.ai_custom_counter += 1;
-                                        let id = format!("custom-{n}");
-                                        let mut prov = ProviderConfig::from_preset(
-                                            id.clone(),
-                                            ProviderPreset::Custom,
-                                            Vec::new(),
-                                        );
-                                        prov.display_name = format!("Custom #{n}");
-                                        this.ai_settings.providers.push(prov);
-                                        this.ai_settings.inspect_provider(&id);
-                                        this.ai_editing_provider = Some(id);
-                                        this.settings_status = Some(crate::tr_fmt!(
-                                            "已新增 Custom #{n}（已保存）",
-                                            "Added Custom #{n} (saved)"
-                                        ));
-                                        this.persist_ai_settings();
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_provider_editor(window, cx);
                                     })),
                             ),
                     );
@@ -13842,6 +14467,9 @@ impl Render for WirefinApp {
             .when(self.settings_open, |this| {
                 this.child(self.render_settings(cx))
             })
+            .when(self.ai_prov_modal_open, |this| {
+                this.child(self.render_provider_editor_modal(cx))
+            })
             .when(self.follow_stream_open, |this| {
                 this.child(self.render_follow_stream_modal(cx))
             })
@@ -14125,91 +14753,87 @@ fn load_initial_ai_settings() -> AiSettings {
 
 
 fn fetch_provider_models_live(prov: &ProviderConfig) -> Result<Vec<String>, String> {
-    use std::process::Command;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
-    let api_key = prov
-        .api_key_env
-        .as_deref()
-        .and_then(|env_name| std::env::var(env_name).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let (api_key, missing_env) = prov.resolve_api_key();
+    if let Some(env_name) = missing_env
+        && prov.preset != ProviderPreset::Ollama
+    {
+        return Err(format!(
+            "缺少 API 密钥（环境变量 {env_name} 未设置），请先填写 API 密钥"
+        ));
+    }
 
-    let raw_ep = prov.endpoint.format_endpoint();
-    let base_url = if raw_ep.starts_with("http://") || raw_ep.starts_with("https://") {
-        raw_ep
-    } else if raw_ep.starts_with("localhost") || raw_ep.starts_with("127.0.0.1") {
-        format!("http://{raw_ep}")
-    } else {
-        format!("https://{raw_ep}")
+    let mut headers: Vec<(String, String)> =
+        vec![("Accept".to_string(), "application/json".to_string())];
+    let url = prov.resolved_models_url();
+
+    match prov.protocol {
+        ApiProtocol::AnthropicMessages => {
+            if let Some(ref key) = api_key {
+                headers.push(("x-api-key".to_string(), key.clone()));
+            }
+            headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
+        }
+        ApiProtocol::GeminiGenerateContent => {
+            if let Some(ref key) = api_key {
+                headers.push(("x-goog-api-key".to_string(), key.clone()));
+            }
+        }
+        ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses => {
+            if let Some(ref key) = api_key {
+                headers.push(("Authorization".to_string(), format!("Bearer {key}")));
+            }
+        }
+    }
+    for (k, v) in &prov.extra_headers {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            headers.push((key.to_string(), val.to_string()));
+        }
+    }
+
+    let quote_cfg = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' | '\r' => out.push(' '),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+        out
     };
 
-    let mut args: Vec<String> = vec![
-        "-sS".into(),
-        "--max-time".into(),
-        "8".into(),
-        "-H".into(),
-        "Accept: application/json".into(),
-    ];
+    let mut curl_cfg = String::new();
+    for (k, v) in &headers {
+        curl_cfg.push_str(&format!("header = {}\n", quote_cfg(&format!("{k}: {v}"))));
+    }
+    if let Some(ref proxy) = prov.proxy_url
+        && !proxy.trim().is_empty()
+    {
+        curl_cfg.push_str(&format!("proxy = {}\n", quote_cfg(proxy.trim())));
+    }
+    let timeout = prov.effective_timeout_secs().min(30).to_string();
 
-    let url = match prov.preset {
-        ProviderPreset::Ollama => {
-            let origin = base_url
-                .split("/v1")
-                .next()
-                .unwrap_or(&base_url)
-                .trim_end_matches('/');
-            format!("{origin}/api/tags")
-        }
-        ProviderPreset::Anthropic => {
-            if let Some(ref key) = api_key {
-                args.push("-H".into());
-                args.push(format!("x-api-key: {key}"));
-            }
-            args.push("-H".into());
-            args.push("anthropic-version: 2023-06-01".into());
-            let origin = base_url
-                .split("/v1")
-                .next()
-                .unwrap_or("https://api.anthropic.com")
-                .trim_end_matches('/');
-            format!("{origin}/v1/models")
-        }
-        ProviderPreset::GoogleGemini => {
-            let origin = base_url
-                .split("/v1beta")
-                .next()
-                .unwrap_or("https://generativelanguage.googleapis.com")
-                .trim_end_matches('/');
-            if let Some(ref key) = api_key {
-                format!("{origin}/v1beta/models?key={key}")
-            } else {
-                format!("{origin}/v1beta/models")
-            }
-        }
-        _ => {
-            if let Some(ref key) = api_key {
-                args.push("-H".into());
-                args.push(format!("Authorization: Bearer {key}"));
-            }
-            if let Some(prefix) = base_url.split("/chat/completions").next()
-                && prefix.len() < base_url.len()
-            {
-                format!("{}/models", prefix.trim_end_matches('/'))
-            } else if let Some(prefix) = base_url.split("/responses").next()
-                && prefix.len() < base_url.len()
-            {
-                format!("{}/models", prefix.trim_end_matches('/'))
-            } else {
-                format!("{}/v1/models", base_url.trim_end_matches('/'))
-            }
-        }
-    };
-
-    args.push(url);
-    let output = Command::new("curl")
-        .args(&args)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut child = Command::new("curl")
+        .args(["-sS", "--max-time", &timeout, "-K", "-", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动 curl 失败：{e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(curl_cfg.as_bytes())
+            .map_err(|e| format!("写入请求配置失败：{e}"))?;
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

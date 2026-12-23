@@ -1,6 +1,5 @@
 //! Zero-dependency LLM HTTP request builders and external CLI agent command runners.
 
-use std::env;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -12,6 +11,8 @@ pub struct HttpChatRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body_json: String,
+    pub proxy_url: Option<String>,
+    pub timeout_secs: u32,
     pub missing_api_key_env: Option<String>,
 }
 
@@ -24,100 +25,87 @@ pub struct CliInvocation {
 
 /// Builds a protocol-specific HTTP JSON request from a [`ProviderConfig`] and prompt pair.
 ///
-/// The API key is resolved only from the environment variable named in `provider.api_key_env`
-/// and is never written to config files or logs.
+/// Resolves credentials from `provider.api_key` (direct key or `$ENV_VAR`) with fallback to
+/// `provider.api_key_env`, merges `extra_headers`, and carries `proxy_url` & `timeout_secs`.
 pub fn build_http_request(
     provider: &ProviderConfig,
     model: &str,
     system_prompt: &str,
     user_prompt: &str,
 ) -> HttpChatRequest {
-    let resolved_key = provider
-        .api_key_env
+    let (resolved_key, missing_api_key_env) = provider.resolve_api_key();
+    let url = provider.chat_url(model);
+    let proxy_url = provider
+        .proxy_url
         .as_deref()
-        .and_then(|var| env::var(var).ok().filter(|v| !v.trim().is_empty()));
-    let missing_api_key_env = match provider.api_key_env.as_deref() {
-        Some(var) if resolved_key.is_none() => Some(var.to_string()),
-        _ => None,
-    };
-
-    let base_url = provider.endpoint.format_endpoint();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let timeout_secs = provider.effective_timeout_secs();
     let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
 
-    match provider.protocol {
+    let body_json = match provider.protocol {
         ApiProtocol::OpenAiChatCompletions => {
             if let Some(ref key) = resolved_key {
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")));
             }
-            let body_json = format!(
+            format!(
                 "{{\"model\":{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
                 json_escape(model),
                 json_escape(system_prompt),
                 json_escape(user_prompt),
-            );
-            HttpChatRequest {
-                url: base_url,
-                headers,
-                body_json,
-                missing_api_key_env,
-            }
+            )
         }
         ApiProtocol::OpenAiResponses => {
             if let Some(ref key) = resolved_key {
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")));
             }
-            let body_json = format!(
+            format!(
                 "{{\"model\":{},\"instructions\":{},\"input\":{}}}",
                 json_escape(model),
                 json_escape(system_prompt),
                 json_escape(user_prompt),
-            );
-            HttpChatRequest {
-                url: base_url,
-                headers,
-                body_json,
-                missing_api_key_env,
-            }
+            )
         }
         ApiProtocol::AnthropicMessages => {
             headers.push(("anthropic-version".to_string(), "2023-06-01".to_string()));
             if let Some(ref key) = resolved_key {
                 headers.push(("x-api-key".to_string(), key.clone()));
             }
-            let body_json = format!(
+            format!(
                 "{{\"model\":{},\"max_tokens\":1024,\"system\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}]}}",
                 json_escape(model),
                 json_escape(system_prompt),
                 json_escape(user_prompt),
-            );
-            HttpChatRequest {
-                url: base_url,
-                headers,
-                body_json,
-                missing_api_key_env,
-            }
+            )
         }
         ApiProtocol::GeminiGenerateContent => {
             if let Some(ref key) = resolved_key {
                 headers.push(("x-goog-api-key".to_string(), key.clone()));
             }
-            let url = if base_url.ends_with(":generateContent") {
-                base_url
-            } else {
-                format!("{}/{model}:generateContent", base_url.trim_end_matches('/'))
-            };
-            let body_json = format!(
+            format!(
                 "{{\"systemInstruction\":{{\"parts\":[{{\"text\":{}}}]}},\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":{}}}]}}]}}",
                 json_escape(system_prompt),
                 json_escape(user_prompt),
-            );
-            HttpChatRequest {
-                url,
-                headers,
-                body_json,
-                missing_api_key_env,
-            }
+            )
         }
+    };
+
+    for (k, v) in &provider.extra_headers {
+        let key = k.trim();
+        let val = v.trim();
+        if !key.is_empty() && !val.is_empty() {
+            headers.push((key.to_string(), val.to_string()));
+        }
+    }
+
+    HttpChatRequest {
+        url,
+        headers,
+        body_json,
+        proxy_url,
+        timeout_secs,
+        missing_api_key_env,
     }
 }
 
@@ -194,25 +182,34 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// Executes a prepared HTTP LLM request via system `curl`, passing headers over stdin
-/// so secret API keys never appear in process arguments.
+/// Executes a prepared HTTP LLM request via system `curl`, passing headers and optional proxy
+/// over stdin (`-K -`) so secret API keys and proxy credentials never appear in process arguments.
 pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<String, String> {
     if let Some(ref env_var) = req.missing_api_key_env {
-        return Err(format!("缺少环境变量 {env_var}，请在终端设置后重试"));
+        return Err(format!("缺少 API 密钥（环境变量 {env_var} 未设置），请在设置中填写 API 密钥"));
     }
-    let mut header_lines = String::new();
+    let mut curl_cfg = String::new();
     for (k, v) in &req.headers {
-        header_lines.push_str(&format!("{k}: {v}\n"));
+        curl_cfg.push_str(&format!(
+            "header = {}\n",
+            curl_config_quote(&format!("{k}: {v}"))
+        ));
     }
+    if let Some(ref proxy) = req.proxy_url
+        && !proxy.trim().is_empty()
+    {
+        curl_cfg.push_str(&format!("proxy = {}\n", curl_config_quote(proxy.trim())));
+    }
+    let timeout_str = req.timeout_secs.clamp(5, 600).to_string();
     let mut child = Command::new("curl")
         .args([
             "-sS",
             "--max-time",
-            "60",
+            &timeout_str,
             "-X",
             "POST",
-            "-H",
-            "@-",
+            "-K",
+            "-",
             "--data-binary",
             &req.body_json,
             &req.url,
@@ -224,8 +221,8 @@ pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<
         .map_err(|e| format!("启动 curl 失败：{e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(header_lines.as_bytes())
-            .map_err(|e| format!("写入请求头失败：{e}"))?;
+            .write_all(curl_cfg.as_bytes())
+            .map_err(|e| format!("写入请求配置失败：{e}"))?;
     }
     let output = child
         .wait_with_output()
@@ -236,6 +233,21 @@ pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<
     }
     let body = String::from_utf8_lossy(&output.stdout);
     parse_http_response(protocol, &body)
+}
+
+fn curl_config_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Extracts the assistant reply text from a JSON response body across all 4 supported protocols.
@@ -325,7 +337,7 @@ fn json_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ProviderPreset;
+    use crate::config::{EndpointSpec, ProviderPreset};
 
     #[test]
     fn builds_protocol_specific_requests() {
@@ -430,5 +442,41 @@ mod tests {
         let api_err = r#"{"error":{"message":"invalid api key"}}"#;
         let err = parse_http_response(ApiProtocol::OpenAiChatCompletions, api_err).unwrap_err();
         assert!(err.contains("invalid api key"));
+    }
+
+    #[test]
+    fn resolves_base_urls_direct_key_proxy_and_extra_headers() {
+        let mut p = ProviderConfig::from_preset(
+            "ds",
+            ProviderPreset::DeepSeek,
+            vec!["deepseek-chat".to_string()],
+        );
+        p.endpoint = EndpointSpec::parse_endpoint("https://api.deepseek.com/v1").unwrap();
+        p.protocol = ApiProtocol::OpenAiResponses;
+        p.api_key = Some("sk-direct-secret".to_string());
+        p.models_url = Some("https://proxy.corp.local/v1/models".to_string());
+        p.proxy_url = Some("socks5://user:pass@127.0.0.1:1080".to_string());
+        p.extra_headers = vec![("X-Title".to_string(), "Wirefin".to_string())];
+        p.timeout_secs = Some(120);
+
+        assert_eq!(p.display_base_url(), "https://api.deepseek.com/v1");
+        assert_eq!(p.resolved_models_url(), "https://proxy.corp.local/v1/models");
+
+        let req = build_http_request(&p, "deepseek-chat", "sys", "hi");
+        assert_eq!(req.url, "https://api.deepseek.com/v1/responses");
+        assert!(req.missing_api_key_env.is_none());
+        assert_eq!(
+            req.proxy_url.as_deref(),
+            Some("socks5://user:pass@127.0.0.1:1080")
+        );
+        assert_eq!(req.timeout_secs, 120);
+        assert!(req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == "Bearer sk-direct-secret"));
+        assert!(req
+            .headers
+            .iter()
+            .any(|(k, v)| k == "X-Title" && v == "Wirefin"));
     }
 }

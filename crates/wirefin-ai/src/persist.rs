@@ -42,7 +42,18 @@ pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), String> {
     let json = to_json(settings);
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Serializes `AiSettings` to pretty-printed JSON.
@@ -105,6 +116,29 @@ pub fn to_json(settings: &AiSettings) -> String {
             "      \"endpoint_path\": {},\n",
             json_str(&p.endpoint.path)
         ));
+        out.push_str(&format!(
+            "      \"models_url\": {},\n",
+            opt_str_json(p.models_url.as_deref())
+        ));
+        out.push_str(&format!(
+            "      \"proxy_url\": {},\n",
+            opt_str_json(p.proxy_url.as_deref())
+        ));
+        out.push_str(&format!(
+            "      \"api_key\": {},\n",
+            opt_str_json(p.api_key.as_deref())
+        ));
+        let headers_json = p
+            .extra_headers
+            .iter()
+            .map(|(k, v)| format!("[{}, {}]", json_str(k), json_str(v)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("      \"extra_headers\": [{headers_json}],\n"));
+        match p.timeout_secs {
+            Some(secs) => out.push_str(&format!("      \"timeout_secs\": {secs},\n")),
+            None => out.push_str("      \"timeout_secs\": null,\n"),
+        }
         let models_json = p
             .models
             .iter()
@@ -205,6 +239,25 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
             };
             let endpoint_path =
                 get_str(p, "endpoint_path").unwrap_or_else(|| protocol.default_path().to_string());
+            let models_url = get_opt_str(p, "models_url");
+            let proxy_url = get_opt_str(p, "proxy_url");
+            let api_key = get_opt_str(p, "api_key");
+            let extra_headers = match get_field(p, "extra_headers") {
+                Some(Val::Arr(pairs)) => pairs
+                    .iter()
+                    .filter_map(|pair| match pair {
+                        Val::Arr(items) if items.len() == 2 => {
+                            Some((items[0].as_str()?.to_string(), items[1].as_str()?.to_string()))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let timeout_secs = match get_field(p, "timeout_secs") {
+                Some(Val::Num(n)) if *n >= 1 && *n <= 3600 => Some(*n as u32),
+                _ => None,
+            };
             let models = get_str_vec(p, "models");
             let api_key_env = get_opt_str(p, "api_key_env");
             let enabled = get_bool(p, "enabled").unwrap_or(true);
@@ -220,8 +273,13 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
                     endpoint_port,
                     endpoint_path,
                 ),
-                models,
+                models_url,
+                proxy_url,
+                api_key,
                 api_key_env,
+                extra_headers,
+                timeout_secs,
+                models,
                 enabled,
             });
         }

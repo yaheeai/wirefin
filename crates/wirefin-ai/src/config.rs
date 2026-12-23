@@ -193,8 +193,19 @@ pub struct ProviderConfig {
     pub preset: ProviderPreset,
     pub protocol: ApiProtocol,
     pub endpoint: EndpointSpec,
-    pub models: Vec<String>,
+    /// Optional custom URL for fetching the models list (defaults to deriving from `endpoint`).
+    pub models_url: Option<String>,
+    /// Optional HTTP / HTTPS / SOCKS5 proxy URL (e.g. `socks5://user:pass@127.0.0.1:1080`).
+    pub proxy_url: Option<String>,
+    /// Optional direct API key stored only on this computer (0600 permissions).
+    pub api_key: Option<String>,
+    /// Optional fallback environment variable name (e.g. `OPENAI_API_KEY`).
     pub api_key_env: Option<String>,
+    /// Optional custom HTTP headers sent with chat and model-list requests.
+    pub extra_headers: Vec<(String, String)>,
+    /// Optional request timeout in seconds (defaults to 60s).
+    pub timeout_secs: Option<u32>,
+    pub models: Vec<String>,
     pub enabled: bool,
 }
 
@@ -207,7 +218,9 @@ impl ProviderConfig {
             preset,
             protocol,
             endpoint: preset.default_endpoint(),
-            models,
+            models_url: None,
+            proxy_url: None,
+            api_key: None,
             api_key_env: match preset {
                 ProviderPreset::Ollama => None,
                 ProviderPreset::OpenAi => Some("OPENAI_API_KEY".to_string()),
@@ -216,6 +229,9 @@ impl ProviderConfig {
                 ProviderPreset::DeepSeek => Some("DEEPSEEK_API_KEY".to_string()),
                 ProviderPreset::Custom => None,
             },
+            extra_headers: Vec::new(),
+            timeout_secs: None,
+            models,
             enabled: true,
         }
     }
@@ -227,6 +243,189 @@ impl ProviderConfig {
         if self.endpoint.path == prev_default || self.endpoint.path.is_empty() {
             self.endpoint.path = next.default_path().to_string();
         }
+    }
+
+    /// Resolves the runtime API key: direct `api_key` (supporting `$ENV` syntax) takes priority
+    /// over `api_key_env`. Returns `(resolved_key, missing_env_var_name)`.
+    pub fn resolve_api_key(&self) -> (Option<String>, Option<String>) {
+        if let Some(raw) = self.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(var_name) = raw.strip_prefix('$').map(str::trim).filter(|s| !s.is_empty()) {
+                let val = std::env::var(var_name)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
+                return if val.is_some() {
+                    (val, None)
+                } else {
+                    (None, Some(var_name.to_string()))
+                };
+            }
+            return (Some(raw.to_string()), None);
+        }
+        if let Some(var) = self
+            .api_key_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let val = std::env::var(var)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            return if val.is_some() {
+                (val, None)
+            } else {
+                (None, Some(var.to_string()))
+            };
+        }
+        (None, None)
+    }
+
+    /// Returns a clean user-facing Base URL (e.g. `https://api.deepseek.com/v1`), stripping
+    /// protocol leaf suffixes like `/chat/completions`, `/responses`, or `/messages`.
+    pub fn display_base_url(&self) -> String {
+        let full = self.endpoint.format_endpoint();
+        let trimmed = full.trim_end_matches('/');
+        for suffix in ["/chat/completions", "/responses", "/messages"] {
+            if let Some(base) = trimmed.strip_suffix(suffix) {
+                return base.to_string();
+            }
+        }
+        if matches!(self.protocol, ApiProtocol::GeminiGenerateContent)
+            && let Some(base) = trimmed.strip_suffix("/models")
+        {
+            return base.to_string();
+        }
+        trimmed.to_string()
+    }
+
+    /// Resolves the exact HTTP URL for a chat/generation request from either a base URL
+    /// (`https://api.deepseek.com/v1`) or an explicit full endpoint URL.
+    pub fn chat_url(&self, model: &str) -> String {
+        let full = self.endpoint.format_endpoint();
+        let trimmed = full.trim_end_matches('/');
+        match self.protocol {
+            ApiProtocol::OpenAiChatCompletions => {
+                if trimmed.ends_with("/chat/completions") {
+                    trimmed.to_string()
+                } else if let Some(base) = trimmed.strip_suffix("/responses") {
+                    format!("{base}/chat/completions")
+                } else if trimmed.ends_with("/v1") || self.endpoint.path.len() > 1 {
+                    format!("{trimmed}/chat/completions")
+                } else {
+                    format!("{trimmed}/v1/chat/completions")
+                }
+            }
+            ApiProtocol::OpenAiResponses => {
+                if trimmed.ends_with("/responses") {
+                    trimmed.to_string()
+                } else if let Some(base) = trimmed.strip_suffix("/chat/completions") {
+                    format!("{base}/responses")
+                } else if trimmed.ends_with("/v1") || self.endpoint.path.len() > 1 {
+                    format!("{trimmed}/responses")
+                } else {
+                    format!("{trimmed}/v1/responses")
+                }
+            }
+            ApiProtocol::AnthropicMessages => {
+                if trimmed.ends_with("/messages") {
+                    trimmed.to_string()
+                } else if trimmed.ends_with("/v1") || self.endpoint.path.len() > 1 {
+                    format!("{trimmed}/messages")
+                } else {
+                    format!("{trimmed}/v1/messages")
+                }
+            }
+            ApiProtocol::GeminiGenerateContent => {
+                if trimmed.ends_with(":generateContent") {
+                    trimmed.to_string()
+                } else if trimmed.ends_with("/models") {
+                    format!("{trimmed}/{model}:generateContent")
+                } else if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") {
+                    format!("{trimmed}/models/{model}:generateContent")
+                } else {
+                    format!("{trimmed}/v1beta/models/{model}:generateContent")
+                }
+            }
+        }
+    }
+
+    /// Resolves the HTTP URL used to list available models (honoring explicit `models_url` override).
+    pub fn resolved_models_url(&self) -> String {
+        if let Some(custom) = self
+            .models_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_string();
+        }
+        let base = self.display_base_url();
+        let trimmed = base.trim_end_matches('/');
+        if self.preset == ProviderPreset::Ollama {
+            let origin = trimmed
+                .split("/v1")
+                .next()
+                .unwrap_or(trimmed)
+                .trim_end_matches('/');
+            return format!("{origin}/api/tags");
+        }
+        match self.protocol {
+            ApiProtocol::AnthropicMessages => {
+                if trimmed.ends_with("/v1") {
+                    format!("{trimmed}/models")
+                } else {
+                    format!("{trimmed}/v1/models")
+                }
+            }
+            ApiProtocol::GeminiGenerateContent => {
+                if trimmed.ends_with("/models") {
+                    trimmed.to_string()
+                } else if trimmed.ends_with("/v1beta") || trimmed.ends_with("/v1") {
+                    format!("{trimmed}/models")
+                } else {
+                    format!("{trimmed}/v1beta/models")
+                }
+            }
+            ApiProtocol::OpenAiChatCompletions | ApiProtocol::OpenAiResponses => {
+                if trimmed.ends_with("/models") {
+                    trimmed.to_string()
+                } else if trimmed.ends_with("/v1") || self.endpoint.path.len() > 1 {
+                    format!("{trimmed}/models")
+                } else {
+                    format!("{trimmed}/v1/models")
+                }
+            }
+        }
+    }
+
+    pub fn effective_timeout_secs(&self) -> u32 {
+        self.timeout_secs.unwrap_or(60).clamp(5, 600)
+    }
+
+    /// Parses semicolon- or newline-delimited `Key: Value` custom header strings.
+    pub fn parse_headers_input(raw: &str) -> Vec<(String, String)> {
+        raw.split([';', '\n'])
+            .filter_map(|entry| {
+                let (k, v) = entry.split_once(':')?;
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    None
+                } else {
+                    Some((key.to_string(), val.to_string()))
+                }
+            })
+            .collect()
+    }
+
+    /// Formats `extra_headers` into a compact single-line `Key: Value; ...` representation.
+    pub fn format_headers_input(headers: &[(String, String)]) -> String {
+        headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 }
 
