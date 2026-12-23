@@ -257,6 +257,64 @@ mod tests {
     }
 
     #[test]
+    fn merges_http_body_continuations_and_acks_into_single_exchange_stage() {
+        let c = [10, 0, 0, 2];
+        let s = [10, 0, 0, 10];
+        let t0 = 2_000_000_000u64;
+        let pkts = vec![
+            eth_ipv4_tcp(
+                1,
+                t0,
+                c,
+                s,
+                54862,
+                80,
+                100,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"POST /api/orders HTTP/1.1\r\nHost: api.local\r\nContent-Length: 14\r\n\r\n{\"id\":",
+            ),
+            // Second TCP segment carrying JSON body continuation
+            eth_ipv4_tcp(
+                2,
+                t0 + 1_000_000,
+                c,
+                s,
+                54862,
+                80,
+                172,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"\"42\"}   ",
+            ),
+            // Intermediate server pure TCP ACK
+            eth_ipv4_tcp(3, t0 + 2_000_000, s, c, 80, 54862, 500, TcpFlags::ACK, &[]),
+            // HTTP 200 OK response
+            eth_ipv4_tcp(
+                4,
+                t0 + 40_000_000,
+                s,
+                c,
+                80,
+                54862,
+                500,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+            ),
+            // Trailing client pure TCP ACK
+            eth_ipv4_tcp(5, t0 + 41_000_000, c, s, 54862, 80, 180, TcpFlags::ACK, &[]),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(flows.len(), 1);
+        let flow = &flows[0];
+        // All 5 packets belong to a single merged HTTP #1 stage (no fragmented Data Transfer)
+        assert_eq!(flow.stages.len(), 1);
+        assert_eq!(flow.stages[0].kind, StageKind::HttpExchange { index: 1 });
+        assert_eq!(flow.stages[0].packets.len(), 5);
+        assert!(flow.stages[0].title.contains("POST /api/orders"));
+        assert!(flow.stages[0].title.contains("[200]"));
+    }
+
+    #[test]
     fn detects_tcp_rejected_and_tls_fatal_alert() {
         let c = [10, 0, 0, 2];
         let s = [10, 0, 0, 11];

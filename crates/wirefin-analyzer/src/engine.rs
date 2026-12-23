@@ -282,6 +282,10 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 handshake_complete = true;
                 pkt.decoded.pair_id = handshake_pair;
                 StageKind::TcpHandshake
+            } else if http_index > 0 {
+                // Keep HTTP body continuation segments and accompanying pure TCP ACKs inside
+                // the owning HTTP exchange instead of splitting it with `Data Transfer` blocks.
+                StageKind::HttpExchange { index: http_index }
             } else {
                 StageKind::DataTransfer
             }
@@ -307,6 +311,19 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
 
         if let Some(stage) = stages.last_mut() {
             stage.end_ns = ts;
+            if let StageKind::HttpExchange { index } = stage.kind {
+                if let (Some(method), Some(path)) =
+                    (&pkt.l7_meta.http_method, &pkt.l7_meta.http_path)
+                {
+                    let short_path = truncate_stage_path(path, 52);
+                    stage.title = format!("HTTP #{index} · {method} {short_path}");
+                } else if let Some(status) = pkt.l7_meta.http_status {
+                    let badge = format!("[{status}]");
+                    if !stage.title.contains(&badge) {
+                        stage.title = format!("{}  {badge}", stage.title);
+                    }
+                }
+            }
             if let Some(ev) = break_event {
                 stage.break_event = Some(ev);
             }
@@ -389,4 +406,13 @@ fn stage_title(kind: &StageKind) -> String {
         StageKind::DataTransfer => "Data Transfer".to_string(),
         StageKind::ConnectionClose => "Connection Close".to_string(),
     }
+}
+
+fn truncate_stage_path(path: &str, max_chars: usize) -> String {
+    if path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    let mut out: String = path.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }

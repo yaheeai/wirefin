@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use wirefin_ai::SecretRedactor;
 use wirefin_core::{
-    ByteRange, ByteSource, DecodedPacket, Direction, FieldSpan, FlowChain, LayerLevel, LayerNode,
-    PacketId,
+    AppProto, ByteRange, ByteSource, DecodedPacket, Direction, Endpoint, FieldSpan, FlowChain,
+    FlowId, LayerLevel, LayerNode, PacketId, StageKind,
 };
 use wirefin_protocol::{
     DecodedPayload, H2FrameSummary, HttpMessage, HttpTransaction, HttpVersion, ReassembledStream,
@@ -16,12 +16,28 @@ use wirefin_protocol::{
 
 use crate::tls_decrypt::TlsDecryptResult;
 
-/// Rich structured payload view derived for a selected packet in the Packet Inspector.
+/// Semantic role of a packet inside an HTTP/1.1 or HTTP/2 transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketTxRole {
+    RequestHead { tx_index: usize },
+    RequestCont { tx_index: usize },
+    ResponseHead { tx_index: usize },
+    ResponseCont { tx_index: usize },
+}
+
+/// Lightweight flow-level summary for the left-hand Flows list badges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FlowListMeta {
+    pub http_req_count: usize,
+    pub worst_http_status: Option<u16>,
+}
+
+/// Rich structured payload view derived for a selected packet or transaction in the Packet Inspector.
 #[derive(Debug, Clone)]
 pub struct PacketPayloadInspect {
-    /// Human-readable title (e.g. `"HTTP/2 · Stream #1 · Response 200"` or `"Decrypted Payload"`).
+    /// Human-readable title (e.g. `"Request · POST /api/orders"` or `"Response · HTTP/1.1 200 OK"`).
     pub title: String,
-    /// Protocol/encoding metadata chips (e.g. `["已解密 · TLS_AES_128_GCM_SHA256", "chunked", "gzip 1.2KB → 5.4KB"]`).
+    /// Protocol/encoding metadata chips (e.g. `["已解密 · TLS_AES_128_GCM_SHA256", "HTTP/1.1", "gzip 1.2KB → 5.4KB", "JSON"]`).
     pub badges: Vec<String>,
     /// HTTP headers (request or response), if applicable.
     pub headers: Vec<(String, String)>,
@@ -31,12 +47,28 @@ pub struct PacketPayloadInspect {
     pub payload: DecodedPayload,
     /// Raw UTF-8 text view of the decoded body (for "原始文本" tab).
     pub raw_text: Option<String>,
-    /// Complete paired HTTP Request + Response formatted as clean JSON (for "完整事务 JSON" tab).
+    /// Complete paired HTTP Request + Response formatted as clean JSON (for "事务 JSON" tab).
     pub transaction_json: Option<String>,
     /// Optional decompression warning (e.g. unsupported `br` encoding).
     pub note: Option<String>,
     /// Enhanced cURL command (including `-d` body when available).
     pub curl: Option<String>,
+    /// Owning transaction index in `FlowDeepAnalysis::transactions`, if HTTP.
+    pub tx_index: Option<usize>,
+    /// Whether this view currently displays the Request (`Some(true)`) or Response (`Some(false)`) side.
+    pub is_request_side: Option<bool>,
+    /// Whether the owning transaction has a Request side.
+    pub has_request: bool,
+    /// Whether the owning transaction has a Response side.
+    pub has_response: bool,
+    /// HTTP status code of the owning transaction's response, if present.
+    pub tx_status: Option<u16>,
+    /// Total duration of the owning transaction in nanoseconds, if known.
+    pub tx_duration_ns: Option<u64>,
+    /// First packet ID of the Request side (for jumping in timeline).
+    pub req_first_pkt: Option<PacketId>,
+    /// First packet ID of the Response side (for jumping in timeline).
+    pub resp_first_pkt: Option<PacketId>,
 }
 
 /// Complete deep-dissection output for a single `FlowChain`.
@@ -64,6 +96,31 @@ impl FlowDeepAnalysis {
                 && resp.packet_ids.contains(&pid)
             {
                 return Some((tx, resp));
+            }
+        }
+        None
+    }
+
+    /// Returns the semantic role of `pid` inside its HTTP transaction (head vs body continuation).
+    pub fn packet_tx_role(&self, pid: PacketId) -> Option<PacketTxRole> {
+        for tx in &self.transactions {
+            if let Some(ref req) = tx.request
+                && let Some(pos) = req.packet_ids.iter().position(|&id| id == pid)
+            {
+                return Some(if pos == 0 {
+                    PacketTxRole::RequestHead { tx_index: tx.index }
+                } else {
+                    PacketTxRole::RequestCont { tx_index: tx.index }
+                });
+            }
+            if let Some(ref resp) = tx.response
+                && let Some(pos) = resp.packet_ids.iter().position(|&id| id == pid)
+            {
+                return Some(if pos == 0 {
+                    PacketTxRole::ResponseHead { tx_index: tx.index }
+                } else {
+                    PacketTxRole::ResponseCont { tx_index: tx.index }
+                });
             }
         }
         None
@@ -129,13 +186,12 @@ impl FlowDeepAnalysis {
             let is_multi_or_decrypted =
                 self.is_decrypted_stream || matches!(msg.version, HttpVersion::Http2 { .. }) || msg.packet_ids.len() > 1 || msg.was_chunked || msg.content_encoding.is_some();
             if is_multi_or_decrypted {
-                let tag = if self.is_decrypted_stream {
-                    "已解密"
-                } else {
-                    "已重组"
-                };
                 let role = if msg.is_request { "Request" } else { "Response" };
-                let title = format!("{} {} ({tag})", msg.version.label(), role);
+                let title = if self.is_decrypted_stream {
+                    format!("{} {} (已解密)", msg.version.label(), role)
+                } else {
+                    format!("{} {}", msg.version.label(), role)
+                };
                 let mut fields = Vec::new();
                 let (s, e) = msg.stream_range;
                 let range = ByteRange::new(s, e);
@@ -261,57 +317,92 @@ impl FlowDeepAnalysis {
         layers
     }
 
-    /// Builds the structured [`PacketPayloadInspect`] card data for the selected packet.
-    pub fn packet_payload_for(&self, pkt: &DecodedPacket) -> Option<PacketPayloadInspect> {
-        if let Some((tx, msg)) = self.message_for_packet(pkt.id) {
-            let mut badges = Vec::new();
-            if let Some(cipher) = self.decrypted_cipher {
-                badges.push(format!("已解密 · {cipher}"));
-            }
-            badges.push(msg.version.label());
-            if msg.packet_ids.len() > 1 {
-                badges.push(format!("重组 {} 段", msg.packet_ids.len()));
-            }
-            if msg.was_chunked {
-                badges.push("chunked".to_string());
-            }
-            if let Some(ref enc) = msg.content_encoding {
-                badges.push(format!(
-                    "{enc} {} → {}",
-                    format_byte_size(msg.raw_body_len),
-                    format_byte_size(msg.decoded_body_bytes.len())
-                ));
-            }
-            if msg.payload != DecodedPayload::Empty {
-                badges.push(msg.payload.kind_label().to_string());
-            }
+    /// Builds a [`PacketPayloadInspect`] for a specific HTTP transaction side (Request or Response).
+    fn inspect_http_message(&self, tx: &HttpTransaction, msg: &HttpMessage) -> PacketPayloadInspect {
+        let mut badges = Vec::new();
+        if let Some(cipher) = self.decrypted_cipher {
+            badges.push(format!("已解密 · {cipher}"));
+        }
+        badges.push(msg.version.label());
+        if msg.was_chunked {
+            badges.push("chunked".to_string());
+        }
+        if let Some(ref enc) = msg.content_encoding {
+            badges.push(format!(
+                "{enc} {} → {}",
+                format_byte_size(msg.raw_body_len),
+                format_byte_size(msg.decoded_body_bytes.len())
+            ));
+        }
+        if msg.payload != DecodedPayload::Empty {
+            badges.push(msg.payload.kind_label().to_string());
+        }
 
-            let raw_text = if !msg.decoded_body_bytes.is_empty() {
-                Some(String::from_utf8_lossy(&msg.decoded_body_bytes).into_owned())
-            } else {
-                None
+        let raw_text = if !msg.decoded_body_bytes.is_empty() {
+            Some(String::from_utf8_lossy(&msg.decoded_body_bytes).into_owned())
+        } else {
+            None
+        };
+        let default_scheme = if self.is_decrypted_stream { "https" } else { "http" };
+        let curl = tx
+            .request
+            .as_ref()
+            .and_then(|r| r.to_curl(default_scheme));
+
+        PacketPayloadInspect {
+            title: format!(
+                "{} · {}",
+                if msg.is_request { "Request" } else { "Response" },
+                msg.summary_line()
+            ),
+            badges,
+            headers: msg.headers.clone(),
+            query_params: msg.query_params.clone(),
+            payload: msg.payload.clone(),
+            raw_text,
+            transaction_json: Some(tx.to_pretty_json()),
+            note: msg.decompression_error.clone(),
+            curl,
+            tx_index: Some(tx.index),
+            is_request_side: Some(msg.is_request),
+            has_request: tx.request.is_some(),
+            has_response: tx.response.is_some(),
+            tx_status: tx.response.as_ref().and_then(|r| r.status),
+            tx_duration_ns: tx.duration_ns,
+            req_first_pkt: tx.request.as_ref().and_then(|r| r.packet_ids.first().copied()),
+            resp_first_pkt: tx.response.as_ref().and_then(|r| r.packet_ids.first().copied()),
+        }
+    }
+
+    /// Builds a [`PacketPayloadInspect`] directly for a transaction index (for the Transaction view).
+    pub fn transaction_payload_for(
+        &self,
+        tx_index: usize,
+        side_override: Option<bool>,
+    ) -> Option<PacketPayloadInspect> {
+        let tx = self.transactions.get(tx_index)?;
+        let msg = match side_override {
+            Some(true) => tx.request.as_ref().or(tx.response.as_ref())?,
+            Some(false) => tx.response.as_ref().or(tx.request.as_ref())?,
+            None => tx.response.as_ref().or(tx.request.as_ref())?,
+        };
+        Some(self.inspect_http_message(tx, msg))
+    }
+
+    /// Builds the structured [`PacketPayloadInspect`] card data for the selected packet,
+    /// optionally overriding the viewed side (`Some(true)` = Request, `Some(false)` = Response).
+    pub fn packet_payload_for_side(
+        &self,
+        pkt: &DecodedPacket,
+        side_override: Option<bool>,
+    ) -> Option<PacketPayloadInspect> {
+        if let Some((tx, default_msg)) = self.message_for_packet(pkt.id) {
+            let chosen = match side_override {
+                Some(true) => tx.request.as_ref().unwrap_or(default_msg),
+                Some(false) => tx.response.as_ref().unwrap_or(default_msg),
+                None => default_msg,
             };
-            let default_scheme = if self.is_decrypted_stream { "https" } else { "http" };
-            let curl = tx
-                .request
-                .as_ref()
-                .and_then(|r| r.to_curl(default_scheme));
-
-            return Some(PacketPayloadInspect {
-                title: format!(
-                    "{} · {}",
-                    if msg.is_request { "Request" } else { "Response" },
-                    msg.summary_line()
-                ),
-                badges,
-                headers: msg.headers.clone(),
-                query_params: msg.query_params.clone(),
-                payload: msg.payload.clone(),
-                raw_text,
-                transaction_json: Some(tx.to_pretty_json()),
-                note: msg.decompression_error.clone(),
-                curl,
-            });
+            return Some(self.inspect_http_message(tx, chosen));
         }
 
         // Non-HTTP decrypted TLS/TLCP payload (e.g. raw JSON/text/binary over TLS)
@@ -335,6 +426,14 @@ impl FlowDeepAnalysis {
                 transaction_json: None,
                 note: None,
                 curl: None,
+                tx_index: None,
+                is_request_side: None,
+                has_request: false,
+                has_response: false,
+                tx_status: None,
+                tx_duration_ns: None,
+                req_first_pkt: None,
+                resp_first_pkt: None,
             });
         }
 
@@ -363,7 +462,20 @@ impl FlowDeepAnalysis {
             transaction_json: None,
             note: None,
             curl: pkt.curl.clone(),
+            tx_index: None,
+            is_request_side: None,
+            has_request: false,
+            has_response: false,
+            tx_status: None,
+            tx_duration_ns: None,
+            req_first_pkt: None,
+            resp_first_pkt: None,
         })
+    }
+
+    /// Builds the structured [`PacketPayloadInspect`] card data for the selected packet.
+    pub fn packet_payload_for(&self, pkt: &DecodedPacket) -> Option<PacketPayloadInspect> {
+        self.packet_payload_for_side(pkt, None)
     }
 
     /// Formats a compact, redacted HTTP/payload summary for the AI troubleshooting assistant.
@@ -506,6 +618,210 @@ fn packet_mentions_h2_alpn(pkt: &DecodedPacket) -> bool {
                         .any(|item| item.trim().eq_ignore_ascii_case("h2"))
             })
     })
+}
+
+/// Returns `true` when `pkt` is a zero-payload pure TCP ACK (non-SYN/FIN/RST, non-retransmission).
+pub fn is_pure_tcp_ack(pkt: &DecodedPacket) -> bool {
+    if !matches!(pkt.direction, Direction::Outbound | Direction::Inbound) {
+        return false;
+    }
+    if pkt.payload_preview.is_some() {
+        return false;
+    }
+    if pkt.layers.iter().any(|l| l.level == LayerLevel::L7) {
+        return false;
+    }
+    pkt.summary.starts_with("TCP ") && pkt.summary.ends_with("[ACK]")
+}
+
+/// Resolves the true physical `(src, dst, is_from_client)` endpoints of `pkt` within `flow`,
+/// accurately handling `Direction::Retransmission` and `Direction::Error` (e.g. RST) frames.
+pub fn packet_endpoints(flow: &FlowChain, pkt: &DecodedPacket) -> (Endpoint, Endpoint, bool) {
+    let sport = pkt.layers.iter().find_map(|l| {
+        (l.level == LayerLevel::L4).then(|| {
+            l.fields
+                .iter()
+                .find(|f| f.name == "Source Port")
+                .and_then(|f| f.value.parse::<u16>().ok())
+        })?
+    });
+    let sip = pkt.layers.iter().find_map(|l| {
+        (l.level == LayerLevel::L3).then(|| {
+            l.fields
+                .iter()
+                .find(|f| f.name == "Source IP")
+                .map(|f| f.value.as_str())
+        })?
+    });
+
+    let from_client = if let Some(sp) = sport {
+        if flow.key.client.port != flow.key.server.port {
+            sp == flow.key.client.port
+        } else if let Some(ip_str) = sip {
+            ip_str == flow.key.client.ip.to_string()
+        } else {
+            pkt.direction != Direction::Inbound
+        }
+    } else if let Some(ip_str) = sip {
+        ip_str == flow.key.client.ip.to_string()
+    } else {
+        pkt.direction != Direction::Inbound
+    };
+
+    if from_client {
+        (flow.key.client, flow.key.server, true)
+    } else {
+        (flow.key.server, flow.key.client, false)
+    }
+}
+
+/// Computes lightweight HTTP request count & highest-severity status code for the left Flows list.
+pub fn summarize_flow_meta(flow: &FlowChain) -> FlowListMeta {
+    let mut http_req_count = 0usize;
+    let mut worst_http_status: Option<u16> = None;
+
+    for st in &flow.stages {
+        if matches!(st.kind, StageKind::HttpExchange { .. }) {
+            http_req_count += 1;
+        }
+        for pkt in &st.packets {
+            for layer in &pkt.layers {
+                if layer.level != LayerLevel::L7 || !layer.title.starts_with("HTTP") {
+                    continue;
+                }
+                for field in &layer.fields {
+                    if field.name == "Status" {
+                        if let Some(code) = field
+                            .value
+                            .split_whitespace()
+                            .next()
+                            .and_then(|tok| tok.parse::<u16>().ok())
+                            .filter(|&c| (100..=599).contains(&c))
+                        {
+                            worst_http_status = Some(match worst_http_status {
+                                Some(prev) if prev >= 400 && code < 400 => prev,
+                                Some(prev) if prev >= 500 && code < 500 => prev,
+                                _ => code,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    FlowListMeta {
+        http_req_count,
+        worst_http_status,
+    }
+}
+
+/// Extracts resolved IP addresses and queried domain names from a DNS flow.
+fn dns_flow_domains_and_ips(flow: &FlowChain) -> (Vec<String>, Vec<String>) {
+    let mut domains = Vec::new();
+    let mut ips = Vec::new();
+    if flow.app_proto != AppProto::Dns {
+        return (domains, ips);
+    }
+    if !flow.service_name.is_empty() {
+        domains.push(flow.service_name.to_ascii_lowercase());
+    }
+    for st in &flow.stages {
+        for pkt in &st.packets {
+            for layer in &pkt.layers {
+                if layer.level != LayerLevel::L7 {
+                    continue;
+                }
+                for field in &layer.fields {
+                    if field.name == "Query Name" {
+                        let d = field.value.trim_end_matches('.').to_ascii_lowercase();
+                        if !d.is_empty() && !domains.contains(&d) {
+                            domains.push(d);
+                        }
+                    } else if field.name.starts_with("Answer (") {
+                        let val = field.value.trim();
+                        if !val.is_empty() && !ips.iter().any(|x| x == val) {
+                            ips.push(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (domains, ips)
+}
+
+/// Finds the closest preceding DNS flow that resolved `target`'s server IP or service domain.
+pub fn find_correlated_dns_flow(flows: &[FlowChain], target: &FlowChain) -> Option<FlowId> {
+    if target.app_proto == AppProto::Dns {
+        return None;
+    }
+    let target_ip = target.key.server.ip.to_string();
+    let target_host = target.service_name.trim_end_matches('.').to_ascii_lowercase();
+    let has_domain = !target_host.is_empty() && target_host != target_ip;
+    const MAX_DNS_LOOKBACK_NS: u64 = 300_000_000_000; // 5 min
+    const MAX_DNS_AFTER_NS: u64 = 2_000_000_000; // 2 s clock tolerance
+
+    let mut best: Option<(u8, u64, FlowId)> = None;
+    for f in flows {
+        if f.id == target.id || f.app_proto != AppProto::Dns {
+            continue;
+        }
+        if f.start_ns > target.start_ns.saturating_add(MAX_DNS_AFTER_NS) {
+            continue;
+        }
+        let delta = target.start_ns.saturating_sub(f.start_ns);
+        if delta > MAX_DNS_LOOKBACK_NS {
+            continue;
+        }
+        let (domains, ips) = dns_flow_domains_and_ips(f);
+        let ip_match = ips.iter().any(|ip| ip == &target_ip);
+        let domain_match = has_domain && domains.iter().any(|d| d == &target_host);
+        let score = match (ip_match, domain_match) {
+            (true, true) => 3,
+            (true, false) => 2,
+            (false, true) => 1,
+            (false, false) => 0,
+        };
+        if score == 0 {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_score, best_delta, _)) => {
+                score > best_score || (score == best_score && delta < best_delta)
+            }
+        };
+        if replace {
+            best = Some((score, delta, f.id));
+        }
+    }
+    best.map(|(_, _, id)| id)
+}
+
+/// Reverse lookup: when a DNS flow is selected, returns the IDs of flows connecting to its resolved IPs/domains.
+pub fn find_flows_using_dns(flows: &[FlowChain], dns_flow: &FlowChain) -> Vec<FlowId> {
+    if dns_flow.app_proto != AppProto::Dns {
+        return Vec::new();
+    }
+    let (domains, ips) = dns_flow_domains_and_ips(dns_flow);
+    if domains.is_empty() && ips.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for f in flows {
+        if f.id == dns_flow.id || f.app_proto == AppProto::Dns {
+            continue;
+        }
+        let ip_str = f.key.server.ip.to_string();
+        let host = f.service_name.trim_end_matches('.').to_ascii_lowercase();
+        let matched = ips.iter().any(|ip| ip == &ip_str)
+            || (!host.is_empty() && host != ip_str && domains.iter().any(|d| d == &host));
+        if matched {
+            out.push(f.id);
+        }
+    }
+    out
 }
 
 fn format_byte_size(bytes: usize) -> String {
@@ -673,6 +989,29 @@ mod tests {
             .packet_payload_for(&flow.stages[0].packets[2])
             .expect("response payload inspect");
         assert!(matches!(inspect.payload, DecodedPayload::Json { .. }));
+        assert!(!inspect.badges.iter().any(|b| b.contains("重组")));
+        assert_eq!(inspect.is_request_side, Some(false));
+        assert!(inspect.has_request && inspect.has_response);
+        assert_eq!(inspect.tx_status, Some(200));
+        // Switching side to Request on the Response packet returns the paired Request JSON!
+        let req_side = deep
+            .packet_payload_for_side(&flow.stages[0].packets[2], Some(true))
+            .expect("paired request inspect");
+        assert_eq!(req_side.is_request_side, Some(true));
+        assert!(matches!(req_side.payload, DecodedPayload::Json { .. }));
+        // Verify semantic roles for head & continuation packets
+        assert_eq!(
+            deep.packet_tx_role(PacketId(1)),
+            Some(PacketTxRole::RequestHead { tx_index: 0 })
+        );
+        assert_eq!(
+            deep.packet_tx_role(PacketId(2)),
+            Some(PacketTxRole::ResponseHead { tx_index: 0 })
+        );
+        assert_eq!(
+            deep.packet_tx_role(PacketId(3)),
+            Some(PacketTxRole::ResponseCont { tx_index: 0 })
+        );
         let tx_json = inspect.transaction_json.expect("tx json");
         assert!(tx_json.contains("\"latency_ms\": 18"));
         assert!(tx_json.contains("\"service\": \"pay\""));
@@ -737,5 +1076,57 @@ mod tests {
                 .unwrap()
                 .contains("\"nodes\": 3")
         );
+    }
+
+    #[test]
+    fn correlates_dns_flow_and_detects_pure_ack_and_endpoints() {
+        let mut dns_pkt = make_flow_packet(10, Direction::Inbound, 0, 53, 51000, b"");
+        dns_pkt.layers.insert(
+            0,
+            LayerNode {
+                level: LayerLevel::L7,
+                title: "DNS (Response)".to_string(),
+                byte_range: ByteRange::new(42, 54),
+                source: ByteSource::Frame,
+                fields: vec![
+                    FieldSpan {
+                        name: "Query Name".to_string(),
+                        value: "api.example.com".to_string(),
+                        byte_range: ByteRange::new(42, 50),
+                        source: ByteSource::Frame,
+                    },
+                    FieldSpan {
+                        name: "Answer (TTL 60s)".to_string(),
+                        value: "93.184.216.34".to_string(),
+                        byte_range: ByteRange::new(50, 54),
+                        source: ByteSource::Frame,
+                    },
+                ],
+            },
+        );
+        let mut dns_flow = wrap_flow(AppProto::Dns, vec![dns_pkt]);
+        dns_flow.id = FlowId(10);
+        dns_flow.start_ns = 1_000_000;
+
+        let mut ack_pkt = make_flow_packet(11, Direction::Outbound, 1, 54321, 443, b"");
+        ack_pkt.summary = "TCP 54321 -> 443 [ACK]".to_string();
+        assert!(is_pure_tcp_ack(&ack_pkt));
+
+        let mut rst_pkt = make_flow_packet(12, Direction::Error, 2, 443, 54321, b"");
+        rst_pkt.summary = "TCP 443 -> 54321 [RST, ACK]".to_string();
+        assert!(!is_pure_tcp_ack(&rst_pkt));
+
+        let mut https_flow = wrap_flow(AppProto::Https, vec![ack_pkt, rst_pkt]);
+        https_flow.id = FlowId(20);
+        https_flow.start_ns = 25_000_000;
+
+        let flows = vec![dns_flow, https_flow];
+        assert_eq!(find_correlated_dns_flow(&flows, &flows[1]), Some(FlowId(10)));
+        assert_eq!(find_flows_using_dns(&flows, &flows[0]), vec![FlowId(20)]);
+
+        let (src, dst, from_client) = packet_endpoints(&flows[1], &flows[1].stages[0].packets[1]);
+        assert!(!from_client);
+        assert_eq!(src.port, 443);
+        assert_eq!(dst.port, 54321);
     }
 }

@@ -84,9 +84,9 @@ impl RawPacket {
 /// Packet direction / visual marker in the middle timeline view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Direction {
-    /// Local host sending outbound traffic (`↑`, Client -> Server).
+    /// Local host sending outbound traffic (`→`, Client -> Server).
     Outbound,
-    /// Remote peer response received inbound (`↓`, Server -> Client).
+    /// Remote peer response received inbound (`←`, Server -> Client).
     Inbound,
     /// TCP retransmission or DNS retry (`↻`).
     Retransmission,
@@ -97,8 +97,8 @@ pub enum Direction {
 impl Direction {
     pub fn glyph(self) -> &'static str {
         match self {
-            Self::Outbound => "↑",
-            Self::Inbound => "↓",
+            Self::Outbound => "→",
+            Self::Inbound => "←",
             Self::Retransmission => "↻",
             Self::Error => "✕",
         }

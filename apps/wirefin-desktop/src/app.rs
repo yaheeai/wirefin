@@ -42,7 +42,7 @@ use wirefin_core::{
     LayerLevel, LayerNode, LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder,
     StageId, TimeDisplayMode,
 };
-use wirefin_protocol::DecodedPayload;
+use wirefin_protocol::{DecodedPayload, HttpVersion};
 
 use crate::app_menus::{
     AppMenuState, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
@@ -56,7 +56,11 @@ use crate::expert_info::{
     ExpertSeverity, LatencyLevel, classify_latency, collect_expert_info, diagnose_packet,
     highest_packet_severity, latency_share_pct,
 };
-use crate::flow_dissect::{FlowDeepAnalysis, PacketPayloadInspect, analyze_flow_deep};
+use crate::flow_dissect::{
+    FlowDeepAnalysis, PacketPayloadInspect, PacketTxRole, analyze_flow_deep,
+    find_correlated_dns_flow, find_flows_using_dns, is_pure_tcp_ack, packet_endpoints,
+    summarize_flow_meta,
+};
 use crate::i18n::{self, LanguagePreference, UiLang};
 use crate::layout_tree::{DropZone, FloatingRect, LayoutNode, PaneKind, SplitAxis, compute_drop_zone};
 use crate::settings::{AppSettings, Sm2KeyBinding, ThemePreference};
@@ -690,6 +694,12 @@ pub(crate) struct WirefinApp {
     follow_stream_mode: &'static str,
     packet_payload_tab: &'static str,
     packet_hex_source: &'static str,
+    flow_group_mode: &'static str,
+    collapsed_flow_groups: BTreeSet<String>,
+    timeflow_view_mode: &'static str,
+    timeflow_hide_pure_ack: bool,
+    selected_tx_index: Option<usize>,
+    payload_side_override: Option<bool>,
     decrypt_cache_epoch: u64,
     cached_deep_flow: Option<(FlowId, usize, u64, FlowDeepAnalysis)>,
     expert_info_open: bool,
@@ -1007,6 +1017,12 @@ impl WirefinApp {
             follow_stream_mode: "text",
             packet_payload_tab: "pretty",
             packet_hex_source: "frame",
+            flow_group_mode: "flat",
+            collapsed_flow_groups: BTreeSet::new(),
+            timeflow_view_mode: "packets",
+            timeflow_hide_pure_ack: false,
+            selected_tx_index: None,
+            payload_side_override: None,
             decrypt_cache_epoch: 0,
             cached_deep_flow: None,
             expert_info_open: false,
@@ -2273,6 +2289,9 @@ impl WirefinApp {
         self.pinned_flows.clear();
         self.flows_render_limit = 120;
         self.collapsed_stages.clear();
+        self.collapsed_flow_groups.clear();
+        self.selected_tx_index = None;
+        self.payload_side_override = None;
         self.toggled_layers.clear();
         self.filter.clear_all();
         self.selection = SelectionState::new();
@@ -2618,6 +2637,8 @@ impl WirefinApp {
             self.selection.selected_packet = None;
             self.selection.hovered_hex = None;
             self.selection.pinned_hex = None;
+            self.selected_tx_index = None;
+            self.payload_side_override = None;
             self.toggled_layers.clear();
             self.timeflow_pkt_limit = 200;
             cx.notify();
@@ -2628,6 +2649,7 @@ impl WirefinApp {
         self.selection.selected_packet = Some(pkt_id);
         self.selection.hovered_hex = None;
         self.selection.pinned_hex = None;
+        self.payload_side_override = None;
         self.toggled_layers.clear();
         // 跳转到某个包时，确保它所属的 Stage 处于展开态。
         let target_stage = self.current_flow().and_then(|flow| {
@@ -4847,6 +4869,286 @@ impl WirefinApp {
         let excluded_hosts: Vec<String> = self.filter.excluded_hosts.iter().cloned().collect();
         let only_hosts: Vec<String> = self.filter.only_hosts.iter().cloned().collect();
 
+        // Cross-flow DNS correlation set for the currently selected flow
+        let (linked_dns_id, linked_flow_ids): (Option<FlowId>, BTreeSet<FlowId>) =
+            if let Some(cur) = self.current_flow() {
+                if cur.app_proto == AppProto::Dns {
+                    (None, find_flows_using_dns(&self.flows, cur).into_iter().collect())
+                } else {
+                    (find_correlated_dns_flow(&self.flows, cur), BTreeSet::new())
+                }
+            } else {
+                (None, BTreeSet::new())
+            };
+
+        let render_single_flow_row = |flow: &FlowChain, indented: bool, cx: &mut Context<Self>| {
+            let fid = flow.id;
+            let selected = self.selection.selected_flow == Some(fid);
+            let pinned = self.pinned_flows.contains(&fid);
+            let is_dns_link = linked_dns_id == Some(fid);
+            let is_flow_link = linked_flow_ids.contains(&fid);
+            let is_linked = is_dns_link || is_flow_link;
+            let meta = summarize_flow_meta(flow);
+            let dot_color = match flow.severity {
+                Severity::Error => err_color,
+                Severity::Warn => warn_color,
+                Severity::Ok => ok_color,
+            };
+            let subtitle = if let Some(ref p) = flow.process {
+                format!("{} · {}({})", flow.service_name, p.name, p.pid)
+            } else {
+                flow.service_name.clone()
+            };
+            let flag_text = flow.flag_text.clone();
+            let dur = format_duration_ns(flow.duration_ns());
+            let title = flow.title.clone();
+            let drag_label = flow.service_name.clone();
+            let proto = flow.app_proto.label();
+            let (proto_fg, proto_bg, proto_bd) = proto_badge_colors(flow.app_proto, dark);
+            let http_req_badge = (meta.http_req_count > 0).then(|| {
+                if meta.http_req_count == 1 {
+                    "1 req".to_string()
+                } else {
+                    format!("{} reqs", meta.http_req_count)
+                }
+            });
+            let http_err_status = meta.worst_http_status.filter(|&c| c >= 400);
+            let link_badge = if is_dns_link {
+                Some(self.t("flows.dns_linked"))
+            } else if is_flow_link {
+                Some(self.t("flows.flow_linked"))
+            } else {
+                None
+            };
+
+            let row_tint = if selected {
+                active_bg
+            } else if is_linked {
+                pal.blue_bg
+            } else {
+                match flow.severity {
+                    Severity::Error => pal.red_bg,
+                    Severity::Warn => pal.amber_bg,
+                    Severity::Ok => bg,
+                }
+            };
+            let row_border = if selected {
+                pal.primary
+            } else if is_linked {
+                pal.blue_bd
+            } else {
+                pal.transparent
+            };
+
+            h_flex()
+                .id(("flow-row", fid.0))
+                .ml(if indented { px(14.) } else { px(6.) })
+                .mr(px(6.))
+                .my(px(2.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .py(px(7.))
+                .gap(px(6.))
+                .rounded(tokens::RADIUS_MD)
+                .border_1()
+                .border_color(row_border)
+                .bg(row_tint)
+                .hover(|s| {
+                    if selected {
+                        s.bg(active_bg)
+                    } else {
+                        s.bg(pal.surface_hover)
+                    }
+                })
+                .cursor_pointer()
+                .on_drag(
+                    AiDragPayload::Flow {
+                        flow_id: fid,
+                        label: drag_label,
+                        proto,
+                    },
+                    move |payload, cursor_offset, _window, cx| {
+                        cx.new(|_| AiDragPreview {
+                            payload: payload.clone(),
+                            dark,
+                            cursor_offset,
+                        })
+                    },
+                )
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.select_flow(fid, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        this.select_flow(fid, cx);
+                        this.flow_ctx_pos = Some(ev.position);
+                        this.open_menu = Some("flow_ctx");
+                        cx.notify();
+                    }),
+                )
+                .child(div().size(px(7.)).rounded_full().bg(dot_color))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(SharedString::from(title)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .child(SharedString::from(dur)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pin-flow", fid.0))
+                                        .w(px(18.))
+                                        .h(px(18.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(tokens::RADIUS_SM)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(pal.surface_hover))
+                                        .on_click(cx.listener(
+                                            move |this, _, _window, cx| {
+                                                this.toggle_pin(fid, cx);
+                                            },
+                                        ))
+                                        .child({
+                                            let pin_color = if pinned { pal.brand } else { muted };
+                                            wf_icon_colored(
+                                                IconName::Pin,
+                                                tokens::ICON_XS,
+                                                pin_color,
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .child(SharedString::from(subtitle)),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap_1()
+                                        .when_some(link_badge, |el, lbl| {
+                                            el.child(pill_badge(
+                                                lbl,
+                                                pal.blue,
+                                                pal.blue_bg,
+                                                pal.blue_bd,
+                                            ))
+                                        })
+                                        .when_some(http_req_badge, |el, req_txt| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.))
+                                                    .py(px(1.))
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .bg(pal.surface)
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .text_color(muted)
+                                                    .child(SharedString::from(req_txt)),
+                                            )
+                                        })
+                                        .when_some(http_err_status, |el, code| {
+                                            let is_5xx = code >= 500;
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.))
+                                                    .py(px(1.))
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .border_1()
+                                                    .border_color(if is_5xx {
+                                                        pal.red_bd
+                                                    } else {
+                                                        pal.amber_bd
+                                                    })
+                                                    .bg(if is_5xx {
+                                                        pal.red_bg
+                                                    } else {
+                                                        pal.amber_bg
+                                                    })
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if is_5xx {
+                                                        err_color
+                                                    } else {
+                                                        warn_color
+                                                    })
+                                                    .child(SharedString::from(code.to_string())),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(tokens::RADIUS_SM)
+                                                .border_1()
+                                                .border_color(proto_bd)
+                                                .bg(proto_bg)
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .text_color(proto_fg)
+                                                .child(proto),
+                                        )
+                                        .when_some(flag_text, |el, flag| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(4.))
+                                                    .py(px(1.))
+                                                    .rounded(tokens::RADIUS_SM)
+                                                    .bg(pal.red_bg)
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .text_color(err_color)
+                                                    .child(SharedString::from(flag)),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+        };
+
         let total_flows_for_scroll = flows.len();
         let mut list = v_flex()
             .id("flows-scroll")
@@ -4891,198 +5193,11 @@ impl WirefinApp {
                             ),
                         ),
                 );
-        } else {
+        } else if self.flow_group_mode == "flat" {
             let flow_limit = self.flows_render_limit.max(60);
             let total_visible_flows = flows.len();
             for flow in flows.iter().copied().take(flow_limit) {
-                let fid = flow.id;
-                let selected = self.selection.selected_flow == Some(fid);
-                let pinned = self.pinned_flows.contains(&fid);
-                let dot_color = match flow.severity {
-                    Severity::Error => err_color,
-                    Severity::Warn => warn_color,
-                    Severity::Ok => ok_color,
-                };
-                let subtitle = if let Some(ref p) = flow.process {
-                    format!("{} · {}({})", flow.service_name, p.name, p.pid)
-                } else {
-                    flow.service_name.clone()
-                };
-                let flag_text = flow.flag_text.clone();
-                let dur = format_duration_ns(flow.duration_ns());
-                let title = flow.title.clone();
-                let drag_label = flow.service_name.clone();
-                let proto = flow.app_proto.label();
-                let (proto_fg, proto_bg, proto_bd) = proto_badge_colors(flow.app_proto, dark);
-
-                let row_tint = if selected {
-                    active_bg
-                } else {
-                    match flow.severity {
-                        Severity::Error => pal.red_bg,
-                        Severity::Warn => pal.amber_bg,
-                        Severity::Ok => bg,
-                    }
-                };
-                list = list.child(
-                    h_flex()
-                        .id(("flow-row", fid.0))
-                        .mx(px(6.))
-                        .my(px(2.))
-                        .pl(px(8.))
-                        .pr(px(4.))
-                        .py(px(7.))
-                        .gap(px(6.))
-                        .rounded(tokens::RADIUS_MD)
-                        .border_1()
-                        .border_color(if selected {
-                            pal.primary
-                        } else {
-                            pal.transparent
-                        })
-                        .bg(row_tint)
-                        .hover(|s| {
-                            if selected {
-                                s.bg(active_bg)
-                            } else {
-                                s.bg(pal.surface_hover)
-                            }
-                        })
-                        .cursor_pointer()
-                        .on_drag(
-                            AiDragPayload::Flow {
-                                flow_id: fid,
-                                label: drag_label,
-                                proto,
-                            },
-                            move |payload, cursor_offset, _window, cx| {
-                                cx.new(|_| AiDragPreview {
-                                    payload: payload.clone(),
-                                    dark,
-                                    cursor_offset,
-                                })
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.select_flow(fid, cx);
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                                this.select_flow(fid, cx);
-                                this.flow_ctx_pos = Some(ev.position);
-                                this.open_menu = Some("flow_ctx");
-                                cx.notify();
-                            }),
-                        )
-                        .child(div().size(px(7.)).rounded_full().bg(dot_color))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(3.))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .child(SharedString::from(title)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .truncate()
-                                                .font_family(mono.clone())
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .text_color(muted)
-                                                .child(SharedString::from(dur)),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("pin-flow", fid.0))
-                                                .w(px(18.))
-                                                .h(px(18.))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded(tokens::RADIUS_SM)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(pal.surface_hover))
-                                                .on_click(cx.listener(
-                                                    move |this, _, _window, cx| {
-                                                        this.toggle_pin(fid, cx);
-                                                    },
-                                                ))
-                                                .child({
-                                                    let pin_color =
-                                                        if pinned { pal.brand } else { muted };
-                                                    wf_icon_colored(
-                                                        IconName::Pin,
-                                                        tokens::ICON_XS,
-                                                        pin_color,
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(tokens::FONT_COMPACT)
-                                                .text_color(muted)
-                                                .child(SharedString::from(subtitle)),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(tokens::RADIUS_SM)
-                                                        .border_1()
-                                                        .border_color(proto_bd)
-                                                        .bg(proto_bg)
-                                                        .font_family(mono.clone())
-                                                        .text_size(tokens::FONT_COMPACT)
-                                                        .text_color(proto_fg)
-                                                        .child(proto),
-                                                )
-                                                .when_some(flag_text, |el, flag| {
-                                                    el.child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .px(px(4.))
-                                                            .py(px(1.))
-                                                            .rounded(tokens::RADIUS_SM)
-                                                            .bg(pal.red_bg)
-                                                            .font_family(mono.clone())
-                                                            .text_size(tokens::FONT_COMPACT)
-                                                            .text_color(err_color)
-                                                            .child(SharedString::from(flag)),
-                                                    )
-                                                }),
-                                        ),
-                                ),
-                        ),
-                );
+                list = list.child(render_single_flow_row(flow, false, cx));
             }
             if total_visible_flows > flow_limit {
                 let _hidden = total_visible_flows - flow_limit;
@@ -5128,6 +5243,127 @@ impl WirefinApp {
                                 ),
                         ),
                 );
+            }
+        } else {
+            // Grouped by Service (unifying DNS + TCP/HTTP/HTTPS by service/domain) or by Process
+            let mut group_order: Vec<String> = Vec::new();
+            let mut group_map: HashMap<String, Vec<&FlowChain>> = HashMap::new();
+            let unknown_proc = self.t("flows.unknown_proc");
+            for flow in &flows {
+                let key = if self.flow_group_mode == "process" {
+                    flow.process
+                        .as_ref()
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| unknown_proc.to_string())
+                } else {
+                    let server_ip = flow.key.server.ip.to_string();
+                    if flow.service_name.is_empty() || flow.service_name == server_ip {
+                        // Try unifying IP-only flow with its resolved DNS domain!
+                        find_correlated_dns_flow(&self.flows, flow)
+                            .and_then(|dns_id| self.flows.iter().find(|f| f.id == dns_id))
+                            .map(|dns_f| dns_f.service_name.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| server_ip)
+                    } else {
+                        flow.service_name.clone()
+                    }
+                };
+                if !group_map.contains_key(&key) {
+                    group_order.push(key.clone());
+                }
+                group_map.entry(key).or_default().push(flow);
+            }
+
+            let mut rendered_rows = 0usize;
+            let row_budget = self.flows_render_limit.max(80);
+            for (gi, gkey) in group_order.into_iter().enumerate() {
+                let Some(members) = group_map.get(&gkey) else {
+                    continue;
+                };
+                let collapsed = self.collapsed_flow_groups.contains(&gkey);
+                let has_err = members.iter().any(|f| f.severity == Severity::Error);
+                let has_warn = !has_err && members.iter().any(|f| f.severity == Severity::Warn);
+                let g_dot = if has_err {
+                    err_color
+                } else if has_warn {
+                    warn_color
+                } else {
+                    ok_color
+                };
+                let gkey_toggle = gkey.clone();
+                let count_badge = format!("{}", members.len());
+
+                list = list.child(
+                    h_flex()
+                        .id(("flow-grp", gi))
+                        .h(px(28.))
+                        .px(tokens::SPACE_2)
+                        .mt(if gi > 0 { tokens::SPACE_1 } else { px(0.) })
+                        .gap(tokens::SPACE_1_5)
+                        .items_center()
+                        .justify_between()
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(border)
+                        .bg(pal.surface)
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            if !this.collapsed_flow_groups.remove(&gkey_toggle) {
+                                this.collapsed_flow_groups.insert(gkey_toggle.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .child(if collapsed { "▸" } else { "▾" }),
+                                )
+                                .child(div().size(px(6.)).rounded_full().bg(g_dot))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(gkey)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(tokens::RADIUS_SM)
+                                .bg(pal.shell)
+                                .border_1()
+                                .border_color(border)
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(muted)
+                                .child(SharedString::from(count_badge)),
+                        ),
+                );
+
+                if !collapsed {
+                    for flow in members {
+                        if rendered_rows >= row_budget {
+                            break;
+                        }
+                        list = list.child(render_single_flow_row(flow, true, cx));
+                        rendered_rows += 1;
+                    }
+                }
             }
         }
 
@@ -5374,6 +5610,55 @@ impl WirefinApp {
                                 },
                                 cx,
                             )),
+                    )
+                    .child(
+                        segmented_track(pal)
+                            .w_full()
+                            .child(
+                                segmented_item(
+                                    "flow-grp-flat",
+                                    self.t("flows.group.flat"),
+                                    self.flow_group_mode == "flat",
+                                    pal,
+                                )
+                                .flex_1()
+                                .flex()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.flow_group_mode = "flat";
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                segmented_item(
+                                    "flow-grp-service",
+                                    self.t("flows.group.service"),
+                                    self.flow_group_mode == "service",
+                                    pal,
+                                )
+                                .flex_1()
+                                .flex()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.flow_group_mode = "service";
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                segmented_item(
+                                    "flow-grp-process",
+                                    self.t("flows.group.process"),
+                                    self.flow_group_mode == "process",
+                                    pal,
+                                )
+                                .flex_1()
+                                .flex()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.flow_group_mode = "process";
+                                    cx.notify();
+                                })),
+                            ),
                     )
                     .when(self.filter.has_active_chips(), |el| {
                         el.child(
@@ -5858,7 +6143,14 @@ impl WirefinApp {
 
         let total_ns = flow.duration_ns().max(1);
         let service_name = flow.service_name.clone();
-        let endpoints = format!("{} ↔ {}", flow.key.client, flow.key.server);
+        let deep = self.current_flow_deep();
+        let tx_count = deep.map(|d| d.transactions.len()).unwrap_or(0);
+        let active_tf_mode: &'static str = if self.timeflow_view_mode == "transactions" && tx_count > 0
+        {
+            "transactions"
+        } else {
+            "packets"
+        };
         let flow_summary = format!(
             "{} · {} · {} pkts",
             flow.app_proto.label(),
@@ -5866,7 +6158,12 @@ impl WirefinApp {
             flow.packet_count()
         );
         let selected_pkt_id = self.selection.selected_packet;
-        let selected_pair = selected_pkt_id.and_then(|pid| flow.find_packet(pid)?.pair_id);
+        let selected_pkt = selected_pkt_id.and_then(|pid| flow.find_packet(pid));
+        let selected_from_client = selected_pkt.map(|p| packet_endpoints(flow, p).2);
+        let selected_pair = selected_pkt.and_then(|p| p.pair_id);
+        let linked_dns_flow = find_correlated_dns_flow(&self.flows, flow)
+            .and_then(|dns_id| self.flows.iter().find(|f| f.id == dns_id))
+            .map(|dns_f| (dns_f.id, format_duration_ns(dns_f.duration_ns())));
 
         let pkt_limit = self.timeflow_pkt_limit.max(50);
         // 仅扫描已展开阶段且处于渲染窗口内的包，避免大抓包文件下每次重绘遍历全部包
@@ -5935,16 +6232,252 @@ impl WirefinApp {
                 }
             }));
 
+        if active_tf_mode == "transactions" {
+            if let Some(d) = deep {
+                let max_tx_dur_ms = d
+                    .transactions
+                    .iter()
+                    .filter_map(|tx| tx.duration_ns)
+                    .max()
+                    .map(|ns| (ns as f64 / 1_000_000.0).max(10.0))
+                    .unwrap_or(10.0);
+
+                for tx in &d.transactions {
+                    let tx_idx = tx.index;
+                    let is_tx_sel = self.selected_tx_index == Some(tx_idx)
+                        || selected_pkt_id.is_some_and(|pid| {
+                            tx.request
+                                .as_ref()
+                                .is_some_and(|r| r.packet_ids.contains(&pid))
+                                || tx
+                                    .response
+                                    .as_ref()
+                                    .is_some_and(|r| r.packet_ids.contains(&pid))
+                        });
+                    let tx_id_label = match tx.version {
+                        HttpVersion::Http2 { stream_id } => format!("S{stream_id}"),
+                        _ => format!("#{}", tx_idx + 1),
+                    };
+                    let method = tx
+                        .request
+                        .as_ref()
+                        .and_then(|r| r.method.as_deref())
+                        .unwrap_or("HTTP");
+                    let path = tx
+                        .request
+                        .as_ref()
+                        .and_then(|r| r.path.as_deref())
+                        .unwrap_or("/");
+                    let status = tx.response.as_ref().and_then(|r| r.status);
+                    let resp_size = tx
+                        .response
+                        .as_ref()
+                        .map(|r| r.decoded_body_bytes.len().max(r.raw_body_len))
+                        .unwrap_or(0);
+                    let dur_ns = tx.duration_ns.unwrap_or(0);
+                    let dur_ms = dur_ns as f64 / 1_000_000.0;
+                    let dur_text = if tx.duration_ns.is_some() {
+                        format_duration_ns(dur_ns)
+                    } else {
+                        "—".to_string()
+                    };
+                    let (m_fg, m_bg, m_bd) = match method {
+                        "POST" => (pal.green, pal.green_bg, pal.green_bd),
+                        "PUT" | "PATCH" => (pal.amber, pal.amber_bg, pal.amber_bd),
+                        "DELETE" => (err_color, pal.red_bg, pal.red_bd),
+                        _ => (pal.blue, pal.blue_bg, pal.blue_bd),
+                    };
+                    let (st_label, st_fg, st_bg, st_bd) = match status {
+                        Some(c) if c >= 500 => {
+                            (c.to_string(), err_color, pal.red_bg, pal.red_bd)
+                        }
+                        Some(c) if c >= 400 => {
+                            (c.to_string(), warn_color, pal.amber_bg, pal.amber_bd)
+                        }
+                        Some(c) if c >= 300 => {
+                            (c.to_string(), pal.blue, pal.blue_bg, pal.blue_bd)
+                        }
+                        Some(c) => (c.to_string(), in_color, pal.green_bg, pal.green_bd),
+                        None => ("…".to_string(), muted, pal.surface, border),
+                    };
+                    let bar_track_w: f32 = 58.0;
+                    let bar_ratio = if dur_ns == 0 {
+                        0.0
+                    } else {
+                        ((1.0 + dur_ms * 10.0).log10() / (1.0 + max_tx_dur_ms * 10.0).log10())
+                            .clamp(0.08, 1.0) as f32
+                    };
+                    let bar_w = if dur_ns == 0 {
+                        4.0
+                    } else {
+                        (bar_ratio * bar_track_w).max(5.0)
+                    };
+                    let bar_col = match (status, classify_latency(dur_ns)) {
+                        (Some(c), _) if c >= 500 => err_color,
+                        (_, LatencyLevel::Severe) => err_color,
+                        (Some(c), _) if c >= 400 => warn_color,
+                        (_, LatencyLevel::Elevated) => warn_color,
+                        _ => pal.blue,
+                    };
+                    let target_pkt = tx
+                        .response
+                        .as_ref()
+                        .and_then(|r| r.packet_ids.first().copied())
+                        .or_else(|| {
+                            tx.request
+                                .as_ref()
+                                .and_then(|r| r.packet_ids.first().copied())
+                        });
+                    let row_bg = if is_tx_sel {
+                        active_bg
+                    } else if status.is_some_and(|c| c >= 500) {
+                        pal.red_bg
+                    } else if status.is_some_and(|c| c >= 400) {
+                        pal.amber_bg
+                    } else {
+                        bg
+                    };
+
+                    timeline = timeline.child(
+                        h_flex()
+                            .id(("tx-row", tx_idx))
+                            .h(px(34.))
+                            .pl_3()
+                            .pr_6()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(border)
+                            .bg(row_bg)
+                            .hover(|s| {
+                                if is_tx_sel {
+                                    s.bg(active_bg)
+                                } else {
+                                    s.bg(pal.surface_hover)
+                                }
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some(pid) = target_pkt {
+                                    this.select_packet(pid, cx);
+                                }
+                                this.selected_tx_index = Some(tx_idx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(px(36.))
+                                    .flex_shrink_0()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(muted)
+                                    .child(SharedString::from(tx_id_label)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .child(pill_badge(method, m_fg, m_bg, m_bd)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(path.to_string())),
+                            )
+                            .child(
+                                div()
+                                    .w(px(54.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(pill_badge(st_label, st_fg, st_bg, st_bd)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(58.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(muted)
+                                    .text_right()
+                                    .child(SharedString::from(if resp_size > 0 {
+                                        format_bytes(resp_size as u64)
+                                    } else {
+                                        "—".to_string()
+                                    })),
+                            )
+                            .child(
+                                h_flex()
+                                    .w(px(wf_col_w))
+                                    .flex_shrink_0()
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(56.))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_right()
+                                            .text_color(bar_col)
+                                            .child(SharedString::from(dur_text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w(px(bar_track_w))
+                                            .h(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded(tokens::RADIUS_XS)
+                                            .bg(bar_track_bg)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .w(px(bar_w))
+                                                    .h(px(6.))
+                                                    .rounded(tokens::RADIUS_XS)
+                                                    .bg(bar_col),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        } else {
         for stage in &flow.stages {
             let sid = stage.id;
             let collapsed = self.collapsed_stages.contains(&sid);
             let chevron = if collapsed { "▸" } else { "▾" };
             let st_title = stage.title.clone();
-            let st_meta = format!(
-                "{} · {} pkts",
-                format_duration_ns(stage.duration_ns()),
-                stage.packets.len()
-            );
+            let hidden_ack_in_stage = if self.timeflow_hide_pure_ack {
+                stage.packets.iter().filter(|p| is_pure_tcp_ack(p)).count()
+            } else {
+                0
+            };
+            let st_meta = if hidden_ack_in_stage > 0 {
+                format!(
+                    "{} · {} pkts ({})",
+                    format_duration_ns(stage.duration_ns()),
+                    stage.packets.len().saturating_sub(hidden_ack_in_stage),
+                    self.t("timeflow.ack_hidden")
+                        .replace("{0}", &hidden_ack_in_stage.to_string())
+                )
+            } else {
+                format!(
+                    "{} · {} pkts",
+                    format_duration_ns(stage.duration_ns()),
+                    stage.packets.len()
+                )
+            };
             let st_start_ns = stage.packets.first().map(|p| p.rel_ns).unwrap_or(0);
             let st_end_ns = stage
                 .packets
@@ -6119,11 +6652,104 @@ impl WirefinApp {
                 &stage.packets[..]
             };
 
-            for pkt in visible_slice {
+            let visible_pkts: Vec<&DecodedPacket> = visible_slice
+                .iter()
+                .filter(|p| !self.timeflow_hide_pure_ack || !is_pure_tcp_ack(p))
+                .collect();
+
+            // Compute Request → Response bracket rail span for this stage
+            let mut bracket_start: Option<usize> = None;
+            let mut bracket_end: Option<usize> = None;
+            for (ri, pkt) in visible_pkts.iter().enumerate() {
+                if let Some(role) = deep.and_then(|d| d.packet_tx_role(pkt.id)) {
+                    match role {
+                        PacketTxRole::RequestHead { .. } => {
+                            if bracket_start.is_none() {
+                                bracket_start = Some(ri);
+                            }
+                        }
+                        PacketTxRole::ResponseHead { .. } | PacketTxRole::ResponseCont { .. } => {
+                            bracket_end = Some(ri);
+                        }
+                        PacketTxRole::RequestCont { .. } => {}
+                    }
+                }
+            }
+            // Fallback to pair_id correlation (DNS / TCP handshake / single-packet HTTP)
+            if bracket_start.is_none() || bracket_end.is_none() {
+                let mut pair_first: HashMap<u64, usize> = HashMap::new();
+                for (ri, pkt) in visible_pkts.iter().enumerate() {
+                    if let Some(pr) = pkt.pair_id {
+                        if let Some(&first_i) = pair_first.get(&pr) {
+                            bracket_start = Some(first_i);
+                            bracket_end = Some(ri);
+                            break;
+                        } else {
+                            pair_first.insert(pr, ri);
+                        }
+                    }
+                }
+            }
+            let bracket_span = match (bracket_start, bracket_end) {
+                (Some(s), Some(e)) if s < e => Some((s, e)),
+                _ => None,
+            };
+            let bracket_active = bracket_span.is_some_and(|(s, e)| {
+                visible_pkts[s..=e]
+                    .iter()
+                    .any(|p| selected_pkt_id == Some(p.id))
+            });
+            let bracket_line_col = if bracket_active {
+                pal.blue
+            } else {
+                pal.border_strong
+            };
+            let bracket_end_col = if st_has_err {
+                err_color
+            } else if st_has_warn {
+                warn_color
+            } else if bracket_active {
+                in_color
+            } else {
+                pal.border_strong
+            };
+
+            for (ri, pkt) in visible_pkts.iter().enumerate() {
                 let pid = pkt.id;
                 let is_selected = selected_pkt_id == Some(pid);
                 let is_paired =
                     selected_pair.is_some() && pkt.pair_id == selected_pair && !is_selected;
+                let is_ack = is_pure_tcp_ack(pkt);
+                let tx_role = deep.and_then(|d| d.packet_tx_role(pid));
+                let is_cont = matches!(
+                    tx_role,
+                    Some(PacketTxRole::RequestCont { .. } | PacketTxRole::ResponseCont { .. })
+                );
+                let (pkt_src, pkt_dst, _) = packet_endpoints(flow, pkt);
+                let route_tip = format!("{pkt_src} → {pkt_dst}");
+                let display_summary = match tx_role {
+                    Some(PacketTxRole::RequestCont { tx_index })
+                        if pkt.summary.starts_with("TCP ") =>
+                    {
+                        format!(
+                            "↪ HTTP #{} {} ({}B)",
+                            tx_index + 1,
+                            self.t("timeflow.cont.req"),
+                            pkt.wire_len
+                        )
+                    }
+                    Some(PacketTxRole::ResponseCont { tx_index })
+                        if pkt.summary.starts_with("TCP ") =>
+                    {
+                        format!(
+                            "↪ HTTP #{} {} ({}B)",
+                            tx_index + 1,
+                            self.t("timeflow.cont.resp"),
+                            pkt.wire_len
+                        )
+                    }
+                    _ => pkt.summary.clone(),
+                };
                 let ts_text = format_timestamp(
                     pkt.timestamp_ns,
                     pkt.rel_ns,
@@ -6184,14 +6810,111 @@ impl WirefinApp {
                     }
                 };
 
+                // Build crisp 16px bracket rail cell (┌ / │ / ├ / └)
+                let mut rail_cell = div().relative().w(px(16.)).h_full().flex_shrink_0();
+                if let Some((bs, be)) = bracket_span {
+                    if ri == bs {
+                        rail_cell = rail_cell
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(6.))
+                                    .top(px(15.))
+                                    .bottom_0()
+                                    .w(px(1.5))
+                                    .bg(bracket_line_col),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(6.))
+                                    .top(px(14.))
+                                    .w(px(8.))
+                                    .h(px(1.5))
+                                    .bg(bracket_line_col),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(4.))
+                                    .top(px(12.))
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(if bracket_active {
+                                        out_color
+                                    } else {
+                                        pal.blue_bd
+                                    }),
+                            );
+                    } else if ri == be {
+                        rail_cell = rail_cell
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(6.))
+                                    .top_0()
+                                    .h(px(15.))
+                                    .w(px(1.5))
+                                    .bg(bracket_line_col),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(6.))
+                                    .top(px(14.))
+                                    .w(px(8.))
+                                    .h(px(1.5))
+                                    .bg(bracket_end_col),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(4.))
+                                    .top(px(12.))
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(bracket_end_col),
+                            );
+                    } else if ri > bs && ri < be {
+                        rail_cell = rail_cell
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(6.))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(1.5))
+                                    .bg(bracket_line_col),
+                            )
+                            .when(is_cont, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(7.))
+                                        .top(px(14.))
+                                        .w(px(7.))
+                                        .h(px(1.5))
+                                        .bg(bracket_line_col),
+                                )
+                            });
+                    }
+                }
+
                 let drag_flow_id = flow.id;
                 let drag_frame_no = pkt.frame_no;
-                let drag_summary = pkt.summary.clone();
+                let drag_summary = display_summary.clone();
+                let summary_color = if is_ack {
+                    pal.faint
+                } else if is_cont {
+                    muted
+                } else {
+                    pal.fg
+                };
                 timeline = timeline.child(
                     h_flex()
                         .id(("pkt-row", pid.0))
                         .h(px(30.))
-                        .pl_3()
+                        .pl_2()
                         .pr_6()
                         .gap_2()
                         .items_center()
@@ -6224,6 +6947,7 @@ impl WirefinApp {
                         .on_click(cx.listener(move |this, _, _window, cx| {
                             this.select_packet(pid, cx);
                         }))
+                        .child(rail_cell)
                         .child(
                             div()
                                 .w(px(48.))
@@ -6231,7 +6955,7 @@ impl WirefinApp {
                                 .truncate()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .text_color(muted)
+                                .text_color(if is_ack { pal.faint } else { muted })
                                 .child(SharedString::from(format!("#{}", pkt.frame_no))),
                         )
                         .child(
@@ -6241,17 +6965,21 @@ impl WirefinApp {
                                 .truncate()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .text_color(muted)
+                                .text_color(if is_ack { pal.faint } else { muted })
                                 .child(SharedString::from(ts_text)),
                         )
                         .child(
                             div()
+                                .id(("pkt-dir", pid.0))
                                 .w(px(24.))
                                 .flex_shrink_0()
                                 .flex()
                                 .justify_center()
                                 .text_size(tokens::FONT_COMPACT)
-                                .text_color(glyph_color)
+                                .text_color(if is_ack { pal.faint } else { glyph_color })
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(route_tip.clone()).build(window, cx)
+                                })
                                 .child(pkt.direction.glyph()),
                         )
                         .child(
@@ -6261,7 +6989,7 @@ impl WirefinApp {
                                 .truncate()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .text_color(muted)
+                                .text_color(if is_ack { pal.faint } else { muted })
                                 .text_right()
                                 .child(SharedString::from(format!("{}B", pkt.wire_len))),
                         )
@@ -6272,7 +7000,8 @@ impl WirefinApp {
                                 .truncate()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_COMPACT)
-                                .child(SharedString::from(pkt.summary.clone())),
+                                .text_color(summary_color)
+                                .child(SharedString::from(display_summary)),
                         )
                         .when_some(pair_btn, |el, (peer_id, peer_no)| {
                             el.child(
@@ -6434,6 +7163,7 @@ impl WirefinApp {
                 );
             }
         }
+        }
 
         let server_ip = flow.key.server.ip.to_string();
         let show_distinct_service = !service_name.is_empty() && service_name != server_ip;
@@ -6443,6 +7173,16 @@ impl WirefinApp {
             format_duration_ns(flow.duration_ns()),
             flow.packet_count()
         );
+        let client_ep_str = flow.key.client.to_string();
+        let server_ep_str = flow.key.server.to_string();
+        let (dir_arrow, dir_arrow_col) = match selected_from_client {
+            Some(true) => ("──▶", out_color),
+            Some(false) => ("◀──", in_color),
+            None => ("↔", muted),
+        };
+        let hide_ack_active = self.timeflow_hide_pure_ack;
+        let hide_ack_tip = self.t("timeflow.hide_ack_tip");
+        let tx_tab_label = format!("{} ({tx_count})", self.t("timeflow.view.transactions"));
         let _ = flow_summary;
 
         v_flex()
@@ -6463,7 +7203,7 @@ impl WirefinApp {
                             .id("pane-drag-timeflow")
                             .flex_1()
                             .min_w_0()
-                            .gap_2()
+                            .gap(tokens::SPACE_1_5)
                             .items_center()
                             .cursor_grab()
                             .on_mouse_down(
@@ -6495,17 +7235,55 @@ impl WirefinApp {
                                 )
                             })
                             .child(
-                                div()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .font_weight(if show_distinct_service {
-                                        FontWeight::NORMAL
-                                    } else {
-                                        FontWeight::SEMIBOLD
-                                    })
-                                    .text_color(if show_distinct_service { muted } else { pal.fg })
-                                    .child(SharedString::from(endpoints)),
+                                h_flex()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(out_color))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(if selected_from_client == Some(true) {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected_from_client == Some(true) {
+                                                out_color
+                                            } else {
+                                                pal.fg
+                                            })
+                                            .child(SharedString::from(client_ep_str)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(dir_arrow_col)
+                                            .child(dir_arrow),
+                                    )
+                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(in_color))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(if selected_from_client == Some(false) {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if selected_from_client == Some(false) {
+                                                in_color
+                                            } else {
+                                                pal.fg
+                                            })
+                                            .child(SharedString::from(server_ep_str)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -6521,6 +7299,28 @@ impl WirefinApp {
                                     .text_color(pal.blue)
                                     .child(proto_label),
                             )
+                            .when_some(linked_dns_flow, |el, (dns_id, dns_dur)| {
+                                el.child(
+                                    div()
+                                        .id("btn-jump-dns")
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(tokens::RADIUS_SM)
+                                        .border_1()
+                                        .border_color(pal.blue_bd)
+                                        .bg(pal.blue_bg)
+                                        .cursor_pointer()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.blue)
+                                        .hover(|s| s.bg(pal.surface_hover))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.select_flow(dns_id, cx);
+                                        }))
+                                        .child(SharedString::from(format!("DNS · {dns_dur}"))),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -6533,13 +7333,81 @@ impl WirefinApp {
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .items_center()
+                            .when(tx_count > 0, |el| {
+                                el.child(
+                                    segmented_track(pal)
+                                        .child(
+                                            segmented_item(
+                                                "tf-mode-packets",
+                                                self.t("timeflow.view.packets"),
+                                                active_tf_mode == "packets",
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.timeflow_view_mode = "packets";
+                                                cx.notify();
+                                            })),
+                                        )
+                                        .child(
+                                            segmented_item(
+                                                "tf-mode-transactions",
+                                                tx_tab_label.clone(),
+                                                active_tf_mode == "transactions",
+                                                pal,
+                                            )
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.timeflow_view_mode = "transactions";
+                                                cx.notify();
+                                            })),
+                                        ),
+                                )
+                            })
+                            .when(active_tf_mode == "packets", |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-hide-ack")
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(tokens::RADIUS_MD)
+                                        .border_1()
+                                        .border_color(if hide_ack_active {
+                                            pal.blue_bd
+                                        } else {
+                                            border
+                                        })
+                                        .bg(if hide_ack_active {
+                                            pal.blue_bg
+                                        } else {
+                                            pal.surface
+                                        })
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(if hide_ack_active {
+                                            pal.blue
+                                        } else {
+                                            pal.fg
+                                        })
+                                        .hover(|s| s.bg(pal.surface_hover))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(hide_ack_tip).build(window, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _window, cx| {
+                                            this.timeflow_hide_pure_ack =
+                                                !this.timeflow_hide_pure_ack;
+                                            cx.notify();
+                                        }))
+                                        .child(self.t("timeflow.hide_ack")),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("btn-follow-stream")
                                     .h(px(26.))
-                                    .px(px(10.))
+                                    .px(px(8.))
                                     .flex()
                                     .items_center()
                                     .rounded(tokens::RADIUS_MD)
@@ -6547,7 +7415,7 @@ impl WirefinApp {
                                     .border_color(border)
                                     .bg(pal.surface)
                                     .cursor_pointer()
-                                    .text_size(tokens::FONT_BODY)
+                                    .text_size(tokens::FONT_COMPACT)
                                     .text_color(pal.fg)
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -6560,7 +7428,7 @@ impl WirefinApp {
                                 div()
                                     .id("btn-tcp-trend")
                                     .h(px(26.))
-                                    .px(px(10.))
+                                    .px(px(8.))
                                     .flex()
                                     .items_center()
                                     .rounded(tokens::RADIUS_MD)
@@ -6568,7 +7436,7 @@ impl WirefinApp {
                                     .border_color(border)
                                     .bg(pal.surface)
                                     .cursor_pointer()
-                                    .text_size(tokens::FONT_BODY)
+                                    .text_size(tokens::FONT_COMPACT)
                                     .text_color(pal.fg)
                                     .hover(|s| s.bg(pal.surface_hover))
                                     .on_click(cx.listener(|this, _, _window, cx| {
@@ -6581,7 +7449,7 @@ impl WirefinApp {
                                 div()
                                     .id("time-mode")
                                     .h(px(26.))
-                                    .px(px(10.))
+                                    .px(px(8.))
                                     .flex()
                                     .items_center()
                                     .rounded(tokens::RADIUS_MD)
@@ -6601,7 +7469,7 @@ impl WirefinApp {
                             ),
                     ),
             )
-            .child(
+            .child(if active_tf_mode == "transactions" {
                 h_flex()
                     .h(px(28.))
                     .pl_3()
@@ -6614,6 +7482,47 @@ impl WirefinApp {
                     .text_size(tokens::FONT_CAPTION)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
+                    .child(div().w(px(36.)).flex_shrink_0().truncate().child(self.t("timeflow.col.tx")))
+                    .child(div().w(px(52.)).flex_shrink_0().truncate().child(self.t("timeflow.col.method")))
+                    .child(div().flex_1().min_w_0().truncate().child(self.t("timeflow.col.path")))
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child(self.t("timeflow.col.status")),
+                    )
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_right()
+                            .child(self.t("timeflow.col.size")),
+                    )
+                    .child(
+                        div()
+                            .w(px(122.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_right()
+                            .child(self.t("timeflow.col.duration")),
+                    )
+            } else {
+                h_flex()
+                    .h(px(28.))
+                    .pl_2()
+                    .pr_6()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(pal.shell)
+                    .text_size(tokens::FONT_CAPTION)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child(div().w(px(16.)).flex_shrink_0())
                     .child(div().w(px(48.)).flex_shrink_0().truncate().child(self.t("detail.col_seq")))
                     .child(div().w(px(68.)).flex_shrink_0().truncate().child(self.t("detail.col_time")))
                     .child(
@@ -6640,8 +7549,8 @@ impl WirefinApp {
                             .truncate()
                             .text_right()
                             .child(self.t("detail.col_delta")),
-                    ),
-            )
+                    )
+            })
             .child({
                 const MAX_TF_DOTS: usize = 36;
                 let mut tf_items: Vec<&DecodedPacket> = Vec::new();
@@ -6782,7 +7691,13 @@ impl WirefinApp {
             return v_flex().size_full().bg(bg);
         };
         let deep = self.current_flow_deep();
-        let payload_inspect = deep.and_then(|d| d.packet_payload_for(pkt));
+        let payload_inspect = deep.and_then(|d| {
+            d.packet_payload_for_side(pkt, self.payload_side_override)
+                .or_else(|| {
+                    self.selected_tx_index
+                        .and_then(|idx| d.transaction_payload_for(idx, self.payload_side_override))
+                })
+        });
         let extra_layers: Vec<LayerNode> = deep
             .map(|d| d.extra_layers_for_packet(pkt.id))
             .unwrap_or_default();
@@ -6900,15 +7815,31 @@ impl WirefinApp {
             );
         }
 
-        // Wireshark 风格帧概览卡片：汇总方向、协议、端点、时间偏移、线长/捕获长度与关联进程
+        // Wireshark 风格帧概览卡片：汇总方向、真实源→目标流向、协议、时间偏移、线长/捕获长度与关联进程
+        let pkt_route = self.current_flow().map(|f| packet_endpoints(f, pkt));
+        let from_client = pkt_route
+            .map(|(_, _, fc)| fc)
+            .unwrap_or(pkt.direction != Direction::Inbound);
         let dir_label = format!(
             "{} {}",
             pkt.direction.glyph(),
             match pkt.direction {
                 Direction::Outbound => crate::i18n::tr("出站 (Client → Server)"),
                 Direction::Inbound => crate::i18n::tr("入站 (Server → Client)"),
-                Direction::Retransmission => crate::i18n::tr("重传 (Retransmission)"),
-                Direction::Error => crate::i18n::tr("异常 (Error / RST)"),
+                Direction::Retransmission => {
+                    if from_client {
+                        crate::i18n::tr("重传 (Client → Server)")
+                    } else {
+                        crate::i18n::tr("重传 (Server → Client)")
+                    }
+                }
+                Direction::Error => {
+                    if from_client {
+                        crate::i18n::tr("异常 (Client → Server)")
+                    } else {
+                        crate::i18n::tr("异常 (Server → Client)")
+                    }
+                }
             }
         );
         let dir_color = match pkt.direction {
@@ -6931,11 +7862,12 @@ impl WirefinApp {
                 .process
                 .as_ref()
                 .map(|p| format!("{} (PID {})", p.name, p.pid));
-            (
-                f.app_proto.label(),
-                format!("{} ↔ {}", f.key.client, f.key.server),
-                proc_str,
-            )
+            let svc = if !f.service_name.is_empty() {
+                f.service_name.clone()
+            } else {
+                f.key.server.ip.to_string()
+            };
+            (f.app_proto.label(), svc, proc_str)
         });
         tree = tree.child(
             v_flex()
@@ -6973,7 +7905,56 @@ impl WirefinApp {
                         .text_color(pal.fg)
                         .child(SharedString::from(pkt.summary.clone())),
                 )
-                .when_some(flow_ctx_info, |el, (proto_lbl, ep_text, proc_opt)| {
+                .when_some(pkt_route, |el, (src_ep, dst_ep, is_client_src)| {
+                    let src_dot_col = if is_client_src { pal.blue } else { pal.green };
+                    let dst_dot_col = if is_client_src { pal.green } else { pal.blue };
+                    let arrow_col = if is_client_src { pal.blue } else { pal.green };
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(58.))
+                                    .flex_shrink_0()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(muted)
+                                    .child(self.t("packet.route_label")),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(src_dot_col))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(src_ep.to_string())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(arrow_col)
+                                            .child("→"),
+                                    )
+                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(dst_dot_col))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(pal.fg)
+                                            .child(SharedString::from(dst_ep.to_string())),
+                                    ),
+                            ),
+                    )
+                })
+                .when_some(flow_ctx_info, |el, (proto_lbl, svc_text, proc_opt)| {
                     el.child(
                         h_flex()
                             .gap_2()
@@ -6994,7 +7975,7 @@ impl WirefinApp {
                                     .font_family(mono.clone())
                                     .text_size(tokens::FONT_COMPACT)
                                     .text_color(pal.fg)
-                                    .child(SharedString::from(format!("{proto_lbl} · {ep_text}"))),
+                                    .child(SharedString::from(format!("{proto_lbl} · {svc_text}"))),
                             ),
                     )
                     .when_some(proc_opt, |el2, p_txt| {
@@ -8010,7 +8991,106 @@ impl WirefinApp {
         };
 
         let mut content = v_flex().w_full().p(tokens::SPACE_2).gap(tokens::SPACE_1_5);
-        let pid_usize = pkt_id.0 as usize;
+        let side_key: usize = match inspect.is_request_side {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        };
+        let pid_usize = (pkt_id.0 as usize).wrapping_mul(4).wrapping_add(side_key);
+
+        let show_tx_pair_bar = inspect.tx_index.is_some() && (inspect.has_request || inspect.has_response);
+        let viewed_side_first_pkt = match inspect.is_request_side {
+            Some(true) => inspect.req_first_pkt,
+            Some(false) => inspect.resp_first_pkt,
+            None => None,
+        };
+        let jump_side_pkt = viewed_side_first_pkt.filter(|&target| target != pkt_id);
+        let resp_side_label = match inspect.tx_status {
+            Some(code) => format!("{} · {code}", self.t("packet.side.response")),
+            None => self.t("packet.side.response").to_string(),
+        };
+        let tx_pair_bar = if show_tx_pair_bar {
+            Some(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py(tokens::SPACE_1)
+                    .gap(tokens::SPACE_2)
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .bg(pal.shell)
+                    .child(
+                        segmented_track(pal)
+                            .when(inspect.has_request, |tr| {
+                                tr.child(
+                                    segmented_item(
+                                        "payload-side-req",
+                                        self.t("packet.side.request"),
+                                        inspect.is_request_side == Some(true),
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.payload_side_override = Some(true);
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(inspect.has_response, |tr| {
+                                tr.child(
+                                    segmented_item(
+                                        "payload-side-resp",
+                                        resp_side_label.clone(),
+                                        inspect.is_request_side == Some(false),
+                                        pal,
+                                    )
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.payload_side_override = Some(false);
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(tokens::SPACE_1_5)
+                            .items_center()
+                            .when_some(inspect.tx_duration_ns, |el, dur_ns| {
+                                el.child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(format_duration_ns(dur_ns))),
+                                )
+                            })
+                            .when_some(jump_side_pkt, |el, target_pid| {
+                                el.child(
+                                    div()
+                                        .id(("payload-jump-side", pid_usize))
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(tokens::RADIUS_SM)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .bg(pal.surface)
+                                        .cursor_pointer()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.blue)
+                                        .hover(|s| s.bg(pal.surface_hover))
+                                        .on_click(cx.listener(move |this, _, _window, cx| {
+                                            this.select_packet(target_pid, cx);
+                                        }))
+                                        .child(self.t("packet.jump_frame")),
+                                )
+                            }),
+                    ),
+            )
+        } else {
+            None
+        };
 
         match active_tab {
             "headers" => {
@@ -8375,6 +9455,7 @@ impl WirefinApp {
                     )
                     .when(!inspect.badges.is_empty(), |el| el.child(badges_row)),
             )
+            .when_some(tx_pair_bar, |el, bar| el.child(bar))
             .when_some(tab_bar, |el, bar| el.child(bar))
             .when_some(inspect.note.clone(), |el, note| {
                 el.child(
