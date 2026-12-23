@@ -1,9 +1,20 @@
-//! Wirefin headless MCP server over stdio JSON-RPC 2.0.
+//! Wirefin headless MCP server over stdio JSON-RPC 2.0 and loopback Streamable HTTP.
 
+pub mod http;
+pub mod installer;
 pub mod json;
 pub mod server;
 
-pub use server::{McpServer, TOOL_NAMES};
+pub use http::{DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, run_http_blocking, validate_loopback_host};
+pub use installer::{
+    McpClientKind, McpClientStatus, McpInstallOptions, McpLocalSettings, McpTransportMode,
+    default_mcp_settings_path, detect_mcp_clients, detect_mcp_clients_in_home,
+    generate_random_token, install_mcp_at, install_mcp_for_client, load_mcp_settings,
+    load_mcp_settings_from, render_claude_cli_commands, render_mcp_json_snippet,
+    resolve_wirefin_cli_path, save_mcp_settings, save_mcp_settings_to, uninstall_mcp_at,
+    uninstall_mcp_for_client,
+};
+pub use server::{LIVE_CAPTURE_TOOL_NAMES, McpServer, READONLY_TOOL_NAMES, TOOL_NAMES};
 
 #[cfg(test)]
 mod tests {
@@ -104,9 +115,25 @@ mod tests {
         let list = srv
             .handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("tools/list replies");
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(READONLY_TOOL_NAMES.len(), 12);
+        assert_eq!(LIVE_CAPTURE_TOOL_NAMES.len(), 4);
+        assert_eq!(TOOL_NAMES.len(), 16);
         for name in TOOL_NAMES {
             assert!(list.contains(name), "missing tool {name}");
+        }
+
+        let mut ro_srv = McpServer::new().with_live_capture(false);
+        let ro_list = ro_srv
+            .handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+            .expect("readonly tools/list replies");
+        for name in READONLY_TOOL_NAMES {
+            assert!(ro_list.contains(name), "missing readonly tool {name}");
+        }
+        for name in LIVE_CAPTURE_TOOL_NAMES {
+            assert!(
+                !ro_list.contains(name),
+                "readonly server should not advertise live tool {name}"
+            );
         }
     }
 
@@ -481,5 +508,304 @@ mod tests {
             )
             .unwrap();
         assert!(listed.contains('#'));
+    }
+
+    #[test]
+    fn live_capture_tools_and_readonly_guard() {
+        let mut srv = McpServer::new();
+        assert!(srv.allow_live_capture);
+
+        let ifaces_str = srv.call_tool_direct("list_interfaces", "{}").unwrap();
+        let ifaces: serde_json::Value = serde_json::from_str(&ifaces_str).unwrap();
+        assert!(ifaces["permission"]["ready"].is_boolean());
+        assert!(ifaces["permission"]["detail"].is_string());
+        assert!(ifaces["interfaces"].is_array());
+
+        let stop_err = srv.call_tool_direct("stop_capture", "{}").unwrap_err();
+        assert!(stop_err.contains("No active live capture"));
+
+        let mut ro = McpServer::new().with_live_capture(false);
+        for name in LIVE_CAPTURE_TOOL_NAMES {
+            let err = ro.call_tool_direct(name, "{}").unwrap_err();
+            assert!(
+                err.contains("disabled on this read-only server"),
+                "unexpected error for {name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_loopback_host_accepts_only_loopback() {
+        assert!(validate_loopback_host("127.0.0.1").is_ok());
+        assert!(validate_loopback_host("localhost").is_ok());
+        assert!(validate_loopback_host("::1").is_ok());
+        assert!(validate_loopback_host("[::1]").is_ok());
+        assert!(validate_loopback_host("0.0.0.0").is_err());
+        assert!(validate_loopback_host("::").is_err());
+        assert!(validate_loopback_host("192.168.1.10").is_err());
+        assert!(validate_loopback_host("example.com").is_err());
+    }
+
+    fn http_exchange(addr: std::net::SocketAddr, raw_req: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect loopback http");
+        stream.write_all(raw_req.as_bytes()).expect("write request");
+        stream.flush().expect("flush");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read response");
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body.to_string())
+    }
+
+    #[test]
+    fn http_mcp_end_to_end_and_security_guards() {
+        use std::sync::{Arc, Mutex};
+
+        let mut srv = McpServer::new();
+        srv.load_packets("demo", &build_demo_packets());
+        let shared = Arc::new(Mutex::new(srv));
+
+        let mut handle = HttpMcpHandle::start(
+            shared,
+            HttpMcpConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                auth_token: None,
+            },
+        )
+        .expect("start http mcp");
+        let addr = handle.bound_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        // GET /health
+        let (code, body) = http_exchange(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(code, 200);
+        let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["tools"], 16);
+
+        // POST /mcp initialize
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let (code, body) = http_exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+                init_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("wirefin-mcp"));
+
+        // POST /mcp tools/list
+        let list_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let (code, body) = http_exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+                list_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("capture_live"));
+
+        // POST /mcp tools/call get_capture_summary
+        let call_body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_capture_summary","arguments":{}}}"#;
+        let (code, body) = http_exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_body}",
+                call_body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("total_flows"));
+
+        // DNS rebinding guard: evil Host -> 403
+        let (code, _) = http_exchange(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(code, 403);
+
+        // Origin guard: evil Origin -> 403
+        let (code, _) = http_exchange(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert_eq!(code, 403);
+
+        handle.stop();
+        assert!(!handle.is_running());
+    }
+
+    #[test]
+    fn http_mcp_enforces_bearer_token() {
+        use std::sync::{Arc, Mutex};
+
+        let shared = Arc::new(Mutex::new(McpServer::new()));
+        let mut handle = HttpMcpHandle::start(
+            shared,
+            HttpMcpConfig {
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                auth_token: Some("secret-tok-123".to_string()),
+            },
+        )
+        .expect("start authed http mcp");
+        let addr = handle.bound_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let (code, _) = http_exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(code, 401);
+
+        let (code, resp) = http_exchange(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer secret-tok-123\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert_eq!(code, 200);
+        assert!(resp.contains("open_capture"));
+
+        // /health hides capture details when unauthorized
+        let (code, h_unauth) = http_exchange(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        );
+        assert_eq!(code, 200);
+        let hv: serde_json::Value = serde_json::from_str(&h_unauth).unwrap();
+        assert_eq!(hv["auth_required"], true);
+        assert!(hv.get("source").is_none());
+
+        handle.stop();
+    }
+
+    #[test]
+    fn installer_json_merge_detect_and_uninstall() {
+        let dir = std::env::temp_dir().join(format!("wirefin_mcp_json_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cursor_path = McpClientKind::Cursor.config_path_in_home(&dir);
+        std::fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cursor_path,
+            r#"{"theme":"dark","mcpServers":{"other":{"command":"echo","args":["hi"]}}}"#,
+        )
+        .unwrap();
+
+        let opts = McpInstallOptions {
+            mode: McpTransportMode::Both,
+            binary_path: "/usr/local/bin/wirefin".to_string(),
+            http_url: "http://127.0.0.1:17890/mcp".to_string(),
+            auth_token: Some("tok123".to_string()),
+        };
+        install_mcp_at(&cursor_path, McpClientKind::Cursor, &opts).unwrap();
+
+        let statuses = detect_mcp_clients_in_home(&dir);
+        let cursor_status = statuses
+            .iter()
+            .find(|s| s.kind == McpClientKind::Cursor)
+            .unwrap();
+        assert!(cursor_status.detected);
+        assert!(cursor_status.stdio_installed);
+        assert!(cursor_status.http_installed);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert!(parsed["mcpServers"]["other"].is_object());
+        assert_eq!(
+            parsed["mcpServers"]["wirefin"]["command"],
+            "/usr/local/bin/wirefin"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["wirefin-live"]["headers"]["Authorization"],
+            "Bearer tok123"
+        );
+
+        uninstall_mcp_at(&cursor_path, McpClientKind::Cursor, McpTransportMode::Both).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cursor_path).unwrap()).unwrap();
+        assert!(after["mcpServers"]["other"].is_object());
+        assert!(after["mcpServers"].get("wirefin").is_none());
+        assert!(after["mcpServers"].get("wirefin-live").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installer_codex_toml_upsert_and_uninstall() {
+        let dir = std::env::temp_dir().join(format!("wirefin_mcp_toml_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let codex_path = McpClientKind::Codex.config_path_in_home(&dir);
+        std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_path,
+            "model = \"gpt-5\"\n\n[mcp_servers.other]\ncommand = \"other\"\n",
+        )
+        .unwrap();
+
+        let opts = McpInstallOptions {
+            mode: McpTransportMode::Both,
+            binary_path: "/opt/homebrew/bin/wirefin".to_string(),
+            http_url: "http://127.0.0.1:17890/mcp".to_string(),
+            auth_token: Some("tok456".to_string()),
+        };
+        install_mcp_at(&codex_path, McpClientKind::Codex, &opts).unwrap();
+        // Re-install to verify no duplicates.
+        install_mcp_at(&codex_path, McpClientKind::Codex, &opts).unwrap();
+
+        let text = std::fs::read_to_string(&codex_path).unwrap();
+        assert!(text.contains("model = \"gpt-5\""));
+        assert!(text.contains("[mcp_servers.other]"));
+        assert_eq!(text.matches("[mcp_servers.wirefin]").count(), 1);
+        assert_eq!(text.matches("[mcp_servers.wirefin-live]").count(), 1);
+        assert_eq!(
+            text.matches("[mcp_servers.wirefin-live.http_headers]")
+                .count(),
+            1
+        );
+
+        uninstall_mcp_at(&codex_path, McpClientKind::Codex, McpTransportMode::Both).unwrap();
+        let after = std::fs::read_to_string(&codex_path).unwrap();
+        assert!(after.contains("[mcp_servers.other]"));
+        assert!(!after.contains("wirefin"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_local_settings_round_trip() {
+        let dir = std::env::temp_dir().join(format!("wirefin_mcp_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("mcp.json");
+        let settings = McpLocalSettings {
+            http_port: 19999,
+            http_autostart: true,
+            http_token: "abc123def456".to_string(),
+        };
+        save_mcp_settings_to(&cfg_path, &settings).unwrap();
+        let loaded = load_mcp_settings_from(&cfg_path);
+        assert_eq!(loaded, settings);
+        assert_eq!(generate_random_token().len(), 32);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

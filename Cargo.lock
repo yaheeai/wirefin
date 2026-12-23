@@ -8446,6 +8446,7 @@ dependencies = [
  "serde_json",
  "wirefin-ai",
  "wirefin-analyzer",
+ "wirefin-capture",
  "wirefin-core",
  "wirefin-protocol",
 ]

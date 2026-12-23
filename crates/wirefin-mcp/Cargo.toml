@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 wirefin-core = { path = "../wirefin-core" }
+wirefin-capture = { path = "../wirefin-capture" }
 wirefin-analyzer = { path = "../wirefin-analyzer" }
 wirefin-ai = { path = "../wirefin-ai" }
 wirefin-protocol = { path = "../wirefin-protocol" }

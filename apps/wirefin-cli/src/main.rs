@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::process;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,9 +12,14 @@ use wirefin_analyzer::{
     analyze_packets, build_demo_packets, format_flow_report, read_capture_with_secrets,
     write_pcapng,
 };
-use wirefin_capture::{CaptureConfig, PacketSource};
+use wirefin_capture::{CaptureConfig, PacketSource, check_capture_permission};
 use wirefin_core::Severity;
-use wirefin_mcp::McpServer;
+use wirefin_mcp::{
+    DEFAULT_HTTP_PORT, HttpMcpConfig, McpClientKind, McpInstallOptions, McpServer,
+    McpTransportMode, detect_mcp_clients, install_mcp_for_client, render_claude_cli_commands,
+    render_mcp_json_snippet, resolve_wirefin_cli_path, run_http_blocking, uninstall_mcp_for_client,
+    validate_loopback_host,
+};
 
 /// Wirefin — 会话链优先的网络抓包、全协议深度拆包与 AI/MCP 排障命令行工具。
 #[derive(Debug, Parser)]
@@ -158,14 +164,74 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// 启动 headless MCP Server（stdio JSON-RPC 2.0，暴露 12 个深度取证工具）。
+    /// 启动 headless MCP Server（支持免启动 stdio 与仅回环 HTTP 双模式，暴露 16 个深度取证与无头抓包工具），或安装/管理本机客户端配置。
     Mcp {
-        /// 使用标准输入输出运行 MCP 协议
-        #[arg(long, default_value_t = true)]
+        /// 可选管理子命令：install | uninstall | status | config
+        #[command(subcommand)]
+        action: Option<McpAction>,
+        /// 使用标准输入输出运行 MCP 协议（默认模式，零端口按需拉起）
+        #[arg(long)]
         stdio: bool,
+        /// 使用仅限本地回环的 Streamable HTTP 运行 MCP（如 127.0.0.1:17890）
+        #[arg(long, value_name = "LOOPBACK_ADDR")]
+        http: Option<String>,
+        /// HTTP 模式可选 Bearer Token（校验 Authorization: Bearer <token>）
+        #[arg(long)]
+        token: Option<String>,
         /// 可选：启动时预加载的 .pcap / .pcapng 文件
         #[arg(long)]
         file: Option<PathBuf>,
+        /// 禁用敏感字段自动脱敏（仅限本地排障）
+        #[arg(long)]
+        no_redact: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// 一键将 Wirefin MCP 写入本机已安装的 AI 客户端配置（非破坏性合并并自动备份）。
+    Install {
+        /// 注册模式：stdio（免启动，默认）| http（本地回环实时）| both（双模式共存）
+        #[arg(long, default_value = "stdio")]
+        mode: String,
+        /// 目标客户端：all（全部已检测到）| claude-code | cursor | codex | gemini | antigravity | claude-desktop
+        #[arg(long, default_value = "all")]
+        client: String,
+        /// 本地回环 HTTP MCP 端口（仅绑定 127.0.0.1）
+        #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
+        port: u16,
+        /// HTTP 模式可选 Bearer Token
+        #[arg(long)]
+        token: Option<String>,
+        /// 显式指定 wirefin 可执行文件路径（默认自动解析）
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    /// 从本机 AI 客户端配置中移除 Wirefin MCP 注册项（保留其他配置）。
+    Uninstall {
+        /// 移除模式：stdio | http | both（默认）
+        #[arg(long, default_value = "both")]
+        mode: String,
+        /// 目标客户端：all | claude-code | cursor | codex | gemini | antigravity | claude-desktop
+        #[arg(long, default_value = "all")]
+        client: String,
+    },
+    /// 检查本机已检测到的 AI 客户端、MCP 注册状态、二进制路径及无头抓包权限。
+    Status,
+    /// 打印可直接粘贴进客户端的标准 mcpServers JSON 与 Claude CLI 命令。
+    Config {
+        /// 模式：stdio | http | both
+        #[arg(long, default_value = "stdio")]
+        mode: String,
+        /// 本地回环 HTTP MCP 端口
+        #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
+        port: u16,
+        /// HTTP 模式可选 Bearer Token
+        #[arg(long)]
+        token: Option<String>,
+        /// 显式指定 wirefin 可执行文件路径
+        #[arg(long)]
+        binary: Option<String>,
     },
 }
 
@@ -250,7 +316,17 @@ fn main() {
             filter,
             out,
         } => run_capture(&iface, duration, &filter, out.as_ref()),
-        Commands::Mcp { stdio, file } => run_mcp(stdio, file.as_ref()),
+        Commands::Mcp {
+            action,
+            stdio,
+            http,
+            token,
+            file,
+            no_redact,
+        } => match action {
+            Some(act) => run_mcp_action(act),
+            None => run_mcp(stdio, http.as_deref(), token, file.as_ref(), no_redact),
+        },
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -639,18 +715,192 @@ fn run_capture(
     }
 }
 
-fn run_mcp(stdio: bool, file: Option<&PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
-    if !stdio {
-        return Err("currently only --stdio transport is supported".into());
+fn parse_loopback_addr(raw: &str) -> Result<(String, u16), Box<dyn std::error::Error>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(("127.0.0.1".to_string(), DEFAULT_HTTP_PORT));
     }
+    let (host, port) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (h, tail) = rest
+            .split_once(']')
+            .ok_or("invalid IPv6 address syntax (expected [::1]:port)")?;
+        let p = match tail.strip_prefix(':') {
+            Some(ps) => ps.parse::<u16>()?,
+            None if tail.is_empty() => DEFAULT_HTTP_PORT,
+            None => return Err("invalid port suffix after ]".into()),
+        };
+        (h.to_string(), p)
+    } else if let Some((h, ps)) = trimmed.rsplit_once(':') {
+        (h.to_string(), ps.parse::<u16>()?)
+    } else if let Ok(p) = trimmed.parse::<u16>() {
+        ("127.0.0.1".to_string(), p)
+    } else {
+        (trimmed.to_string(), DEFAULT_HTTP_PORT)
+    };
+    validate_loopback_host(&host)?;
+    Ok((host, port))
+}
+
+fn run_mcp(
+    stdio: bool,
+    http: Option<&str>,
+    token: Option<String>,
+    file: Option<&PathBuf>,
+    no_redact: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut server = McpServer::new();
+    server.redactor.enabled = !no_redact;
     if let Some(path) = file {
         let bytes = fs::read(path)?;
         let cap = read_capture_with_secrets(&bytes)?;
         server.load_packets(path.display().to_string(), &cap.packets);
     }
+
+    if let Some(addr) = http {
+        if stdio {
+            return Err("cannot specify both --stdio and --http at the same time".into());
+        }
+        let (host, port) = parse_loopback_addr(addr)?;
+        let cfg = HttpMcpConfig {
+            host,
+            port,
+            auth_token: token.filter(|t| !t.trim().is_empty()),
+        };
+        run_http_blocking(Arc::new(Mutex::new(server)), cfg)?;
+        return Ok(());
+    }
+
     let stdin = io::stdin();
     let stdout = io::stdout();
     server.run_stdio(stdin.lock(), stdout.lock())?;
+    Ok(())
+}
+
+fn parse_mode(raw: &str) -> Result<McpTransportMode, Box<dyn std::error::Error>> {
+    McpTransportMode::from_str_lossy(raw)
+        .ok_or_else(|| format!("invalid mode '{raw}': expected stdio, http, or both").into())
+}
+
+fn resolve_target_clients(client: &str) -> Result<Vec<McpClientKind>, Box<dyn std::error::Error>> {
+    let key = client.trim().to_ascii_lowercase();
+    if key == "all" {
+        let detected: Vec<McpClientKind> = detect_mcp_clients()
+            .into_iter()
+            .filter(|s| s.detected)
+            .map(|s| s.kind)
+            .collect();
+        return Ok(detected);
+    }
+    let kind = McpClientKind::from_id(&key).ok_or_else(|| {
+        format!(
+            "unknown client '{client}': expected all, claude-code, cursor, codex, gemini, antigravity, or claude-desktop"
+        )
+    })?;
+    Ok(vec![kind])
+}
+
+fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        McpAction::Install {
+            mode,
+            client,
+            port,
+            token,
+            binary,
+        } => {
+            let mode = parse_mode(&mode)?;
+            let bin = binary.unwrap_or_else(resolve_wirefin_cli_path);
+            let opts = McpInstallOptions {
+                mode,
+                binary_path: bin,
+                http_url: format!("http://127.0.0.1:{port}/mcp"),
+                auth_token: token.filter(|t| !t.trim().is_empty()),
+            };
+            let targets = resolve_target_clients(&client)?;
+            if targets.is_empty() {
+                println!("未检测到已安装的受支持 AI 客户端。可手动粘贴以下配置：\n");
+                println!("{}", render_mcp_json_snippet(&opts));
+                return Ok(());
+            }
+            for kind in targets {
+                match install_mcp_for_client(kind, &opts) {
+                    Ok(path) => println!(
+                        "  [OK] {:<15} ({}) -> {}",
+                        kind.display_name(),
+                        mode.as_str(),
+                        path.display()
+                    ),
+                    Err(err) => eprintln!("  [ERR] {:<14} -> {err}", kind.display_name()),
+                }
+            }
+        }
+        McpAction::Uninstall { mode, client } => {
+            let mode = parse_mode(&mode)?;
+            let targets = resolve_target_clients(&client)?;
+            if targets.is_empty() {
+                println!("未检测到已安装的受支持 AI 客户端。");
+                return Ok(());
+            }
+            for kind in targets {
+                match uninstall_mcp_for_client(kind, mode) {
+                    Ok(path) => println!(
+                        "  [REMOVED] {:<15} ({}) <- {}",
+                        kind.display_name(),
+                        mode.as_str(),
+                        path.display()
+                    ),
+                    Err(err) => eprintln!("  [ERR] {:<14} -> {err}", kind.display_name()),
+                }
+            }
+        }
+        McpAction::Status => {
+            let bin = resolve_wirefin_cli_path();
+            let perm = check_capture_permission();
+            println!("Wirefin CLI   : {bin}");
+            println!(
+                "Live Capture  : {}",
+                if perm.is_ready() {
+                    "READY (headless capture_live / start_capture available without Desktop GUI)"
+                } else {
+                    perm.hint().unwrap_or("NEEDS BPF/CAPTURE PERMISSION")
+                }
+            );
+            println!("Loopback HTTP : http://127.0.0.1:{DEFAULT_HTTP_PORT}/mcp (loopback-only)");
+            println!("\nAI Clients:");
+            for st in detect_mcp_clients() {
+                let det = if st.detected { "detected" } else { "not found" };
+                let reg = match (st.stdio_installed, st.http_installed) {
+                    (true, true) => "stdio + http",
+                    (true, false) => "stdio",
+                    (false, true) => "http",
+                    (false, false) => "-",
+                };
+                println!(
+                    "  {:<15} [{:<9}] registered={:<12} {}",
+                    st.kind.display_name(),
+                    det,
+                    reg,
+                    st.config_path.display()
+                );
+            }
+        }
+        McpAction::Config {
+            mode,
+            port,
+            token,
+            binary,
+        } => {
+            let mode = parse_mode(&mode)?;
+            let bin = binary.unwrap_or_else(resolve_wirefin_cli_path);
+            let opts = McpInstallOptions {
+                mode,
+                binary_path: bin,
+                http_url: format!("http://127.0.0.1:{port}/mcp"),
+                auth_token: token.filter(|t| !t.trim().is_empty()),
+            };
+            println!("{}", render_mcp_json_snippet(&opts));
+            println!("\n# Claude Code CLI:\n{}", render_claude_cli_commands(&opts));
+        }
+    }
     Ok(())
 }

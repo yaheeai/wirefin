@@ -43,7 +43,12 @@ use wirefin_core::{
     LayerLevel, LayerNode, LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder,
     StageId, TimeDisplayMode,
 };
-use wirefin_mcp::McpServer;
+use wirefin_mcp::{
+    DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, McpClientStatus, McpInstallOptions,
+    McpLocalSettings, McpServer, McpTransportMode, detect_mcp_clients, generate_random_token,
+    install_mcp_for_client, load_mcp_settings, render_mcp_json_snippet, resolve_wirefin_cli_path,
+    save_mcp_settings, uninstall_mcp_for_client,
+};
 use wirefin_protocol::{DecodedPayload, ReassembledStream, StreamSegment, TxSeverity};
 
 use crate::app_menus::{
@@ -739,6 +744,15 @@ pub(crate) struct WirefinApp {
     ai_float_rect: FloatingRect,
     ai_float_dragging: bool,
     float_overlay: Entity<FloatDragOverlay>,
+    mcp_local_settings: McpLocalSettings,
+    mcp_http_server: Arc<Mutex<McpServer>>,
+    mcp_http_handle: Option<HttpMcpHandle>,
+    mcp_http_port_input: Entity<InputState>,
+    mcp_http_token_input: Entity<InputState>,
+    mcp_install_mode: McpTransportMode,
+    mcp_clients: Vec<McpClientStatus>,
+    mcp_cli_path: String,
+    mcp_status_msg: Option<(bool, String)>,
     #[cfg(not(target_os = "macos"))]
     app_menu_bar: Entity<AppMenuBar>,
 }
@@ -936,6 +950,64 @@ impl WirefinApp {
         let initial_ai_target = initial_ai_settings.resolve_default_target();
         let initial_ai_sessions = load_ai_sessions();
 
+        let mcp_local_settings = load_mcp_settings();
+        let mcp_port_str = mcp_local_settings.http_port.to_string();
+        let mcp_token_str = mcp_local_settings.http_token.clone();
+        let mcp_http_port_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("17890");
+            s.set_value(mcp_port_str.clone(), window, cx);
+            s
+        });
+        let mcp_http_token_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder(crate::i18n::tr("留空则无需认证（仅限本机 127.0.0.1）"));
+            if !mcp_token_str.is_empty() {
+                s.set_value(mcp_token_str.clone(), window, cx);
+            }
+            s
+        });
+        let mcp_http_server = Arc::new(Mutex::new({
+            let mut srv = McpServer::new().with_live_capture(false);
+            srv.redactor = SecretRedactor::new(initial_ai_settings.redaction_enabled);
+            srv
+        }));
+        let mut mcp_status_msg: Option<(bool, String)> = None;
+        let mcp_http_handle = if mcp_local_settings.http_autostart {
+            let cfg = HttpMcpConfig {
+                host: "127.0.0.1".to_string(),
+                port: mcp_local_settings.http_port,
+                auth_token: (!mcp_local_settings.http_token.trim().is_empty())
+                    .then(|| mcp_local_settings.http_token.clone()),
+            };
+            match HttpMcpHandle::start(Arc::clone(&mcp_http_server), cfg) {
+                Ok(h) => {
+                    mcp_status_msg = Some((
+                        true,
+                        crate::tr_fmt!(
+                            "已随应用自动启动本地回环 HTTP MCP：{}",
+                            "Auto-started loopback HTTP MCP: {}",
+                            h.endpoint_url()
+                        ),
+                    ));
+                    Some(h)
+                }
+                Err(err) => {
+                    mcp_status_msg = Some((
+                        false,
+                        crate::tr_fmt!(
+                            "自动启动本地回环 HTTP MCP 失败：{err}",
+                            "Failed to auto-start loopback HTTP MCP: {err}"
+                        ),
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mcp_clients = detect_mcp_clients();
+        let mcp_cli_path = resolve_wirefin_cli_path();
+
         Self {
             focus_handle: cx.focus_handle(),
             search_input,
@@ -1062,6 +1134,15 @@ impl WirefinApp {
             ai_float_rect: initial_ai_float_rect,
             ai_float_dragging: false,
             float_overlay,
+            mcp_local_settings,
+            mcp_http_server,
+            mcp_http_handle,
+            mcp_http_port_input,
+            mcp_http_token_input,
+            mcp_install_mode: McpTransportMode::Stdio,
+            mcp_clients,
+            mcp_cli_path,
+            mcp_status_msg,
             #[cfg(not(target_os = "macos"))]
             app_menu_bar,
         }
@@ -1070,6 +1151,147 @@ impl WirefinApp {
     fn invalidate_deep_flow_cache(&mut self) {
         self.decrypt_cache_epoch = self.decrypt_cache_epoch.wrapping_add(1);
         self.cached_deep_flow = None;
+        self.sync_live_mcp_snapshot();
+    }
+
+    /// Synchronizes current Desktop flows, source label, and decrypted TLS/TLCP plaintexts
+    /// into the live loopback HTTP MCP mirror whenever the HTTP server is running.
+    fn sync_live_mcp_snapshot(&self) {
+        if self.mcp_http_handle.is_none() {
+            return;
+        }
+        let snap = self.build_ai_mcp_snapshot(self.ai_settings.redaction_enabled);
+        if let Ok(mut guard) = self.mcp_http_server.lock() {
+            guard.source_label = snap.source_label;
+            guard.flows = snap.flows;
+            guard.decrypted_streams = snap.decrypted_streams;
+            guard.redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
+            guard.set_allow_live_capture(false);
+        }
+    }
+
+    fn parse_mcp_http_port(&self, cx: &App) -> Result<u16, String> {
+        let raw = self.mcp_http_port_input.read(cx).value().to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(DEFAULT_HTTP_PORT);
+        }
+        let port = trimmed
+            .parse::<u16>()
+            .map_err(|_| crate::i18n::tr("端口必须为 1024–65535 之间的整数").to_string())?;
+        if port < 1024 {
+            return Err(crate::i18n::tr("端口必须为 1024–65535 之间的非特权端口").to_string());
+        }
+        Ok(port)
+    }
+
+    fn current_mcp_install_options(&self, cx: &App, mode: McpTransportMode) -> McpInstallOptions {
+        let port = self
+            .parse_mcp_http_port(cx)
+            .unwrap_or(self.mcp_local_settings.http_port);
+        let token_raw = self.mcp_http_token_input.read(cx).value().to_string();
+        let token = (!token_raw.trim().is_empty()).then(|| token_raw.trim().to_string());
+        McpInstallOptions {
+            mode,
+            binary_path: self.mcp_cli_path.clone(),
+            http_url: format!("http://127.0.0.1:{port}/mcp"),
+            auth_token: token,
+        }
+    }
+
+    fn start_mcp_http_server(&mut self, cx: &mut Context<Self>) {
+        let port = match self.parse_mcp_http_port(cx) {
+            Ok(p) => p,
+            Err(err) => {
+                self.mcp_status_msg = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        let token = self
+            .mcp_http_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.mcp_local_settings.http_port = port;
+        self.mcp_local_settings.http_token = token.clone();
+        let _ = save_mcp_settings(&self.mcp_local_settings);
+
+        if let Some(mut prev) = self.mcp_http_handle.take() {
+            prev.stop();
+        }
+
+        // Prime shared live snapshot before accepting connections
+        let snap = self.build_ai_mcp_snapshot(self.ai_settings.redaction_enabled);
+        if let Ok(mut guard) = self.mcp_http_server.lock() {
+            guard.source_label = snap.source_label;
+            guard.flows = snap.flows;
+            guard.decrypted_streams = snap.decrypted_streams;
+            guard.redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
+            guard.set_allow_live_capture(false);
+        }
+
+        let cfg = HttpMcpConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            auth_token: (!token.is_empty()).then_some(token),
+        };
+        match HttpMcpHandle::start(Arc::clone(&self.mcp_http_server), cfg) {
+            Ok(handle) => {
+                let url = handle.endpoint_url();
+                self.mcp_http_handle = Some(handle);
+                self.mcp_status_msg = Some((
+                    true,
+                    crate::tr_fmt!(
+                        "本地回环 HTTP MCP 已启动：{url}（仅限本机访问）",
+                        "Loopback HTTP MCP started: {url} (local-only)"
+                    ),
+                ));
+            }
+            Err(err) => {
+                self.mcp_status_msg = Some((
+                    false,
+                    crate::tr_fmt!(
+                        "启动本地回环 HTTP MCP 失败：{err}",
+                        "Failed to start loopback HTTP MCP: {err}"
+                    ),
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_mcp_http_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut handle) = self.mcp_http_handle.take() {
+            handle.stop();
+            self.mcp_status_msg = Some((
+                true,
+                crate::i18n::tr("本地回环 HTTP MCP 已停止，端口已释放").to_string(),
+            ));
+        }
+        cx.notify();
+    }
+
+    fn toggle_mcp_http_autostart(&mut self, cx: &mut Context<Self>) {
+        self.mcp_local_settings.http_autostart = !self.mcp_local_settings.http_autostart;
+        if let Ok(port) = self.parse_mcp_http_port(cx) {
+            self.mcp_local_settings.http_port = port;
+        }
+        self.mcp_local_settings.http_token = self
+            .mcp_http_token_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let _ = save_mcp_settings(&self.mcp_local_settings);
+        cx.notify();
+    }
+
+    fn refresh_mcp_clients(&mut self, cx: &mut Context<Self>) {
+        self.mcp_cli_path = resolve_wirefin_cli_path();
+        self.mcp_clients = detect_mcp_clients();
+        cx.notify();
     }
 
     fn ensure_current_flow_deep_cached(&mut self) {
@@ -1972,7 +2194,7 @@ impl WirefinApp {
     /// Builds a live, in-memory `McpServer` snapshot backed by `self.flows` and any decrypted
     /// TLS/TLCP streams so the built-in AI assistant can execute all 12 read-only forensic tools.
     fn build_ai_mcp_snapshot(&self, redaction_enabled: bool) -> McpServer {
-        let mut server = McpServer::new();
+        let mut server = McpServer::new().with_live_capture(false);
         server.redactor = SecretRedactor::new(redaction_enabled);
         server.load_flows(self.source_label.clone(), self.flows.clone());
 
@@ -2753,6 +2975,7 @@ impl WirefinApp {
                 self.toggled_layers.clear();
                 self.selection = SelectionState::new();
                 self.selection.selected_flow = self.flows.first().map(|f| f.id);
+                self.sync_live_mcp_snapshot();
             }
             Err(err) => {
                 self.source_label = crate::tr_fmt!("打开失败 · {path} ({err})", "Open failed · {path} ({err})");
@@ -2957,6 +3180,7 @@ impl WirefinApp {
         self.refresh_expert_counts();
         self.last_captured_len = pkt_count;
         self.source_label = crate::tr_fmt!("实时抓包 · {} ({pkt_count} pkts)", "Live capture · {} ({pkt_count} pkts)", self.selected_iface);
+        self.sync_live_mcp_snapshot();
         if let Some(fid) = prev_flow
             && self.flows.iter().any(|f| f.id == fid)
         {
@@ -5154,10 +5378,272 @@ impl WirefinApp {
     fn render_mcp_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
         let mono = cx.theme().mono_font_family.clone();
-        let cmd = "wirefin mcp --stdio --file fixtures/demo.pcapng";
+        let http_running = self
+            .mcp_http_handle
+            .as_ref()
+            .is_some_and(|h| h.is_running());
+        let effective_port = self
+            .mcp_http_handle
+            .as_ref()
+            .map(|h| h.bound_addr().port())
+            .unwrap_or_else(|| {
+                self.parse_mcp_http_port(cx)
+                    .unwrap_or(self.mcp_local_settings.http_port)
+            });
+        let http_url = format!("http://127.0.0.1:{effective_port}/mcp");
+        let stdio_cmd = format!("{} mcp --stdio", self.mcp_cli_path);
+        let http_requests = self
+            .mcp_http_handle
+            .as_ref()
+            .map(|h| h.request_count())
+            .unwrap_or(0);
+        let autostart = self.mcp_local_settings.http_autostart;
+        let install_mode = self.mcp_install_mode;
+
+        let script_cmd = match install_mode {
+            McpTransportMode::Stdio => "./scripts/install-mcp.sh --stdio",
+            McpTransportMode::Http => "./scripts/install-mcp.sh --http",
+            McpTransportMode::Both => "./scripts/install-mcp.sh --both",
+        };
+
+        let mut client_rows = v_flex().gap(tokens::SPACE_2);
+        for st in &self.mcp_clients {
+            let kind = st.kind;
+            let detected = st.detected;
+            let stdio_on = st.stdio_installed;
+            let http_on = st.http_installed;
+            let any_installed = stdio_on || http_on;
+            let path_display = st.config_path.display().to_string();
+
+            client_rows = client_rows.child(
+                h_flex()
+                    .px(tokens::SPACE_3)
+                    .py(tokens::SPACE_2)
+                    .justify_between()
+                    .items_center()
+                    .gap(tokens::SPACE_2)
+                    .rounded(tokens::RADIUS_MD)
+                    .border_1()
+                    .border_color(if any_installed {
+                        pal.green_bd
+                    } else {
+                        pal.border
+                    })
+                    .bg(pal.workspace)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if any_installed {
+                                        pal.green
+                                    } else if detected {
+                                        pal.primary
+                                    } else {
+                                        pal.muted.opacity(0.4)
+                                    }),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(tokens::SPACE_2)
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_COMPACT)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.fg)
+                                                    .child(kind.display_name()),
+                                            )
+                                            .when(!detected, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(tokens::SPACE_1)
+                                                        .py(px(1.))
+                                                        .rounded(tokens::RADIUS_SM)
+                                                        .bg(pal.surface)
+                                                        .text_size(tokens::FONT_MICRO)
+                                                        .text_color(pal.muted)
+                                                        .child(crate::i18n::tr("未检测到")),
+                                                )
+                                            })
+                                            .when(stdio_on, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(tokens::SPACE_1)
+                                                        .py(px(1.))
+                                                        .rounded(tokens::RADIUS_SM)
+                                                        .bg(pal.green_bg)
+                                                        .text_size(tokens::FONT_MICRO)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.green)
+                                                        .child("stdio"),
+                                                )
+                                            })
+                                            .when(http_on, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(tokens::SPACE_1)
+                                                        .py(px(1.))
+                                                        .rounded(tokens::RADIUS_SM)
+                                                        .bg(pal.primary_bg)
+                                                        .text_size(tokens::FONT_MICRO)
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.primary)
+                                                        .child("http"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.muted)
+                                            .child(SharedString::from(path_display)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(tokens::SPACE_1)
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "mcp-install-{}",
+                                    kind.id()
+                                )))
+                                .outline()
+                                .small()
+                                .label(if any_installed {
+                                    crate::i18n::tr("更新")
+                                } else {
+                                    crate::i18n::tr("安装")
+                                })
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    let opts =
+                                        this.current_mcp_install_options(cx, this.mcp_install_mode);
+                                    match install_mcp_for_client(kind, &opts) {
+                                        Ok(path) => {
+                                            this.mcp_clients = detect_mcp_clients();
+                                            this.mcp_status_msg = Some((
+                                                true,
+                                                crate::tr_fmt!(
+                                                    "已为 {} 写入 {} 配置：{}",
+                                                    "Installed {} config for {}: {}",
+                                                    kind.display_name(),
+                                                    opts.mode.as_str(),
+                                                    path.display()
+                                                ),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            this.mcp_status_msg = Some((
+                                                false,
+                                                crate::tr_fmt!(
+                                                    "写入 {} 配置失败：{err}",
+                                                    "Failed to install for {}: {err}",
+                                                    kind.display_name()
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .when(any_installed, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "mcp-uninstall-{}",
+                                        kind.id()
+                                    )))
+                                    .ghost()
+                                    .small()
+                                    .label(crate::i18n::tr("卸载"))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        match uninstall_mcp_for_client(kind, McpTransportMode::Both)
+                                        {
+                                            Ok(path) => {
+                                                this.mcp_clients = detect_mcp_clients();
+                                                this.mcp_status_msg = Some((
+                                                    true,
+                                                    crate::tr_fmt!(
+                                                        "已从 {} 移除 Wirefin MCP：{}",
+                                                        "Removed Wirefin MCP from {}: {}",
+                                                        kind.display_name(),
+                                                        path.display()
+                                                    ),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                this.mcp_status_msg = Some((
+                                                    false,
+                                                    crate::tr_fmt!(
+                                                        "卸载 {} 失败：{err}",
+                                                        "Failed to uninstall {}: {err}",
+                                                        kind.display_name()
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        let mode_tab = |id: &'static str,
+                        label: &'static str,
+                        mode: McpTransportMode,
+                        active: bool| {
+            div()
+                .id(id)
+                .px(tokens::SPACE_2)
+                .py(px(4.))
+                .rounded(tokens::RADIUS_MD)
+                .cursor_pointer()
+                .border_1()
+                .border_color(if active { pal.primary } else { pal.border })
+                .bg(if active {
+                    pal.primary_bg
+                } else {
+                    pal.workspace
+                })
+                .text_size(tokens::FONT_CAPTION)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { pal.primary } else { pal.muted })
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.mcp_install_mode = mode;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let http_url_for_copy = http_url.clone();
+        let stdio_cmd_for_copy = stdio_cmd.clone();
 
         v_flex()
-            .gap_4()
+            .gap(tokens::SPACE_4)
+            .max_w(px(660.))
             .child(
                 v_flex()
                     .gap(px(3.))
@@ -5166,47 +5652,541 @@ impl WirefinApp {
                             .text_size(tokens::FONT_SUBHEAD)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child(crate::i18n::tr("MCP 服务（Headless stdio）")),
+                            .child(crate::i18n::tr("MCP 服务 · 双模式接入")),
                     )
-
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.muted)
+                            .child(crate::i18n::tr(
+                                "同时保留「本地回环实时 HTTP」与「免启动 stdio」双模式：无需打开桌面端也可直接无头抓包分析，开启 HTTP 时则实时共享桌面抓包与 TLS/TLCP 解密明文。",
+                            )),
+                    ),
             )
+            // Card 1: Loopback-Only Live HTTP MCP (Needs Start / Optional Autostart)
             .child(
-                h_flex()
-                    .max_w(px(620.))
-                    .p(px(12.))
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
+                v_flex()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_3)
+                    .rounded(tokens::RADIUS_LG)
+                    .border_1()
+                    .border_color(if http_running {
+                        pal.green_bd
+                    } else {
+                        pal.border
+                    })
+                    .bg(pal.surface)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(tokens::SPACE_2)
+                                    .child(wf_icon_colored(
+                                        IconName::Globe,
+                                        tokens::ICON_SM,
+                                        if http_running { pal.green } else { pal.primary },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.fg)
+                                            .child(crate::i18n::tr("模式一 · 本地回环实时 HTTP MCP")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(tokens::SPACE_2)
+                                            .py(px(2.))
+                                            .rounded_full()
+                                            .bg(if http_running {
+                                                pal.green_bg
+                                            } else {
+                                                pal.workspace
+                                            })
+                                            .text_size(tokens::FONT_MICRO)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if http_running { pal.green } else { pal.muted })
+                                            .child(SharedString::from(if http_running {
+                                                crate::tr_fmt!(
+                                                    "运行中 · {http_requests} 次调用",
+                                                    "Running · {http_requests} calls"
+                                                )
+                                            } else {
+                                                crate::i18n::tr("未启动").to_string()
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(tokens::SPACE_2)
+                                    .child(
+                                        h_flex()
+                                            .id("mcp-http-autostart-toggle")
+                                            .px(tokens::SPACE_2)
+                                            .py(px(4.))
+                                            .gap(tokens::SPACE_1)
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .border_1()
+                                            .border_color(if autostart {
+                                                pal.primary
+                                            } else {
+                                                pal.border
+                                            })
+                                            .bg(if autostart {
+                                                pal.primary_bg
+                                            } else {
+                                                pal.workspace
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.toggle_mcp_http_autostart(cx);
+                                            }))
+                                            .child(wf_icon_colored(
+                                                IconName::Check,
+                                                tokens::ICON_XS,
+                                                if autostart {
+                                                    pal.primary
+                                                } else {
+                                                    pal.muted.opacity(0.35)
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .text_color(if autostart {
+                                                        pal.primary
+                                                    } else {
+                                                        pal.muted
+                                                    })
+                                                    .child(crate::i18n::tr("随应用自启")),
+                                            ),
+                                    )
+                                    .child(if http_running {
+                                        Button::new("mcp-http-stop")
+                                            .outline()
+                                            .small()
+                                            .label(crate::i18n::tr("停止服务"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.stop_mcp_http_server(cx);
+                                            }))
+                                    } else {
+                                        Button::new("mcp-http-start")
+                                            .primary()
+                                            .small()
+                                            .label(crate::i18n::tr("启动服务"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.start_mcp_http_server(cx);
+                                            }))
+                                    }),
+                            ),
+                    )
+                    // Endpoint bar
+                    .child(
+                        h_flex()
+                            .px(tokens::SPACE_3)
+                            .py(tokens::SPACE_2)
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .rounded(tokens::RADIUS_MD)
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.workspace)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(http_url.clone())),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(tokens::SPACE_1)
+                                    .child(
+                                        Button::new("mcp-copy-http-url")
+                                            .outline()
+                                            .small()
+                                            .label(crate::i18n::tr("复制地址"))
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.mcp_status_msg =
+                                                    match copy_text_to_clipboard(&http_url_for_copy)
+                                                    {
+                                                        Ok(()) => Some((
+                                                            true,
+                                                            crate::i18n::tr(
+                                                                "已复制本地回环 HTTP MCP 地址",
+                                                            )
+                                                            .to_string(),
+                                                        )),
+                                                        Err(e) => Some((
+                                                            false,
+                                                            crate::tr_fmt!(
+                                                                "复制失败：{e}",
+                                                                "Copy failed: {e}"
+                                                            ),
+                                                        )),
+                                                    };
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mcp-copy-http-json")
+                                            .outline()
+                                            .small()
+                                            .label(crate::i18n::tr("复制 JSON"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                let opts = this.current_mcp_install_options(
+                                                    cx,
+                                                    McpTransportMode::Http,
+                                                );
+                                                let snippet = render_mcp_json_snippet(&opts);
+                                                this.mcp_status_msg =
+                                                    match copy_text_to_clipboard(&snippet) {
+                                                        Ok(()) => Some((
+                                                            true,
+                                                            crate::i18n::tr(
+                                                                "已复制 HTTP 模式 mcpServers JSON",
+                                                            )
+                                                            .to_string(),
+                                                        )),
+                                                        Err(e) => Some((
+                                                            false,
+                                                            crate::tr_fmt!(
+                                                                "复制失败：{e}",
+                                                                "Copy failed: {e}"
+                                                            ),
+                                                        )),
+                                                    };
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Port + Optional Token row
+                    .child(
+                        h_flex()
+                            .items_end()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                v_flex()
+                                    .w(px(120.))
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.muted)
+                                            .child(crate::i18n::tr("回环端口")),
+                                    )
+                                    .child(wf_input(&self.mcp_http_port_input)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.muted)
+                                            .child(crate::i18n::tr("可选 Bearer Token")),
+                                    )
+                                    .child(wf_input(&self.mcp_http_token_input)),
+                            )
+                            .child(
+                                Button::new("mcp-gen-token")
+                                    .outline()
+                                    .small()
+                                    .label(crate::i18n::tr("随机生成"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let tok = generate_random_token();
+                                        this.mcp_http_token_input.update(cx, |inp, cx| {
+                                            inp.set_value(tok.clone(), window, cx);
+                                        });
+                                        this.mcp_local_settings.http_token = tok;
+                                        let _ = save_mcp_settings(&this.mcp_local_settings);
+                                        if this.mcp_http_handle.is_some() {
+                                            this.start_mcp_http_server(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("mcp-clear-token")
+                                    .ghost()
+                                    .small()
+                                    .label(crate::i18n::tr("清空"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.mcp_http_token_input.update(cx, |inp, cx| {
+                                            inp.set_value("", window, cx);
+                                        });
+                                        this.mcp_local_settings.http_token.clear();
+                                        let _ = save_mcp_settings(&this.mcp_local_settings);
+                                        if this.mcp_http_handle.is_some() {
+                                            this.start_mcp_http_server(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(wf_icon_colored(
+                                IconName::ShieldCheck,
+                                tokens::ICON_XS,
+                                pal.green,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(pal.muted)
+                                    .child(crate::i18n::tr(
+                                        "强制仅监听 127.0.0.1（拒绝 0.0.0.0），自动校验 Host/Origin 防 DNS Rebinding；实时同步桌面抓包流与解密明文。",
+                                    )),
+                            ),
+                    ),
+            )
+            // Card 2: Zero-Port On-Demand stdio MCP (No Desktop Needed, Headless Live Capture Supported)
+            .child(
+                v_flex()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_2)
                     .rounded(tokens::RADIUS_LG)
                     .border_1()
                     .border_color(pal.border)
                     .bg(pal.surface)
                     .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(tokens::FONT_COMPACT)
-                            .text_color(pal.fg)
-                            .child(cmd),
+                        h_flex()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(wf_icon_colored(
+                                IconName::Terminal,
+                                tokens::ICON_SM,
+                                pal.violet,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(crate::i18n::tr("模式二 · 免启动 stdio MCP（零端口 · 支持无头抓包）")),
+                            ),
                     )
                     .child(
-                        Button::new("mcp-copy-cmd")
-                            .outline()
-                            .small()
-                            .label(crate::i18n::tr("复制命令"))
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.update_status = match copy_text_to_clipboard(cmd) {
-                                    Ok(()) => crate::i18n::tr("已复制 MCP 启动命令").to_string(),
-                                    Err(e) => crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
-                                };
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .px(tokens::SPACE_3)
+                            .py(tokens::SPACE_2)
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .rounded(tokens::RADIUS_MD)
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.workspace)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(stdio_cmd.clone())),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(tokens::SPACE_1)
+                                    .child(
+                                        Button::new("mcp-copy-cmd")
+                                            .outline()
+                                            .small()
+                                            .label(crate::i18n::tr("复制命令"))
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.mcp_status_msg = match copy_text_to_clipboard(
+                                                    &stdio_cmd_for_copy,
+                                                ) {
+                                                    Ok(()) => Some((
+                                                        true,
+                                                        crate::i18n::tr("已复制 MCP 启动命令")
+                                                            .to_string(),
+                                                    )),
+                                                    Err(e) => Some((
+                                                        false,
+                                                        crate::tr_fmt!(
+                                                            "复制失败：{e}",
+                                                            "Copy failed: {e}"
+                                                        ),
+                                                    )),
+                                                };
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mcp-copy-stdio-json")
+                                            .outline()
+                                            .small()
+                                            .label(crate::i18n::tr("复制 JSON"))
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                let opts = this.current_mcp_install_options(
+                                                    cx,
+                                                    McpTransportMode::Stdio,
+                                                );
+                                                let snippet = render_mcp_json_snippet(&opts);
+                                                this.mcp_status_msg =
+                                                    match copy_text_to_clipboard(&snippet) {
+                                                        Ok(()) => Some((
+                                                            true,
+                                                            crate::i18n::tr(
+                                                                "已复制 stdio 模式 mcpServers JSON",
+                                                            )
+                                                            .to_string(),
+                                                        )),
+                                                        Err(e) => Some((
+                                                            false,
+                                                            crate::tr_fmt!(
+                                                                "复制失败：{e}",
+                                                                "Copy failed: {e}"
+                                                            ),
+                                                        )),
+                                                    };
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.muted)
+                            .child(crate::i18n::tr(
+                                "无需提前启动桌面客户端或监听端口：外部 Agent 按需拉起子进程，既可分析任意 .pcap/.pcapng，也可直接无头实时抓包；无头 HTTP 请运行 wirefin mcp --http 127.0.0.1:17890。",
+                            )),
                     ),
             )
+            // Card 3: One-Click Client Installer & Install Script
             .child(
                 v_flex()
-                    .max_w(px(620.))
-                    .p(px(14.))
-                    .gap_2()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_3)
+                    .rounded(tokens::RADIUS_LG)
+                    .border_1()
+                    .border_color(pal.border)
+                    .bg(pal.surface)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.fg)
+                                    .child(crate::i18n::tr("一键安装到本机 AI 客户端")),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(tokens::SPACE_1)
+                                    .child(
+                                        Button::new("mcp-copy-script")
+                                            .outline()
+                                            .small()
+                                            .label(crate::i18n::tr("复制安装脚本命令"))
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                this.mcp_status_msg =
+                                                    match copy_text_to_clipboard(script_cmd) {
+                                                        Ok(()) => Some((
+                                                            true,
+                                                            crate::tr_fmt!(
+                                                                "已复制安装脚本命令：{script_cmd}",
+                                                                "Copied installer command: {script_cmd}"
+                                                            ),
+                                                        )),
+                                                        Err(e) => Some((
+                                                            false,
+                                                            crate::tr_fmt!(
+                                                                "复制失败：{e}",
+                                                                "Copy failed: {e}"
+                                                            ),
+                                                        )),
+                                                    };
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mcp-refresh-clients")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::RefreshCw)
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.refresh_mcp_clients(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(tokens::SPACE_2)
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .text_color(pal.muted)
+                                    .child(crate::i18n::tr("写入模式：")),
+                            )
+                            .child(mode_tab(
+                                "mcp-mode-stdio",
+                                crate::i18n::tr("免启动 stdio"),
+                                McpTransportMode::Stdio,
+                                install_mode == McpTransportMode::Stdio,
+                            ))
+                            .child(mode_tab(
+                                "mcp-mode-http",
+                                crate::i18n::tr("本地回环 HTTP"),
+                                McpTransportMode::Http,
+                                install_mode == McpTransportMode::Http,
+                            ))
+                            .child(mode_tab(
+                                "mcp-mode-both",
+                                crate::i18n::tr("双模式共存"),
+                                McpTransportMode::Both,
+                                install_mode == McpTransportMode::Both,
+                            )),
+                    )
+                    .child(client_rows)
+                    .when_some(self.mcp_status_msg.clone(), |el, (ok, msg)| {
+                        el.child(
+                            div()
+                                .px(tokens::SPACE_3)
+                                .py(tokens::SPACE_2)
+                                .rounded(tokens::RADIUS_MD)
+                                .bg(if ok { pal.green_bg } else { pal.red_bg })
+                                .text_size(tokens::FONT_CAPTION)
+                                .text_color(if ok { pal.green } else { pal.red })
+                                .child(SharedString::from(msg)),
+                        )
+                    }),
+            )
+            // Card 4: All 16 Exposed Tools
+            .child(
+                v_flex()
+                    .p(tokens::SPACE_3)
+                    .gap(tokens::SPACE_2)
                     .rounded(tokens::RADIUS_LG)
                     .border_1()
                     .border_color(pal.border)
@@ -5216,12 +6196,12 @@ impl WirefinApp {
                             .text_size(tokens::FONT_COMPACT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child(crate::i18n::tr("已暴露工具（12）")),
+                            .child(crate::i18n::tr("已暴露工具（16）· 深度取证（12）+ 无头抓包（4）")),
                     )
                     .child(
                         v_flex()
                             .gap(px(5.))
-                            .font_family(mono)
+                            .font_family(mono.clone())
                             .text_size(tokens::FONT_COMPACT)
                             .text_color(pal.muted)
                             .child(crate::i18n::tr("• open_capture          打开并分析 .pcap / .pcapng（含 DSB 密钥）"))
@@ -5236,6 +6216,27 @@ impl WirefinApp {
                             .child(crate::i18n::tr("• follow_stream         导出重组流（json / text / hex）"))
                             .child(crate::i18n::tr("• get_dns_correlations  查询前置 DNS 解析或下游关联流"))
                             .child(crate::i18n::tr("• compare_flows         对比两条会话延迟、重传与事务差异")),
+                    )
+                    .child(
+                        div()
+                            .pt(tokens::SPACE_2)
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .text_size(tokens::FONT_CAPTION)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.fg)
+                            .child(crate::i18n::tr("无头实时抓包工具（4 · 免启动 stdio 与 CLI HTTP 模式可用）")),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(5.))
+                            .font_family(mono)
+                            .text_size(tokens::FONT_COMPACT)
+                            .text_color(pal.muted)
+                            .child(crate::i18n::tr("• list_interfaces       列出本机网卡与 BPF 抓包权限状态"))
+                            .child(crate::i18n::tr("• capture_live          定向定时/定包无头实时抓包并立即分析"))
+                            .child(crate::i18n::tr("• start_capture         后台非阻塞开始抓包（边复现边抓）"))
+                            .child(crate::i18n::tr("• stop_capture          停止后台抓包、落盘 .pcapng 并立即分析")),
                     ),
             )
     }

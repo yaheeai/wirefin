@@ -1,14 +1,22 @@
-//! Headless MCP stdio server exposing 12 deep Wirefin packet/flow forensic tools.
+//! Headless MCP stdio/HTTP server exposing 12 forensic tools + 4 optional live capture tools.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::IpAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
-use wirefin_analyzer::{analyze_packets, read_capture_with_secrets};
+use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
+#[cfg(target_os = "macos")]
+use wirefin_capture::{CaptureConfig, LibpcapSource, PacketSource, list_live_interfaces};
+use wirefin_capture::{PermissionState, check_capture_permission, default_interfaces};
 use wirefin_core::{
     AppProto, DecodedPacket, Direction, FlowChain, FlowId, LayerLevel, PacketId, RawPacket,
     Severity,
@@ -21,8 +29,8 @@ use wirefin_protocol::{
 
 use crate::json::{JsonValue, json_quote, parse_json};
 
-/// Canonical MCP tool names exposed by `wirefin mcp --stdio`, CLI, and Desktop AI assistant.
-pub const TOOL_NAMES: [&str; 12] = [
+/// Read-only forensic MCP tool names (always exposed, including GUI-embedded servers).
+pub const READONLY_TOOL_NAMES: [&str; 12] = [
     "open_capture",
     "get_capture_summary",
     "list_flows",
@@ -36,6 +44,38 @@ pub const TOOL_NAMES: [&str; 12] = [
     "get_dns_correlations",
     "compare_flows",
 ];
+
+/// Headless live capture MCP tool names (disabled when server is read-only / GUI-managed).
+pub const LIVE_CAPTURE_TOOL_NAMES: [&str; 4] = [
+    "list_interfaces",
+    "capture_live",
+    "start_capture",
+    "stop_capture",
+];
+
+/// All 16 canonical MCP tool names exposed when live capture is enabled.
+pub const TOOL_NAMES: [&str; 16] = [
+    "open_capture",
+    "get_capture_summary",
+    "list_flows",
+    "get_flow_timeline",
+    "get_flow_transactions",
+    "search_payloads",
+    "get_expert_findings",
+    "get_packet_layers",
+    "get_packet_hex",
+    "follow_stream",
+    "get_dns_correlations",
+    "compare_flows",
+    "list_interfaces",
+    "capture_live",
+    "start_capture",
+    "stop_capture",
+];
+
+const DEFAULT_BPF_FILTER: &str = "not port 5353";
+const CAPTURE_POLL_BATCH: usize = 256;
+const CAPTURE_POLL_SLEEP: Duration = Duration::from_millis(25);
 
 /// Default/max bounds for tool outputs to keep MCP & LLM contexts bounded.
 const DEFAULT_FLOW_LIMIT: usize = 50;
@@ -53,8 +93,58 @@ const DEFAULT_STREAM_CHARS: usize = 16000;
 const MAX_STREAM_CHARS: usize = 32000;
 const MAX_PAYLOAD_SIDE_CHARS: usize = 4000;
 
+#[derive(Debug)]
+struct ActiveCaptureHandle {
+    thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    packets: Arc<Mutex<Vec<RawPacket>>>,
+    iface: String,
+    bpf_filter: String,
+    started_at: Instant,
+    save_path: Option<String>,
+}
+
+impl ActiveCaptureHandle {
+    fn packet_count(&self) -> usize {
+        self.packets.lock().map(|p| p.len()).unwrap_or(0)
+    }
+
+    fn elapsed_ms(&self) -> f64 {
+        round_ms(self.started_at.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    fn stop_and_take_packets(mut self) -> (String, String, f64, Option<String>, Vec<RawPacket>) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let elapsed_ms = self.elapsed_ms();
+        let packets = self
+            .packets
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
+        (
+            std::mem::take(&mut self.iface),
+            std::mem::take(&mut self.bpf_filter),
+            elapsed_ms,
+            self.save_path.take(),
+            packets,
+        )
+    }
+}
+
+impl Drop for ActiveCaptureHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Stateful headless MCP server operating over an in-memory analyzed capture.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct McpServer {
     pub source_label: Option<String>,
     pub flows: Vec<FlowChain>,
@@ -62,11 +152,38 @@ pub struct McpServer {
     /// Optional pre-decrypted outbound/inbound plaintext streams + cipher name injected by Desktop GUI.
     pub decrypted_streams:
         HashMap<FlowId, (ReassembledStream, ReassembledStream, Option<String>)>,
+    /// Whether headless live capture tools (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`) are enabled.
+    pub allow_live_capture: bool,
+    active_capture: Option<ActiveCaptureHandle>,
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self {
+            source_label: None,
+            flows: Vec::new(),
+            redactor: SecretRedactor::default(),
+            decrypted_streams: HashMap::new(),
+            allow_live_capture: true,
+            active_capture: None,
+        }
+    }
 }
 
 impl McpServer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Builder to enable or disable headless live capture tools on this server.
+    pub fn with_live_capture(mut self, allow: bool) -> Self {
+        self.allow_live_capture = allow;
+        self
+    }
+
+    /// Enables or disables headless live capture tools on this server.
+    pub fn set_allow_live_capture(&mut self, allow: bool) {
+        self.allow_live_capture = allow;
     }
 
     /// Loads raw packets directly into memory (used by tests and GUI bridge).
@@ -157,7 +274,7 @@ impl McpServer {
             )),
             "tools/list" => Some(format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"tools\":{}}}}}",
-                tools_list_json()
+                tools_list_json(self.allow_live_capture)
             )),
             "tools/call" => Some(self.handle_tool_call(&id_str, params)),
             other => Some(json_rpc_error(
@@ -190,6 +307,12 @@ impl McpServer {
     }
 
     fn dispatch_tool(&mut self, name: &str, args: Option<&JsonValue>) -> Result<String, String> {
+        if LIVE_CAPTURE_TOOL_NAMES.contains(&name) && !self.allow_live_capture {
+            return Err(
+                "Live capture tools are disabled on this read-only server (managed by Wirefin Desktop GUI). Use `wirefin mcp --stdio` or `wirefin mcp --http` for headless live capture."
+                    .to_string(),
+            );
+        }
         match name {
             "open_capture" => self.tool_open_capture(args),
             "get_capture_summary" => self.tool_get_capture_summary(),
@@ -203,6 +326,10 @@ impl McpServer {
             "follow_stream" => self.tool_follow_stream(args),
             "get_dns_correlations" => self.tool_get_dns_correlations(args),
             "compare_flows" => self.tool_compare_flows(args),
+            "list_interfaces" => self.tool_list_interfaces(),
+            "capture_live" => self.tool_capture_live(args),
+            "start_capture" => self.tool_start_capture(args),
+            "stop_capture" => self.tool_stop_capture(args),
             other => Err(format!("unknown tool: {other}")),
         }
     }
@@ -315,7 +442,7 @@ impl McpServer {
             })
             .collect();
 
-        let summary = json!({
+        let mut summary = json!({
             "source": self.source_label.as_deref().unwrap_or("none"),
             "total_flows": self.flows.len(),
             "total_packets": total_packets,
@@ -325,6 +452,20 @@ impl McpServer {
             "top_slowest_flows": top_slowest_flows,
             "error_flow_list": error_flow_list,
         });
+        if let Some(ref cap) = self.active_capture
+            && let Some(obj) = summary.as_object_mut()
+        {
+            obj.insert(
+                "active_capture".to_string(),
+                json!({
+                    "iface": cap.iface,
+                    "bpf_filter": cap.bpf_filter,
+                    "packets_captured": cap.packet_count(),
+                    "elapsed_sec": round_ms(cap.started_at.elapsed().as_secs_f64()),
+                    "save_path": cap.save_path,
+                }),
+            );
+        }
         serde_json::to_string_pretty(&summary).map_err(|e| format!("json serialize error: {e}"))
     }
 
@@ -1273,6 +1414,347 @@ impl McpServer {
     }
 
     // -------------------------------------------------------------------------
+    // Tool 13: list_interfaces
+    // -------------------------------------------------------------------------
+    fn tool_list_interfaces(&self) -> Result<String, String> {
+        let perm = check_capture_permission();
+        let detail = match &perm {
+            PermissionState::Ready => "ready".to_string(),
+            PermissionState::NeedsBpfAccess { device, .. } => {
+                format!("needs_bpf_access ({device})")
+            }
+            PermissionState::NeedsNpcap { .. } => "needs_npcap".to_string(),
+        };
+        let hint = perm.hint().map(str::to_string);
+
+        #[cfg(target_os = "macos")]
+        let interfaces = list_live_interfaces().unwrap_or_else(|_| default_interfaces());
+        #[cfg(not(target_os = "macos"))]
+        let interfaces = default_interfaces();
+
+        let iface_json: Vec<Value> = interfaces
+            .into_iter()
+            .map(|i| {
+                let active = i.is_active();
+                json!({
+                    "name": i.name,
+                    "label": i.label,
+                    "is_loopback": i.is_loopback,
+                    "is_up": i.is_up,
+                    "is_running": i.is_running,
+                    "has_address": i.has_address,
+                    "is_active": active,
+                })
+            })
+            .collect();
+
+        let active_capture = self.active_capture.as_ref().map(|cap| {
+            json!({
+                "iface": cap.iface,
+                "bpf_filter": cap.bpf_filter,
+                "packets_captured": cap.packet_count(),
+                "elapsed_ms": cap.elapsed_ms(),
+                "save_path": cap.save_path,
+            })
+        });
+
+        let payload = json!({
+            "permission": {
+                "ready": perm.is_ready(),
+                "detail": detail,
+                "hint": hint,
+            },
+            "active_capture": active_capture,
+            "interfaces": iface_json,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 14: capture_live
+    // -------------------------------------------------------------------------
+    fn tool_capture_live(&mut self, args: Option<&JsonValue>) -> Result<String, String> {
+        if self.active_capture.is_some() {
+            return Err(
+                "A live capture is already running. Call stop_capture before starting another capture."
+                    .to_string(),
+            );
+        }
+        let iface = args
+            .and_then(|a| a.get("iface"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required argument: iface".to_string())?
+            .to_string();
+        let duration_sec = args
+            .and_then(|a| a.get("duration_sec"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 60);
+        let bpf_filter = args
+            .and_then(|a| a.get("bpf_filter"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_BPF_FILTER)
+            .to_string();
+        let max_packets = args
+            .and_then(|a| a.get("max_packets"))
+            .and_then(JsonValue::as_u64)
+            .map(|n| (n as usize).clamp(1, 50_000))
+            .unwrap_or(5_000);
+        let save_path = args
+            .and_then(|a| a.get("save_path"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (&iface, duration_sec, &bpf_filter, max_packets, &save_path);
+            return Err(
+                "Headless live capture is currently supported on macOS (libpcap/BPF) only."
+                    .to_string(),
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut source = LibpcapSource::new(CaptureConfig {
+                iface: iface.clone(),
+                bpf_filter: bpf_filter.clone(),
+                snaplen: 65_535,
+                promisc: false,
+            });
+            source.start().map_err(|e| {
+                let perm_hint = check_capture_permission()
+                    .hint()
+                    .map(|h| format!(" ({h})"))
+                    .unwrap_or_default();
+                format!("failed to start live capture on '{iface}': {e}{perm_hint}")
+            })?;
+
+            let deadline = Instant::now() + Duration::from_secs(duration_sec);
+            let mut packets = Vec::new();
+            while Instant::now() < deadline && packets.len() < max_packets {
+                let remaining = max_packets - packets.len();
+                let batch = source.poll_batch(remaining.min(CAPTURE_POLL_BATCH));
+                if batch.is_empty() {
+                    std::thread::sleep(CAPTURE_POLL_SLEEP);
+                } else {
+                    packets.extend(batch);
+                }
+            }
+            source.stop();
+
+            let saved_path = save_packets_if_requested(&save_path, &packets)?;
+            let packet_count = packets.len();
+            self.load_packets(format!("live:{iface}"), &packets);
+            let (protocols, error_flows) = self.protocol_and_error_summary();
+
+            let payload = json!({
+                "status": "completed",
+                "iface": iface,
+                "bpf_filter": bpf_filter,
+                "duration_sec": duration_sec,
+                "packets_captured": packet_count,
+                "flows_analyzed": self.flows.len(),
+                "saved_path": saved_path,
+                "protocols": protocols,
+                "error_flows": error_flows,
+            });
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("json serialize error: {e}"))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 15: start_capture
+    // -------------------------------------------------------------------------
+    fn tool_start_capture(&mut self, args: Option<&JsonValue>) -> Result<String, String> {
+        if self.active_capture.is_some() {
+            return Err(
+                "A live capture is already running. Call stop_capture before starting another capture."
+                    .to_string(),
+            );
+        }
+        let iface = args
+            .and_then(|a| a.get("iface"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required argument: iface".to_string())?
+            .to_string();
+        let bpf_filter = args
+            .and_then(|a| a.get("bpf_filter"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_BPF_FILTER)
+            .to_string();
+        let max_packets = args
+            .and_then(|a| a.get("max_packets"))
+            .and_then(JsonValue::as_u64)
+            .map(|n| (n as usize).clamp(1, 50_000))
+            .unwrap_or(20_000);
+        let max_duration_sec = args
+            .and_then(|a| a.get("max_duration_sec"))
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(120)
+            .clamp(5, 300);
+        let save_path = args
+            .and_then(|a| a.get("save_path"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (&iface, &bpf_filter, max_packets, max_duration_sec, &save_path);
+            return Err(
+                "Headless live capture is currently supported on macOS (libpcap/BPF) only."
+                    .to_string(),
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let stop = Arc::new(AtomicBool::new(false));
+            let packets = Arc::new(Mutex::new(Vec::<RawPacket>::new()));
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+            let stop_bg = Arc::clone(&stop);
+            let packets_bg = Arc::clone(&packets);
+            let iface_bg = iface.clone();
+            let bpf_bg = bpf_filter.clone();
+
+            let thread = std::thread::Builder::new()
+                .name("wirefin-mcp-capture".to_string())
+                .spawn(move || {
+                    let mut source = LibpcapSource::new(CaptureConfig {
+                        iface: iface_bg.clone(),
+                        bpf_filter: bpf_bg,
+                        snaplen: 65_535,
+                        promisc: false,
+                    });
+                    if let Err(err) = source.start() {
+                        let perm_hint = check_capture_permission()
+                            .hint()
+                            .map(|h| format!(" ({h})"))
+                            .unwrap_or_default();
+                        let _ = ready_tx.send(Err(format!(
+                            "failed to start live capture on '{iface_bg}': {err}{perm_hint}"
+                        )));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok(()));
+
+                    let deadline = Instant::now() + Duration::from_secs(max_duration_sec);
+                    while !stop_bg.load(Ordering::Acquire) && Instant::now() < deadline {
+                        let current_len = packets_bg.lock().map(|g| g.len()).unwrap_or(max_packets);
+                        if current_len >= max_packets {
+                            break;
+                        }
+                        let remaining = max_packets - current_len;
+                        let batch = source.poll_batch(remaining.min(CAPTURE_POLL_BATCH));
+                        if batch.is_empty() {
+                            std::thread::sleep(CAPTURE_POLL_SLEEP);
+                        } else if let Ok(mut guard) = packets_bg.lock() {
+                            guard.extend(batch);
+                        }
+                    }
+                    source.stop();
+                })
+                .map_err(|e| format!("failed to spawn capture thread: {e}"))?;
+
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    let _ = thread.join();
+                    return Err(msg);
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    return Err("capture thread exited unexpectedly before starting".to_string());
+                }
+            }
+
+            self.active_capture = Some(ActiveCaptureHandle {
+                thread: Some(thread),
+                stop,
+                packets,
+                iface: iface.clone(),
+                bpf_filter: bpf_filter.clone(),
+                started_at: Instant::now(),
+                save_path: save_path.clone(),
+            });
+
+            let payload = json!({
+                "status": "capturing",
+                "iface": iface,
+                "bpf_filter": bpf_filter,
+                "max_packets": max_packets,
+                "max_duration_sec": max_duration_sec,
+                "save_path": save_path,
+            });
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("json serialize error: {e}"))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 16: stop_capture
+    // -------------------------------------------------------------------------
+    fn tool_stop_capture(&mut self, args: Option<&JsonValue>) -> Result<String, String> {
+        let Some(handle) = self.active_capture.take() else {
+            return Err("No active live capture is currently running.".to_string());
+        };
+        let override_save_path = args
+            .and_then(|a| a.get("save_path"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let (iface, _bpf, elapsed_ms, start_save_path, packets) = handle.stop_and_take_packets();
+        let target_save_path = override_save_path.or(start_save_path);
+        let saved_path = save_packets_if_requested(&target_save_path, &packets)?;
+
+        let packet_count = packets.len();
+        self.load_packets(format!("live:{iface}"), &packets);
+        let (protocols, error_flows) = self.protocol_and_error_summary();
+
+        let payload = json!({
+            "status": "stopped",
+            "iface": iface,
+            "elapsed_ms": elapsed_ms,
+            "packets_captured": packet_count,
+            "flows_analyzed": self.flows.len(),
+            "saved_path": saved_path,
+            "protocols": protocols,
+            "error_flows": error_flows,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    fn protocol_and_error_summary(&self) -> (BTreeMap<String, usize>, usize) {
+        let mut protocols = BTreeMap::new();
+        let mut error_flows = 0usize;
+        for flow in &self.flows {
+            *protocols
+                .entry(flow.app_proto.label().to_string())
+                .or_insert(0) += 1;
+            if flow.severity == Severity::Error {
+                error_flows += 1;
+            }
+        }
+        (protocols, error_flows)
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
     fn flow_streams(&self, flow: &FlowChain) -> (ReassembledStream, ReassembledStream) {
@@ -1767,6 +2249,26 @@ fn find_packet_snippet(pkt: &DecodedPacket, query_lower: &str) -> Option<String>
     None
 }
 
+fn save_packets_if_requested(
+    save_path: &Option<String>,
+    packets: &[RawPacket],
+) -> Result<Option<String>, String> {
+    let Some(path_str) = save_path.as_deref() else {
+        return Ok(None);
+    };
+    let path = Path::new(path_str);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    }
+    let bytes = write_pcapng(packets);
+    fs::write(path, bytes)
+        .map_err(|e| format!("failed to save capture to '{path_str}': {e}"))?;
+    Ok(Some(path_str.to_string()))
+}
+
 fn json_rpc_error(id_str: &str, code: i32, message: &str) -> String {
     format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"error\":{{\"code\":{code},\"message\":{}}}}}",
@@ -1774,8 +2276,8 @@ fn json_rpc_error(id_str: &str, code: i32, message: &str) -> String {
     )
 }
 
-fn tools_list_json() -> String {
-    json!([
+fn tools_list_json(include_live_capture: bool) -> String {
+    let mut tools = match json!([
         {
             "name": "open_capture",
             "description": "Open and analyze a .pcap or .pcapng file (including embedded PCAPNG DSB TLS keylog secrets)",
@@ -1923,6 +2425,61 @@ fn tools_list_json() -> String {
                 "required": ["flow_a", "flow_b"]
             }
         }
-    ])
-    .to_string()
+    ]) {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    if include_live_capture {
+        tools.extend([
+            json!({
+                "name": "list_interfaces",
+                "description": "List available network interfaces, live capture permission status (BPF/Npcap), and any currently active capture session",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }),
+            json!({
+                "name": "capture_live",
+                "description": "Capture live network traffic on an interface for a bounded duration, optionally save to .pcapng, and load packets for forensic analysis",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "iface": { "type": "string" },
+                        "duration_sec": { "type": "integer" },
+                        "bpf_filter": { "type": "string" },
+                        "max_packets": { "type": "integer" },
+                        "save_path": { "type": "string" }
+                    },
+                    "required": ["iface"]
+                }
+            }),
+            json!({
+                "name": "start_capture",
+                "description": "Start a non-blocking background live capture session on an interface; call stop_capture to finalize and load packets",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "iface": { "type": "string" },
+                        "bpf_filter": { "type": "string" },
+                        "max_packets": { "type": "integer" },
+                        "max_duration_sec": { "type": "integer" },
+                        "save_path": { "type": "string" }
+                    },
+                    "required": ["iface"]
+                }
+            }),
+            json!({
+                "name": "stop_capture",
+                "description": "Stop the running background live capture session, optionally save to .pcapng, and load packets for forensic analysis",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "save_path": { "type": "string" }
+                    }
+                }
+            }),
+        ]);
+    }
+    Value::Array(tools).to_string()
 }
