@@ -28,6 +28,10 @@
 
 Instead of dumping thousands of flat packets into an overwhelming table, Wirefin reconstructs traffic into **correlated flow chains** — tracing **DNS → TCP → TLS/TLCP → L7 transactions** along a bidirectional timeline with transaction bracket rails, latency hotspots, retransmissions, protocol errors, and connection break points — while exposing the exact same deep forensic engine to **AI coding agents via MCP** and an autonomous built-in AI assistant.
 
+<p align="center">
+  <img alt="Wirefin Desktop Workbench" src="assets/screenshots/workbench-dark.jpg" width="100%">
+</p>
+
 ## Key Capabilities
 
 - **Flow-Chain-First Dual-View Workbench**

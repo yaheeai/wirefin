@@ -28,6 +28,10 @@
 
 它不以传统一维包表为中心，而是将海量网络包重组为**关联会话链**——沿着 **DNS → TCP → TLS/TLCP → L7 协议事务** 呈现双向时序与轻量括号关联线，直观标出延迟热点、重传、协议报错与连接断口；同时将同一套深度取证引擎通过 **双模式 MCP 服务** 暴露给外部 AI Agent，并内置可自主下钻排障的 AI 助手。
 
+<p align="center">
+  <img alt="Wirefin 桌面分析工作台" src="assets/screenshots/workbench-dark.jpg" width="100%">
+</p>
+
 ## 核心能力
 
 - **会话链优先的双视图工作台**
