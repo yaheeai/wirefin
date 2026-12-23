@@ -8402,8 +8402,10 @@ name = "wirefin-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "serde_json",
  "wirefin-analyzer",
  "wirefin-capture",
+ "wirefin-core",
  "wirefin-mcp",
 ]
 
@@ -8433,6 +8435,7 @@ dependencies = [
  "wirefin-analyzer",
  "wirefin-capture",
  "wirefin-core",
+ "wirefin-mcp",
  "wirefin-protocol",
 ]
 
@@ -8440,9 +8443,11 @@ dependencies = [
 name = "wirefin-mcp"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "wirefin-ai",
  "wirefin-analyzer",
  "wirefin-core",
+ "wirefin-protocol",
 ]
 
 [[package]]

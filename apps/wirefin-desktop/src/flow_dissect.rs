@@ -578,15 +578,19 @@ impl FlowDeepAnalysis {
         self.packet_payload_for_side(pkt, None)
     }
 
-    /// Formats a compact, redacted protocol transaction summary for the AI troubleshooting assistant.
+    /// Formats a rich, redacted protocol transaction summary for the AI troubleshooting assistant.
     pub fn ai_transactions_digest(&self, redactor: &SecretRedactor, max_txs: usize) -> String {
         if self.protocol_txs.is_empty() {
             return String::new();
         }
         let mut out = String::new();
         for tx in self.protocol_txs.iter().take(max_txs) {
+            let dur = tx
+                .duration_ns
+                .map(|ns| format!(" · {:.1}ms", ns as f64 / 1_000_000.0))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "  [{} {}: {}]\n",
+                "  [{} {}: {}{dur}]\n",
                 tx.kind.label(),
                 tx.tag,
                 redactor.redact_text(&tx.title())
@@ -595,17 +599,47 @@ impl FlowDeepAnalysis {
                 out.push_str(&format!("    error: {}\n", redactor.redact_text(err)));
             }
             if let Some(ref req) = tx.request {
+                if !req.metadata.is_empty() {
+                    let meta: Vec<String> = req
+                        .metadata
+                        .iter()
+                        .take(6)
+                        .map(|(k, v)| format!("{k}={}", redactor.redact_header(k, v)))
+                        .collect();
+                    out.push_str(&format!("    req_meta: {}\n", meta.join("; ")));
+                }
                 if let Some(body) = req.payload.formatted_text() {
-                    let clipped = clip_chars(&redactor.redact_text(&body), 600);
-                    out.push_str(&format!("    req_body({}): {clipped}\n", req.payload.kind_label()));
+                    let clipped = clip_chars(&redactor.redact_text(&body), 1000);
+                    out.push_str(&format!(
+                        "    req_body({}): {clipped}\n",
+                        req.payload.kind_label()
+                    ));
                 }
             }
             if let Some(ref resp) = tx.response {
+                if !resp.metadata.is_empty() {
+                    let meta: Vec<String> = resp
+                        .metadata
+                        .iter()
+                        .take(6)
+                        .map(|(k, v)| format!("{k}={}", redactor.redact_header(k, v)))
+                        .collect();
+                    out.push_str(&format!("    resp_meta: {}\n", meta.join("; ")));
+                }
                 if let Some(body) = resp.payload.formatted_text() {
-                    let clipped = clip_chars(&redactor.redact_text(&body), 800);
-                    out.push_str(&format!("    resp_body({}): {clipped}\n", resp.payload.kind_label()));
+                    let clipped = clip_chars(&redactor.redact_text(&body), 1400);
+                    out.push_str(&format!(
+                        "    resp_body({}): {clipped}\n",
+                        resp.payload.kind_label()
+                    ));
                 }
             }
+        }
+        if self.protocol_txs.len() > max_txs {
+            out.push_str(&format!(
+                "  … (+{} more transactions; use get_flow_transactions to inspect all)\n",
+                self.protocol_txs.len() - max_txs
+            ));
         }
         out
     }

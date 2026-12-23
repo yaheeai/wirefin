@@ -31,6 +31,7 @@ wirefin-ai = { path = "../../crates/wirefin-ai" }
 wirefin-analyzer = { path = "../../crates/wirefin-analyzer" }
 wirefin-capture = { path = "../../crates/wirefin-capture" }
 wirefin-core = { path = "../../crates/wirefin-core" }
+wirefin-mcp = { path = "../../crates/wirefin-mcp" }
 wirefin-protocol = { path = "../../crates/wirefin-protocol" }
 
 [dev-dependencies]

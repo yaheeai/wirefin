@@ -26,11 +26,12 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use wirefin_ai::{
-    AiSettings, AiStreamChunk, ApiProtocol, CliAgentConfig, CliAgentKind, DefaultAiTarget,
-    EndpointSpec, ProviderConfig, ProviderPreset, SecretRedactor, build_flow_digest,
-    build_http_stream_request, default_settings_path, discover_installed_cli_agents,
-    is_cli_installed, load_settings, run_cli_agent_stream, run_http_request_stream,
-    save_settings, sync_installed_cli_agents,
+    AiSettings, AiStreamChunk, ApiProtocol, ChatTurn, CliAgentConfig, CliAgentKind,
+    DefaultAiTarget, EndpointSpec, ProviderConfig, ProviderPreset, SecretRedactor,
+    WirefinToolStreamFilter, build_flow_digest, build_forensic_tool_system_prompt,
+    build_http_stream_request_with_turns, default_settings_path, discover_installed_cli_agents,
+    extract_wirefin_tool_calls, is_cli_installed, load_settings, run_cli_agent_stream,
+    run_http_request_stream, save_settings, strip_wirefin_tool_calls, sync_installed_cli_agents,
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
 use wirefin_capture::{
@@ -42,7 +43,8 @@ use wirefin_core::{
     LayerLevel, LayerNode, LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder,
     StageId, TimeDisplayMode,
 };
-use wirefin_protocol::{DecodedPayload, TxSeverity};
+use wirefin_mcp::McpServer;
+use wirefin_protocol::{DecodedPayload, ReassembledStream, StreamSegment, TxSeverity};
 
 use crate::app_menus::{
     AppMenuState, CloseCapture, CloseOverlay, CycleTimeMode, ExportCurrentFlow,
@@ -1967,14 +1969,106 @@ impl WirefinApp {
         out
     }
 
-    /// Assembles the redacted context sent to AI strictly from user-selected attachments
-    /// (`self.ai_attachments`) and explicit `#<id>` mentions in `question`.
-    /// Never implicitly attaches flows by default.
-    fn build_ai_context_digest(&self, question: &str) -> String {
-        let mentioned = self.resolve_mentioned_attachments(question);
-        if self.ai_attachments.is_empty() && mentioned.is_empty() {
-            return String::new();
+    /// Builds a live, in-memory `McpServer` snapshot backed by `self.flows` and any decrypted
+    /// TLS/TLCP streams so the built-in AI assistant can execute all 12 read-only forensic tools.
+    fn build_ai_mcp_snapshot(&self, redaction_enabled: bool) -> McpServer {
+        let mut server = McpServer::new();
+        server.redactor = SecretRedactor::new(redaction_enabled);
+        server.load_flows(self.source_label.clone(), self.flows.clone());
+
+        if self.has_any_decryption_keys()
+            || self.embedded_keylog.is_some()
+            || !self.flow_sslkeylogs.is_empty()
+        {
+            // Prioritize explicitly attached flows & currently selected flow, capped at 64 flows
+            let mut candidate_ids: Vec<FlowId> = Vec::new();
+            for att in &self.ai_attachments {
+                let fid = match att {
+                    AiAttachment::Flow(id) | AiAttachment::Packet { flow_id: id, .. } => *id,
+                };
+                if !candidate_ids.contains(&fid) {
+                    candidate_ids.push(fid);
+                }
+            }
+            if let Some(sel) = self.selection.selected_flow
+                && !candidate_ids.contains(&sel)
+            {
+                candidate_ids.push(sel);
+            }
+            for flow in &self.flows {
+                if candidate_ids.len() >= 64 {
+                    break;
+                }
+                if (matches!(flow.app_proto, AppProto::Https | AppProto::Tls)
+                    || Self::flow_is_tlcp(flow))
+                    && !candidate_ids.contains(&flow.id)
+                {
+                    candidate_ids.push(flow.id);
+                }
+            }
+
+            for fid in candidate_ids {
+                let Some(flow) = self.flows.iter().find(|f| f.id == fid) else {
+                    continue;
+                };
+                let Some(dec) = self.decrypt_flow_effective(flow) else {
+                    continue;
+                };
+                if dec.decrypted_count == 0 {
+                    continue;
+                }
+                let mut outbound = ReassembledStream {
+                    direction: Some(Direction::Outbound),
+                    ..ReassembledStream::default()
+                };
+                let mut inbound = ReassembledStream {
+                    direction: Some(Direction::Inbound),
+                    ..ReassembledStream::default()
+                };
+                for st in &flow.stages {
+                    for pkt in &st.packets {
+                        let Some(plain) = dec.by_packet.get(&pkt.id) else {
+                            continue;
+                        };
+                        if plain.is_empty() {
+                            continue;
+                        }
+                        let target = if pkt.direction == Direction::Inbound {
+                            &mut inbound
+                        } else {
+                            &mut outbound
+                        };
+                        let start = target.bytes.len();
+                        target.bytes.extend_from_slice(plain);
+                        let end = target.bytes.len();
+                        target.segments.push(StreamSegment {
+                            packet_id: pkt.id,
+                            frame_no: pkt.frame_no,
+                            timestamp_ns: pkt.timestamp_ns,
+                            stream_start: start,
+                            stream_end: end,
+                            frame_offset: 0,
+                        });
+                    }
+                }
+                server.set_decrypted_stream(
+                    fid,
+                    outbound,
+                    inbound,
+                    Some(dec.cipher_name.to_string()),
+                );
+            }
         }
+
+        server
+    }
+
+    /// Assembles deep redacted context from user-selected attachments (`self.ai_attachments`)
+    /// and explicit `#<id>` mentions in `question`, plus a compact live-capture overview when
+    /// a capture is loaded (never implicitly attaching a specific flow chip to the input box).
+    fn build_ai_context_digest(&self, question: &str) -> (String, bool) {
+        let mentioned = self.resolve_mentioned_attachments(question);
+        let has_explicit = !self.ai_attachments.is_empty() || !mentioned.is_empty();
         let redactor = SecretRedactor::new(self.ai_settings.redaction_enabled);
         let mut parts: Vec<String> = Vec::new();
         let mut included_flows: BTreeSet<FlowId> = BTreeSet::new();
@@ -1987,6 +2081,51 @@ impl WirefinApp {
                         && let Some(flow) = self.flows.iter().find(|f| f.id == fid)
                     {
                         let mut flow_text = build_flow_digest(flow, &redactor);
+                        if let Some(dns_id) = find_correlated_dns_flow(&self.flows, flow)
+                            && let Some(dns_f) = self.flows.iter().find(|f| f.id == dns_id)
+                        {
+                            flow_text.push_str(&format!(
+                                "Correlated DNS: Flow #{} ({}, {:.1}ms)\n",
+                                dns_f.id.0,
+                                dns_f.service_name,
+                                dns_f.duration_ms()
+                            ));
+                        }
+                        let mut diag_lines = Vec::new();
+                        let flow_dur = flow.duration_ns();
+                        for st in &flow.stages {
+                            for pkt in &st.packets {
+                                for f in diagnose_packet(pkt, flow_dur) {
+                                    diag_lines.push(format!(
+                                        "  - Frame #{} [{}]: {} ({})",
+                                        pkt.frame_no,
+                                        if f.severity == ExpertSeverity::Error {
+                                            "ERROR"
+                                        } else {
+                                            "WARN"
+                                        },
+                                        f.title,
+                                        redactor.redact_text(&f.detail)
+                                    ));
+                                    if diag_lines.len() >= 10 {
+                                        break;
+                                    }
+                                }
+                                if diag_lines.len() >= 10 {
+                                    break;
+                                }
+                            }
+                            if diag_lines.len() >= 10 {
+                                break;
+                            }
+                        }
+                        if !diag_lines.is_empty() {
+                            flow_text.push_str("Key Diagnostics:\n");
+                            for l in diag_lines {
+                                flow_text.push_str(&l);
+                                flow_text.push('\n');
+                            }
+                        }
                         let deep = self
                             .current_flow_deep()
                             .filter(|_| self.selection.selected_flow == Some(fid))
@@ -1995,9 +2134,9 @@ impl WirefinApp {
                                 let dec = self.decrypt_flow_effective(flow);
                                 analyze_flow_deep(flow, dec.as_ref())
                             });
-                        let tx_digest = deep.ai_transactions_digest(&redactor, 6);
+                        let tx_digest = deep.ai_transactions_digest(&redactor, 12);
                         if !tx_digest.is_empty() {
-                            flow_text.push_str("\nDecoded HTTP / Payload Transactions:\n");
+                            flow_text.push_str("Decoded Protocol Transactions:\n");
                             flow_text.push_str(&tx_digest);
                         }
                         parts.push(flow_text);
@@ -2014,7 +2153,67 @@ impl WirefinApp {
             }
         }
 
-        parts.join("\n")
+        if !has_explicit && !self.flows.is_empty() {
+            let total_pkts: usize = self.flows.iter().map(|f| f.packet_count()).sum();
+            let mut proto_counts: HashMap<&'static str, usize> = HashMap::new();
+            let mut err_flows = Vec::new();
+            let mut slow_flows: Vec<(u64, &FlowChain)> = Vec::new();
+            for f in &self.flows {
+                *proto_counts.entry(f.app_proto.label()).or_insert(0) += 1;
+                if f.severity != Severity::Ok {
+                    err_flows.push(format!(
+                        "#{} [{}] {} ({:.1}ms, flag={})",
+                        f.id.0,
+                        f.app_proto.label(),
+                        redactor.redact_text(&f.title),
+                        f.duration_ms(),
+                        f.flag_text.as_deref().unwrap_or("WARN")
+                    ));
+                }
+                slow_flows.push((f.duration_ns(), f));
+            }
+            slow_flows.sort_by(|a, b| b.0.cmp(&a.0));
+            let mut proto_vec: Vec<(&str, usize)> = proto_counts.into_iter().collect();
+            proto_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            let proto_str = proto_vec
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut overview = format!(
+                "Loaded Capture Overview ({}): {} flows, {} packets | Protocols: {}\n",
+                self.source_label,
+                self.flows.len(),
+                total_pkts,
+                proto_str
+            );
+            if !err_flows.is_empty() {
+                overview.push_str(&format!(
+                    "Error/Warn Flows ({}): {}\n",
+                    err_flows.len(),
+                    err_flows.iter().take(6).cloned().collect::<Vec<_>>().join("; ")
+                ));
+            }
+            let top_slow: Vec<String> = slow_flows
+                .iter()
+                .take(5)
+                .map(|(_, f)| {
+                    format!(
+                        "#{} [{}] {} ({:.1}ms)",
+                        f.id.0,
+                        f.app_proto.label(),
+                        redactor.redact_text(&f.title),
+                        f.duration_ms()
+                    )
+                })
+                .collect();
+            if !top_slow.is_empty() {
+                overview.push_str(&format!("Slowest Flows: {}\n", top_slow.join("; ")));
+            }
+            parts.push(overview);
+        }
+
+        (parts.join("\n"), has_explicit)
     }
 
     fn submit_ai_prompt(
@@ -2030,14 +2229,20 @@ impl WirefinApp {
         if q.trim().is_empty() && !allow_empty_hint {
             return;
         }
-        let digest = self.build_ai_context_digest(&q);
-        self.send_ai_question(q, digest, cx);
+        let (digest, has_explicit) = self.build_ai_context_digest(&q);
+        self.send_ai_question(q, digest, has_explicit, cx);
         self.ai_prompt_input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
     }
 
-    fn send_ai_question(&mut self, question: String, digest_text: String, cx: &mut Context<Self>) {
+    fn send_ai_question(
+        &mut self,
+        question: String,
+        digest_text: String,
+        has_explicit_attachments: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.ai_in_flight {
             return;
         }
@@ -2056,6 +2261,30 @@ impl WirefinApp {
         let active_target = self.effective_ai_target();
         let is_cli_target = matches!(active_target, Some(DefaultAiTarget::Cli { .. }));
 
+        // Capture recent multi-turn conversation history before pushing the current prompt
+        let mut prior_turns: Vec<ChatTurn> = self
+            .ai_messages
+            .iter()
+            .filter_map(|m| match m.role {
+                AiChatRole::User => Some(ChatTurn {
+                    role: "user".to_string(),
+                    content: clip_string_chars(&m.text, 2_000),
+                }),
+                AiChatRole::Assistant if !m.text.trim().is_empty() => Some(ChatTurn {
+                    role: "assistant".to_string(),
+                    content: clip_string_chars(&m.text, 2_500),
+                }),
+                _ => None,
+            })
+            .collect();
+        if prior_turns.len() > 6 {
+            let drain_n = prior_turns.len() - 6;
+            prior_turns.drain(0..drain_n);
+        }
+
+        let has_capture = !self.flows.is_empty();
+        let mut mcp_server = self.build_ai_mcp_snapshot(self.ai_settings.redaction_enabled);
+
         self.ai_messages.push(AiChatMessage {
             role: AiChatRole::User,
             meta: if is_cli_target {
@@ -2069,16 +2298,12 @@ impl WirefinApp {
         });
         self.sync_active_ai_session();
 
-        let (system_prompt, user_prompt) = if digest_text.trim().is_empty() {
-            (
-                "你是 Wirefin 网络排障助手。当前未附加抓包会话摘要，请基于网络协议与排障经验直接、简洁地回答；使用清晰自然的段落与编号条目，不要堆砌多余的装饰性分隔线、空表格或无关占位模板。",
-                q.clone(),
-            )
+        let system_prompt =
+            build_forensic_tool_system_prompt(has_capture, has_explicit_attachments);
+        let user_prompt = if digest_text.trim().is_empty() {
+            q.clone()
         } else {
-            (
-                "你是 Wirefin 网络排障助手。请仅依据提供的脱敏会话摘要，用简洁自然、可直接执行的表达给出根因分析和排查步骤；使用清晰的段落与编号条目即可，不要输出多余的装饰性分隔线或模板占位符。",
-                format!("问题：{q}\n\n脱敏会话摘要：\n{digest_text}"),
-            )
+            format!("问题：{q}\n\n当前脱敏抓包上下文：\n{digest_text}")
         };
 
         let begin_stream =
@@ -2122,7 +2347,34 @@ impl WirefinApp {
                 };
                 let meta = format!("{} · {}", agent.display_name, agent.effective_model_label());
                 let (stream, cancel) = begin_stream(self, meta);
-                let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
+
+                // For single-shot external CLI agents, pre-inject deep expert findings + capture summary
+                let mut cli_extra = String::new();
+                if has_capture && !has_explicit_attachments {
+                    if let Ok(summary) = mcp_server.call_tool_direct("get_capture_summary", "{}") {
+                        cli_extra.push_str("\n[Capture Summary JSON]\n");
+                        cli_extra.push_str(&clip_string_chars(&summary, 3_000));
+                    }
+                    if let Ok(expert) = mcp_server.call_tool_direct(
+                        "get_expert_findings",
+                        "{\"severity\":\"all\",\"limit\":15}",
+                    ) {
+                        cli_extra.push_str("\n[Expert Findings JSON]\n");
+                        cli_extra.push_str(&clip_string_chars(&expert, 4_000));
+                    }
+                }
+                let mut history_block = String::new();
+                for turn in prior_turns.iter().rev().take(4).rev() {
+                    let who = if turn.role == "user" { "用户" } else { "助手" };
+                    history_block.push_str(&format!("[{who}]: {}\n", turn.content));
+                }
+                let cli_sys = "你是 Wirefin 网络与协议深度排障助手。请基于提供的脱敏抓包上下文、解码事务与专家异常，给出精准到会话号、帧号、URL/SQL/错误码与耗时的根因分析与排查建议；语言清晰自然，不要堆砌多余装饰线。";
+                let full_prompt = if history_block.is_empty() {
+                    format!("{cli_sys}\n\n{user_prompt}{cli_extra}")
+                } else {
+                    format!("{cli_sys}\n\n历史对话：\n{history_block}\n{user_prompt}{cli_extra}")
+                };
+
                 std::thread::spawn(move || {
                     let res = run_cli_agent_stream(&agent, &full_prompt, &cancel, |chunk| {
                         if let Ok(mut st) = stream.lock() {
@@ -2179,33 +2431,194 @@ impl WirefinApp {
                 };
                 let meta = format!("{} · {model}", provider.display_name);
                 let protocol = provider.protocol;
-                let req = build_http_stream_request(&provider, &model, system_prompt, &user_prompt);
                 let (stream, cancel) = begin_stream(self, meta);
+
+                let mut turns = prior_turns;
+                turns.push(ChatTurn {
+                    role: "user".to_string(),
+                    content: user_prompt,
+                });
+
                 std::thread::spawn(move || {
-                    let res = run_http_request_stream(protocol, &req, &cancel, |chunk| {
-                        if let Ok(mut st) = stream.lock() {
-                            match chunk {
-                                AiStreamChunk::Thinking(t) => {
-                                    let started =
-                                        *st.thinking_started_at.get_or_insert_with(Instant::now);
-                                    st.thinking.push_str(&t);
-                                    st.thinking_ms = Some(started.elapsed().as_millis() as u64);
-                                }
-                                AiStreamChunk::Content(c) => {
-                                    if let Some(started) = st.thinking_started_at.take() {
-                                        st.thinking_ms = Some(started.elapsed().as_millis() as u64);
+                    const MAX_TOOL_ROUNDS: usize = 4;
+                    let mut final_err: Option<String> = None;
+
+                    for round in 0..=MAX_TOOL_ROUNDS {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let req = build_http_stream_request_with_turns(
+                            &provider,
+                            &model,
+                            &system_prompt,
+                            &turns,
+                        );
+                        let mut tool_filter = WirefinToolStreamFilter::new();
+                        let mut round_raw = String::new();
+                        let mut suppressed_for_tools = false;
+
+                        let res = run_http_request_stream(protocol, &req, &cancel, |chunk| {
+                            if let Ok(mut st) = stream.lock() {
+                                match chunk {
+                                    AiStreamChunk::Thinking(t) => {
+                                        let started = *st
+                                            .thinking_started_at
+                                            .get_or_insert_with(Instant::now);
+                                        st.thinking.push_str(&t);
+                                        st.thinking_ms =
+                                            Some(started.elapsed().as_millis() as u64);
                                     }
-                                    st.content.push_str(&c);
+                                    AiStreamChunk::Content(c) => {
+                                        round_raw.push_str(&c);
+                                        let visible = tool_filter.push(&c);
+                                        if tool_filter.saw_tool_call() {
+                                            if !suppressed_for_tools {
+                                                suppressed_for_tools = true;
+                                                let preamble = std::mem::take(&mut st.content);
+                                                let trimmed = preamble.trim();
+                                                if !trimmed.is_empty() {
+                                                    let started = *st
+                                                        .thinking_started_at
+                                                        .get_or_insert_with(Instant::now);
+                                                    if !st.thinking.is_empty()
+                                                        && !st.thinking.ends_with('\n')
+                                                    {
+                                                        st.thinking.push('\n');
+                                                    }
+                                                    st.thinking.push_str(trimmed);
+                                                    st.thinking.push('\n');
+                                                    st.thinking_ms = Some(
+                                                        started.elapsed().as_millis() as u64,
+                                                    );
+                                                }
+                                            }
+                                        } else if !visible.is_empty() {
+                                            if let Some(started) = st.thinking_started_at.take() {
+                                                st.thinking_ms =
+                                                    Some(started.elapsed().as_millis() as u64);
+                                            }
+                                            st.content.push_str(&visible);
+                                        }
+                                    }
                                 }
+                                st.dirty = true;
                             }
+                        });
+
+                        let trailing = tool_filter.finish();
+                        if !trailing.is_empty()
+                            && !suppressed_for_tools
+                            && !tool_filter.saw_tool_call()
+                            && let Ok(mut st) = stream.lock()
+                        {
+                            st.content.push_str(&trailing);
                             st.dirty = true;
                         }
-                    });
+
+                        if let Err(err) = res {
+                            final_err = Some(err);
+                            break;
+                        }
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        let calls = if has_capture {
+                            extract_wirefin_tool_calls(&round_raw)
+                        } else {
+                            Vec::new()
+                        };
+
+                        if calls.is_empty() || round == MAX_TOOL_ROUNDS {
+                            if (suppressed_for_tools || tool_filter.saw_tool_call())
+                                && let Ok(mut st) = stream.lock()
+                            {
+                                let cleaned = strip_wirefin_tool_calls(&round_raw);
+                                if !cleaned.is_empty() {
+                                    st.content = cleaned;
+                                    st.dirty = true;
+                                }
+                            }
+                            break;
+                        }
+
+                        // Execute local read-only Wirefin forensic tools & stream progress into Thinking
+                        let mut results_block = if round + 1 == MAX_TOOL_ROUNDS {
+                            String::from(
+                                "以下是 Wirefin 本地取证工具返回的真实抓包数据。已达到最后一轮取证，请直接基于以上全部证据输出完整、清晰的最终分析结论，不要再输出 <wirefin_tool> 标签：\n",
+                            )
+                        } else {
+                            String::from(
+                                "以下是 Wirefin 本地取证工具返回的真实抓包数据，请基于这些证据继续分析或直接给出最终根因结论（无需再次调用工具时直接输出最终分析）：\n",
+                            )
+                        };
+                        for call in &calls {
+                            if let Ok(mut st) = stream.lock() {
+                                let started = *st
+                                    .thinking_started_at
+                                    .get_or_insert_with(Instant::now);
+                                if !st.thinking.is_empty() && !st.thinking.ends_with('\n') {
+                                    st.thinking.push('\n');
+                                }
+                                st.thinking.push_str(&format!(
+                                    "[取证下钻 #{}] 调用 {}({})",
+                                    round + 1,
+                                    call.name,
+                                    clip_string_chars(&call.arguments_json, 140)
+                                ));
+                                st.thinking_ms = Some(started.elapsed().as_millis() as u64);
+                                st.dirty = true;
+                            }
+
+                            let tool_out =
+                                mcp_server.call_tool_direct(&call.name, &call.arguments_json);
+                            match tool_out {
+                                Ok(text) => {
+                                    let clipped = clip_string_chars(&text, 7_500);
+                                    results_block.push_str(&format!(
+                                        "\n<wirefin_tool_result name=\"{}\">\n{}\n</wirefin_tool_result>\n",
+                                        call.name, clipped
+                                    ));
+                                    if let Ok(mut st) = stream.lock() {
+                                        st.thinking.push_str(&format!(
+                                            " → 获取 {} 字符\n",
+                                            text.chars().count()
+                                        ));
+                                        st.dirty = true;
+                                    }
+                                }
+                                Err(err) => {
+                                    results_block.push_str(&format!(
+                                        "\n<wirefin_tool_result name=\"{}\" error=\"true\">{}</wirefin_tool_result>\n",
+                                        call.name, err
+                                    ));
+                                    if let Ok(mut st) = stream.lock() {
+                                        st.thinking.push_str(&format!(" → 失败: {err}\n"));
+                                        st.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        turns.push(ChatTurn {
+                            role: "assistant".to_string(),
+                            content: round_raw,
+                        });
+                        turns.push(ChatTurn {
+                            role: "user".to_string(),
+                            content: results_block,
+                        });
+                        if let Ok(mut st) = stream.lock() {
+                            st.content.clear();
+                            st.dirty = true;
+                        }
+                    }
+
                     if let Ok(mut st) = stream.lock() {
                         if let Some(started) = st.thinking_started_at.take() {
                             st.thinking_ms = Some(started.elapsed().as_millis() as u64);
                         }
-                        if let Err(err) = res {
+                        if let Some(err) = final_err {
                             st.error = Some(err);
                         }
                         st.done = true;
@@ -4803,20 +5216,26 @@ impl WirefinApp {
                             .text_size(tokens::FONT_COMPACT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.fg)
-                            .child(crate::i18n::tr("已暴露工具（6）")),
+                            .child(crate::i18n::tr("已暴露工具（12）")),
                     )
                     .child(
                         v_flex()
-                            .gap(px(6.))
+                            .gap(px(5.))
                             .font_family(mono)
                             .text_size(tokens::FONT_COMPACT)
                             .text_color(pal.muted)
-                            .child(crate::i18n::tr("• open_capture      打开并分析 .pcap / .pcapng"))
-                            .child(crate::i18n::tr("• list_flows        列出并筛选会话链"))
-                            .child(crate::i18n::tr("• get_flow_timeline 获取脱敏阶段时序与断口"))
-                            .child(crate::i18n::tr("• get_packet_layers 获取 L7→L1 分层解析与字节偏移"))
-                            .child(crate::i18n::tr("• get_packet_hex    获取 16 字节对齐 Hex+ASCII"))
-                            .child(crate::i18n::tr("• compare_flows     对比两条会话协议/延迟/异常")),
+                            .child(crate::i18n::tr("• open_capture          打开并分析 .pcap / .pcapng（含 DSB 密钥）"))
+                            .child(crate::i18n::tr("• get_capture_summary   全局抓包总览、协议分布与最慢/异常流"))
+                            .child(crate::i18n::tr("• list_flows            按协议/异常/关键词筛选与排序会话链"))
+                            .child(crate::i18n::tr("• get_flow_timeline     获取阶段时序、延迟热点、断口与 DNS 关联"))
+                            .child(crate::i18n::tr("• get_flow_transactions 提取 9 大协议解码事务（JSON/SQL/Protobuf/报错）"))
+                            .child(crate::i18n::tr("• search_payloads       全抓包深度搜索 URL/SQL/Redis/Kafka/ORA/JSON"))
+                            .child(crate::i18n::tr("• get_expert_findings   全量网络与 L7 协议异常诊断排行"))
+                            .child(crate::i18n::tr("• get_packet_layers     获取 L7→L1 分层字段与解码载荷"))
+                            .child(crate::i18n::tr("• get_packet_hex        获取原始帧或重组流 Hex+ASCII"))
+                            .child(crate::i18n::tr("• follow_stream         导出重组流（json / text / hex）"))
+                            .child(crate::i18n::tr("• get_dns_correlations  查询前置 DNS 解析或下游关联流"))
+                            .child(crate::i18n::tr("• compare_flows         对比两条会话延迟、重传与事务差异")),
                     ),
             )
     }
@@ -9520,7 +9939,7 @@ impl WirefinApp {
         let has_context_chips = !self.ai_attachments.is_empty() || !live_mentions.is_empty();
 
         let digest_preview = if self.ai_digest_expanded {
-            let d = self.build_ai_context_digest(&current_prompt);
+            let (d, _) = self.build_ai_context_digest(&current_prompt);
             if d.is_empty() {
                 self.t("ai.digest.empty").to_string()
             } else {
@@ -9576,7 +9995,7 @@ impl WirefinApp {
                 .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let typed = this.ai_prompt_input.read(cx).value().to_string();
-                    let digest = this.build_ai_context_digest(&typed);
+                    let (digest, has_explicit) = this.build_ai_context_digest(&typed);
                     if digest.is_empty() {
                         this.ai_messages.push(AiChatMessage {
                             role: AiChatRole::Assistant,
@@ -9598,7 +10017,7 @@ impl WirefinApp {
                         });
                         format!("{} {}", typed.trim(), prompt_text)
                     };
-                    this.send_ai_question(q, digest, cx);
+                    this.send_ai_question(q, digest, has_explicit, cx);
                 }))
                 .child(wf_icon_colored(icon, tokens::ICON_SM, pal.violet))
                 .child(

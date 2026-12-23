@@ -18,6 +18,15 @@ pub enum AiStreamChunk {
     Content(String),
 }
 
+/// Single conversational turn in a multi-turn LLM request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn {
+    /// Role of the message author (`"user"` or `"assistant"`).
+    pub role: String,
+    /// Message text content.
+    pub content: String,
+}
+
 /// Prepared HTTP request specification for a direct LLM API call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpChatRequest {
@@ -46,7 +55,11 @@ pub fn build_http_request(
     system_prompt: &str,
     user_prompt: &str,
 ) -> HttpChatRequest {
-    build_http_request_inner(provider, model, system_prompt, user_prompt, false)
+    let turns = [ChatTurn {
+        role: "user".to_string(),
+        content: user_prompt.to_string(),
+    }];
+    build_http_request_with_turns_inner(provider, model, system_prompt, &turns, false)
 }
 
 /// Builds a streaming (SSE) protocol-specific HTTP JSON request across all 4 supported protocols.
@@ -56,14 +69,54 @@ pub fn build_http_stream_request(
     system_prompt: &str,
     user_prompt: &str,
 ) -> HttpChatRequest {
-    build_http_request_inner(provider, model, system_prompt, user_prompt, true)
+    let turns = [ChatTurn {
+        role: "user".to_string(),
+        content: user_prompt.to_string(),
+    }];
+    build_http_request_with_turns_inner(provider, model, system_prompt, &turns, true)
 }
 
-fn build_http_request_inner(
+/// Builds a streaming (SSE) multi-turn protocol-specific HTTP JSON request across all 4 supported
+/// protocols (`OpenAiChatCompletions`, `OpenAiResponses`, `AnthropicMessages`, and
+/// `GeminiGenerateContent`).
+pub fn build_http_stream_request_with_turns(
     provider: &ProviderConfig,
     model: &str,
     system_prompt: &str,
-    user_prompt: &str,
+    turns: &[ChatTurn],
+) -> HttpChatRequest {
+    build_http_request_with_turns_inner(provider, model, system_prompt, turns, true)
+}
+
+fn normalize_chat_turns(turns: &[ChatTurn], merge_consecutive: bool) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for turn in turns {
+        let role = if matches!(turn.role.trim().to_ascii_lowercase().as_str(), "assistant" | "model")
+        {
+            "assistant"
+        } else {
+            "user"
+        };
+        if merge_consecutive
+            && let Some((last_role, last_content)) = out.last_mut()
+            && last_role == role
+        {
+            if !last_content.is_empty() && !turn.content.is_empty() {
+                last_content.push_str("\n\n");
+            }
+            last_content.push_str(&turn.content);
+            continue;
+        }
+        out.push((role.to_string(), turn.content.clone()));
+    }
+    out
+}
+
+fn build_http_request_with_turns_inner(
+    provider: &ProviderConfig,
+    model: &str,
+    system_prompt: &str,
+    turns: &[ChatTurn],
     stream: bool,
 ) -> HttpChatRequest {
     let (resolved_key, missing_api_key_env) = provider.resolve_api_key();
@@ -90,22 +143,51 @@ fn build_http_request_inner(
             if let Some(ref key) = resolved_key {
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")));
             }
+            let normalized = normalize_chat_turns(turns, false);
+            let mut msgs = Vec::with_capacity(normalized.len() + 1);
+            msgs.push(format!(
+                "{{\"role\":\"system\",\"content\":{}}}",
+                json_escape(system_prompt)
+            ));
+            for (role, content) in normalized {
+                msgs.push(format!(
+                    "{{\"role\":{},\"content\":{}}}",
+                    json_escape(&role),
+                    json_escape(&content)
+                ));
+            }
             format!(
-                "{{\"model\":{}{stream_field},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
+                "{{\"model\":{}{stream_field},\"messages\":[{}]}}",
                 json_escape(model),
-                json_escape(system_prompt),
-                json_escape(user_prompt),
+                msgs.join(","),
             )
         }
         ApiProtocol::OpenAiResponses => {
             if let Some(ref key) = resolved_key {
                 headers.push(("Authorization".to_string(), format!("Bearer {key}")));
             }
+            let is_single_user =
+                turns.len() == 1 && turns[0].role.trim().eq_ignore_ascii_case("user");
+            let input_json = if is_single_user {
+                json_escape(&turns[0].content)
+            } else {
+                let normalized = normalize_chat_turns(turns, false);
+                let items: Vec<String> = normalized
+                    .into_iter()
+                    .map(|(role, content)| {
+                        format!(
+                            "{{\"role\":{},\"content\":{}}}",
+                            json_escape(&role),
+                            json_escape(&content)
+                        )
+                    })
+                    .collect();
+                format!("[{}]", items.join(","))
+            };
             format!(
-                "{{\"model\":{}{stream_field},\"instructions\":{},\"input\":{}}}",
+                "{{\"model\":{}{stream_field},\"instructions\":{},\"input\":{input_json}}}",
                 json_escape(model),
                 json_escape(system_prompt),
-                json_escape(user_prompt),
             )
         }
         ApiProtocol::AnthropicMessages => {
@@ -114,21 +196,43 @@ fn build_http_request_inner(
                 headers.push(("x-api-key".to_string(), key.clone()));
             }
             let max_tokens = if stream { 4096 } else { 1024 };
+            let normalized = normalize_chat_turns(turns, true);
+            let msgs: Vec<String> = normalized
+                .into_iter()
+                .map(|(role, content)| {
+                    format!(
+                        "{{\"role\":{},\"content\":{}}}",
+                        json_escape(&role),
+                        json_escape(&content)
+                    )
+                })
+                .collect();
             format!(
-                "{{\"model\":{},\"max_tokens\":{max_tokens}{stream_field},\"system\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}]}}",
+                "{{\"model\":{},\"max_tokens\":{max_tokens}{stream_field},\"system\":{},\"messages\":[{}]}}",
                 json_escape(model),
                 json_escape(system_prompt),
-                json_escape(user_prompt),
+                msgs.join(","),
             )
         }
         ApiProtocol::GeminiGenerateContent => {
             if let Some(ref key) = resolved_key {
                 headers.push(("x-goog-api-key".to_string(), key.clone()));
             }
+            let normalized = normalize_chat_turns(turns, true);
+            let contents: Vec<String> = normalized
+                .into_iter()
+                .map(|(role, content)| {
+                    let gemini_role = if role == "assistant" { "model" } else { "user" };
+                    format!(
+                        "{{\"role\":\"{gemini_role}\",\"parts\":[{{\"text\":{}}}]}}",
+                        json_escape(&content)
+                    )
+                })
+                .collect();
             format!(
-                "{{\"systemInstruction\":{{\"parts\":[{{\"text\":{}}}]}},\"contents\":[{{\"role\":\"user\",\"parts\":[{{\"text\":{}}}]}}]}}",
+                "{{\"systemInstruction\":{{\"parts\":[{{\"text\":{}}}]}},\"contents\":[{}]}}",
                 json_escape(system_prompt),
-                json_escape(user_prompt),
+                contents.join(","),
             )
         }
     };
@@ -1586,5 +1690,78 @@ mod tests {
             .collect();
         assert_eq!(thinking, "分析中...");
         assert_eq!(content, "最终结论");
+    }
+
+    #[test]
+    fn builds_multi_turn_stream_requests_across_all_protocols() {
+        let turns = vec![
+            ChatTurn {
+                role: "user".to_string(),
+                content: "First question".to_string(),
+            },
+            ChatTurn {
+                role: "user".to_string(),
+                content: "Follow-up detail".to_string(),
+            },
+            ChatTurn {
+                role: "assistant".to_string(),
+                content: "Tool call".to_string(),
+            },
+            ChatTurn {
+                role: "user".to_string(),
+                content: "Tool result".to_string(),
+            },
+        ];
+
+        // 1. OpenAI Chat Completions preserves all turns + system message.
+        let mut p =
+            ProviderConfig::from_preset("oa", ProviderPreset::OpenAi, vec!["gpt-5".to_string()]);
+        p.api_key_env = None;
+        let chat = build_http_stream_request_with_turns(&p, "gpt-5", "sys", &turns);
+        assert_eq!(
+            chat.body_json,
+            r#"{"model":"gpt-5","stream":true,"messages":[{"role":"system","content":"sys"},{"role":"user","content":"First question"},{"role":"user","content":"Follow-up detail"},{"role":"assistant","content":"Tool call"},{"role":"user","content":"Tool result"}]}"#
+        );
+
+        // 2. OpenAI Responses uses string input for single user turn and array for multi-turn.
+        p.set_protocol(ApiProtocol::OpenAiResponses);
+        let resp_single = build_http_stream_request_with_turns(&p, "gpt-5", "sys", &turns[..1]);
+        assert_eq!(
+            resp_single.body_json,
+            r#"{"model":"gpt-5","stream":true,"instructions":"sys","input":"First question"}"#
+        );
+        let resp_multi = build_http_stream_request_with_turns(&p, "gpt-5", "sys", &turns);
+        assert_eq!(
+            resp_multi.body_json,
+            r#"{"model":"gpt-5","stream":true,"instructions":"sys","input":[{"role":"user","content":"First question"},{"role":"user","content":"Follow-up detail"},{"role":"assistant","content":"Tool call"},{"role":"user","content":"Tool result"}]}"#
+        );
+
+        // 3. Anthropic Messages merges consecutive same-role turns with \n\n.
+        let mut ant = ProviderConfig::from_preset(
+            "ant",
+            ProviderPreset::Anthropic,
+            vec!["claude-sonnet-4".to_string()],
+        );
+        ant.api_key_env = None;
+        let ant_req =
+            build_http_stream_request_with_turns(&ant, "claude-sonnet-4", "sys", &turns);
+        assert_eq!(
+            ant_req.body_json,
+            r#"{"model":"claude-sonnet-4","max_tokens":4096,"stream":true,"system":"sys","messages":[{"role":"user","content":"First question\n\nFollow-up detail"},{"role":"assistant","content":"Tool call"},{"role":"user","content":"Tool result"}]}"#
+        );
+
+        // 4. Gemini GenerateContent maps assistant -> model and merges consecutive same-role turns.
+        let mut gem = ProviderConfig::from_preset(
+            "gem",
+            ProviderPreset::GoogleGemini,
+            vec!["gemini-2.5-pro".to_string()],
+        );
+        gem.api_key_env = None;
+        let gem_req =
+            build_http_stream_request_with_turns(&gem, "gemini-2.5-pro", "sys", &turns);
+        assert_eq!(
+            gem_req.body_json,
+            r#"{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"First question\n\nFollow-up detail"}]},{"role":"model","parts":[{"text":"Tool call"}]},{"role":"user","parts":[{"text":"Tool result"}]}]}"#
+        );
     }
 }

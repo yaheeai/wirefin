@@ -1,24 +1,57 @@
-//! Headless MCP stdio server exposing Wirefin packet/flow analysis tools.
+//! Headless MCP stdio server exposing 12 deep Wirefin packet/flow forensic tools.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::net::IpAddr;
 
+use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
-use wirefin_analyzer::{analyze_packets, read_capture};
-use wirefin_core::{DecodedPacket, FlowChain, FlowId, PacketId, RawPacket};
+use wirefin_analyzer::{analyze_packets, read_capture_with_secrets};
+use wirefin_core::{
+    AppProto, DecodedPacket, Direction, FlowChain, FlowId, LayerLevel, PacketId, RawPacket,
+    Severity,
+};
+use wirefin_protocol::{
+    DecodedPayload, ProtocolMessageSide, ProtocolTransaction, ReassembledStream,
+    StreamDissectOutput, TxSeverity, dissect_protocol_streams, reassemble_tcp_flow,
+    truncate_preview,
+};
 
 use crate::json::{JsonValue, json_quote, parse_json};
 
-/// Canonical MCP tool names exposed by `wirefin mcp --stdio`.
-pub const TOOL_NAMES: [&str; 6] = [
+/// Canonical MCP tool names exposed by `wirefin mcp --stdio`, CLI, and Desktop AI assistant.
+pub const TOOL_NAMES: [&str; 12] = [
     "open_capture",
+    "get_capture_summary",
     "list_flows",
     "get_flow_timeline",
+    "get_flow_transactions",
+    "search_payloads",
+    "get_expert_findings",
     "get_packet_layers",
     "get_packet_hex",
+    "follow_stream",
+    "get_dns_correlations",
     "compare_flows",
 ];
+
+/// Default/max bounds for tool outputs to keep MCP & LLM contexts bounded.
+const DEFAULT_FLOW_LIMIT: usize = 50;
+const MAX_FLOW_LIMIT: usize = 200;
+const DEFAULT_TIMELINE_PACKETS: usize = 120;
+const DEFAULT_TX_LIMIT: usize = 20;
+const MAX_TX_LIMIT: usize = 100;
+const DEFAULT_SEARCH_LIMIT: usize = 20;
+const MAX_SEARCH_LIMIT: usize = 50;
+const DEFAULT_FINDINGS_LIMIT: usize = 40;
+const MAX_FINDINGS_LIMIT: usize = 100;
+const DEFAULT_HEX_BYTES: usize = 2048;
+const MAX_HEX_BYTES: usize = 8192;
+const DEFAULT_STREAM_CHARS: usize = 16000;
+const MAX_STREAM_CHARS: usize = 32000;
+const MAX_PAYLOAD_SIDE_CHARS: usize = 4000;
 
 /// Stateful headless MCP server operating over an in-memory analyzed capture.
 #[derive(Debug, Default)]
@@ -26,6 +59,9 @@ pub struct McpServer {
     pub source_label: Option<String>,
     pub flows: Vec<FlowChain>,
     pub redactor: SecretRedactor,
+    /// Optional pre-decrypted outbound/inbound plaintext streams + cipher name injected by Desktop GUI.
+    pub decrypted_streams:
+        HashMap<FlowId, (ReassembledStream, ReassembledStream, Option<String>)>,
 }
 
 impl McpServer {
@@ -37,6 +73,48 @@ impl McpServer {
     pub fn load_packets(&mut self, label: impl Into<String>, packets: &[RawPacket]) {
         self.source_label = Some(label.into());
         self.flows = analyze_packets(packets);
+        self.decrypted_streams.clear();
+    }
+
+    /// Directly loads already-analyzed flows without reparsing raw packets.
+    pub fn load_flows(&mut self, label: impl Into<String>, flows: Vec<FlowChain>) {
+        self.source_label = Some(label.into());
+        self.flows = flows;
+        self.decrypted_streams.clear();
+    }
+
+    /// Injects pre-decrypted TLS/TLCP bidirectional plaintext streams for a flow.
+    pub fn set_decrypted_stream(
+        &mut self,
+        flow_id: FlowId,
+        outbound: ReassembledStream,
+        inbound: ReassembledStream,
+        cipher: Option<String>,
+    ) {
+        self.decrypted_streams
+            .insert(flow_id, (outbound, inbound, cipher));
+    }
+
+    /// Parses `args_json` (empty/whitespace treated as `{}`) and dispatches directly to a tool.
+    pub fn call_tool_direct(&mut self, name: &str, args_json: &str) -> Result<String, String> {
+        let trimmed = args_json.trim();
+        let parsed = if trimmed.is_empty() {
+            parse_json("{}")?
+        } else {
+            parse_json(trimmed)?
+        };
+        self.dispatch_tool(name, Some(&parsed))
+    }
+
+    /// Performs deep L7 protocol stream dissection for a flow (using decrypted streams if available).
+    pub fn deep_dissect_flow(&self, flow: &FlowChain) -> StreamDissectOutput {
+        if let Some((out, inp, _cipher)) = self.decrypted_streams.get(&flow.id) {
+            let alpn_h2 = flow_hints_h2(flow);
+            dissect_protocol_streams(out, inp, "https", alpn_h2)
+        } else {
+            let tcp = reassemble_tcp_flow(flow);
+            dissect_protocol_streams(&tcp.outbound, &tcp.inbound, "http", false)
+        }
     }
 
     /// Runs the blocking line-delimited JSON-RPC 2.0 loop on `input` / `output`.
@@ -99,17 +177,7 @@ impl McpServer {
         };
         let args = params.and_then(|p| p.get("arguments"));
 
-        let result = match name {
-            "open_capture" => self.tool_open_capture(args),
-            "list_flows" => self.tool_list_flows(args),
-            "get_flow_timeline" => self.tool_get_flow_timeline(args),
-            "get_packet_layers" => self.tool_get_packet_layers(args),
-            "get_packet_hex" => self.tool_get_packet_hex(args),
-            "compare_flows" => self.tool_compare_flows(args),
-            other => Err(format!("unknown tool: {other}")),
-        };
-
-        match result {
+        match self.dispatch_tool(name, args) {
             Ok(text) => format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"isError\":false}}}}",
                 json_quote(&text)
@@ -121,97 +189,699 @@ impl McpServer {
         }
     }
 
+    fn dispatch_tool(&mut self, name: &str, args: Option<&JsonValue>) -> Result<String, String> {
+        match name {
+            "open_capture" => self.tool_open_capture(args),
+            "get_capture_summary" => self.tool_get_capture_summary(),
+            "list_flows" => self.tool_list_flows(args),
+            "get_flow_timeline" => self.tool_get_flow_timeline(args),
+            "get_flow_transactions" => self.tool_get_flow_transactions(args),
+            "search_payloads" => self.tool_search_payloads(args),
+            "get_expert_findings" => self.tool_get_expert_findings(args),
+            "get_packet_layers" => self.tool_get_packet_layers(args),
+            "get_packet_hex" => self.tool_get_packet_hex(args),
+            "follow_stream" => self.tool_follow_stream(args),
+            "get_dns_correlations" => self.tool_get_dns_correlations(args),
+            "compare_flows" => self.tool_compare_flows(args),
+            other => Err(format!("unknown tool: {other}")),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 1: open_capture
+    // -------------------------------------------------------------------------
     fn tool_open_capture(&mut self, args: Option<&JsonValue>) -> Result<String, String> {
         let path = args
             .and_then(|a| a.get("path"))
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "missing required argument: path".to_string())?;
         let bytes = fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-        let packets =
-            read_capture(&bytes).map_err(|e| format!("failed to parse capture '{path}': {e}"))?;
-        self.load_packets(path.to_string(), &packets);
-        Ok(format!(
-            "Loaded {path}: {} packets reconstructed into {} flows.",
-            packets.len(),
+        let data = read_capture_with_secrets(&bytes)
+            .map_err(|e| format!("failed to parse capture '{path}': {e}"))?;
+        let packet_count = data.packets.len();
+        let secret_count = data.tls_keylog_secrets.len();
+        self.load_packets(path.to_string(), &data.packets);
+
+        let mut proto_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut error_count = 0usize;
+        for flow in &self.flows {
+            *proto_counts.entry(flow.app_proto.label()).or_insert(0) += 1;
+            if flow.severity == Severity::Error {
+                error_count += 1;
+            }
+        }
+        let breakdown = if proto_counts.is_empty() {
+            "none".to_string()
+        } else {
+            proto_counts
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+
+        let mut msg = format!(
+            "Loaded {path}: {packet_count} packets reconstructed into {} flows (protocols: {breakdown}; errors: {error_count}).",
             self.flows.len()
-        ))
+        );
+        if secret_count > 0 {
+            let _ = write!(
+                msg,
+                " Extracted {secret_count} embedded TLS keylog secret(s) from PCAPNG DSB."
+            );
+        }
+        Ok(self.redactor.redact_text(&msg))
     }
 
+    // -------------------------------------------------------------------------
+    // Tool 2: get_capture_summary
+    // -------------------------------------------------------------------------
+    fn tool_get_capture_summary(&self) -> Result<String, String> {
+        let mut proto_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut total_packets = 0usize;
+        let mut error_flows = 0usize;
+        let mut warn_flows = 0usize;
+
+        for flow in &self.flows {
+            total_packets += flow.packet_count();
+            *proto_counts
+                .entry(flow.app_proto.label().to_string())
+                .or_insert(0) += 1;
+            match flow.severity {
+                Severity::Error => error_flows += 1,
+                Severity::Warn => warn_flows += 1,
+                Severity::Ok => {}
+            }
+        }
+
+        let mut by_dur: Vec<&FlowChain> = self.flows.iter().collect();
+        by_dur.sort_by(|a, b| {
+            b.duration_ms()
+                .partial_cmp(&a.duration_ms())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let top_slowest_flows: Vec<Value> = by_dur
+            .into_iter()
+            .take(5)
+            .map(|f| {
+                json!({
+                    "id": f.id.0,
+                    "proto": f.app_proto.label(),
+                    "service": self.redactor.redact_text(&f.service_name),
+                    "title": self.redactor.redact_text(&f.title),
+                    "duration_ms": round_ms(f.duration_ms()),
+                    "packets": f.packet_count(),
+                })
+            })
+            .collect();
+
+        let error_flow_list: Vec<Value> = self
+            .flows
+            .iter()
+            .filter(|f| {
+                matches!(f.severity, Severity::Error | Severity::Warn) || f.flag_text.is_some()
+            })
+            .take(15)
+            .map(|f| {
+                json!({
+                    "id": f.id.0,
+                    "proto": f.app_proto.label(),
+                    "severity": severity_label(f.severity),
+                    "service": self.redactor.redact_text(&f.service_name),
+                    "title": self.redactor.redact_text(&f.title),
+                    "flag": f.flag_text.as_deref().map(|s| self.redactor.redact_text(s)),
+                    "duration_ms": round_ms(f.duration_ms()),
+                })
+            })
+            .collect();
+
+        let summary = json!({
+            "source": self.source_label.as_deref().unwrap_or("none"),
+            "total_flows": self.flows.len(),
+            "total_packets": total_packets,
+            "error_flows": error_flows,
+            "warn_flows": warn_flows,
+            "protocol_counts": proto_counts,
+            "top_slowest_flows": top_slowest_flows,
+            "error_flow_list": error_flow_list,
+        });
+        serde_json::to_string_pretty(&summary).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 3: list_flows
+    // -------------------------------------------------------------------------
     fn tool_list_flows(&self, args: Option<&JsonValue>) -> Result<String, String> {
         let only_errors = args
             .and_then(|a| a.get("only_errors"))
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
+        let protocol_filter = args
+            .and_then(|a| a.get("protocol"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let filter = args
             .and_then(|a| a.get("query"))
             .and_then(JsonValue::as_str)
             .unwrap_or("")
+            .trim()
             .to_ascii_lowercase();
+        let sort_by = args
+            .and_then(|a| a.get("sort_by"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("time")
+            .to_ascii_lowercase();
+        let limit = parse_bounded_limit(args, "limit", DEFAULT_FLOW_LIMIT, MAX_FLOW_LIMIT);
 
+        let mut matched: Vec<&FlowChain> = self
+            .flows
+            .iter()
+            .filter(|flow| {
+                if only_errors && flow.severity != Severity::Error {
+                    return false;
+                }
+                if let Some(ref proto) = protocol_filter
+                    && !flow_matches_protocol(flow, proto)
+                {
+                    return false;
+                }
+                if !filter.is_empty() {
+                    let proc_name = flow
+                        .process
+                        .as_ref()
+                        .map(|p| p.name.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let server_ip = flow.key.server.ip.to_string().to_ascii_lowercase();
+                    let client_ip = flow.key.client.ip.to_string().to_ascii_lowercase();
+                    let hit = flow.service_name.to_ascii_lowercase().contains(&filter)
+                        || flow.title.to_ascii_lowercase().contains(&filter)
+                        || flow
+                            .app_proto
+                            .label()
+                            .to_ascii_lowercase()
+                            .contains(&filter)
+                        || server_ip.contains(&filter)
+                        || client_ip.contains(&filter)
+                        || proc_name.contains(&filter);
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        match sort_by.as_str() {
+            "duration" => matched.sort_by(|a, b| {
+                b.duration_ms()
+                    .partial_cmp(&a.duration_ms())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            "packets" => matched.sort_by_key(|f| std::cmp::Reverse(f.packet_count())),
+            "errors" => matched.sort_by_key(|f| (severity_rank(f.severity), f.start_ns)),
+            _ => matched.sort_by_key(|f| (f.start_ns, f.id.0)),
+        }
+
+        if matched.is_empty() {
+            return Ok("No flows match the current filter.".to_string());
+        }
+
+        let total_matched = matched.len();
         let mut out = String::new();
-        let mut count = 0usize;
-        for flow in &self.flows {
-            if only_errors && flow.severity != wirefin_core::Severity::Error {
-                continue;
-            }
-            if !filter.is_empty()
-                && !flow.service_name.to_ascii_lowercase().contains(&filter)
-                && !flow.title.to_ascii_lowercase().contains(&filter)
-                && !flow
-                    .app_proto
-                    .label()
-                    .to_ascii_lowercase()
-                    .contains(&filter)
-            {
-                continue;
-            }
-            count += 1;
+        for flow in matched.into_iter().take(limit) {
             let flag = flow.flag_text.as_deref().unwrap_or("-");
+            let proc_str = flow
+                .process
+                .as_ref()
+                .map(|p| format!(" | proc={}", p.name))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}",
+                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}",
                 flow.id.0,
                 flow.app_proto.label(),
-                flow.service_name,
-                flow.title,
+                self.redactor.redact_text(&flow.service_name),
+                self.redactor.redact_text(&flow.title),
                 flow.key.server,
                 flow.duration_ms(),
                 flow.packet_count(),
-                flag
+                flag,
+                proc_str
             );
         }
-        if count == 0 {
-            return Ok("No flows match the current filter.".to_string());
+        if total_matched > limit {
+            let _ = writeln!(
+                out,
+                "... ({} more flows omitted; limit={limit})",
+                total_matched - limit
+            );
         }
         Ok(out)
     }
 
+    // -------------------------------------------------------------------------
+    // Tool 4: get_flow_timeline
+    // -------------------------------------------------------------------------
     fn tool_get_flow_timeline(&self, args: Option<&JsonValue>) -> Result<String, String> {
         let flow = self.find_flow(args, "flow_id")?;
+        let hide_pure_ack = args
+            .and_then(|a| a.get("hide_pure_ack"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let max_packets =
+            parse_bounded_limit(args, "max_packets", DEFAULT_TIMELINE_PACKETS, 1000);
+
         let mut out = build_flow_digest(flow, &self.redactor);
+
+        if flow.app_proto != AppProto::Dns
+            && let Some(dns_corr) = self.find_dns_for_client_flow(flow).into_iter().next()
+        {
+            let _ = writeln!(
+                out,
+                "DNS Correlation: Flow #{} query='{}' -> [{}] (dns_latency={:.1}ms)",
+                dns_corr.dns_flow_id,
+                self.redactor.redact_text(&dns_corr.query),
+                dns_corr.resolved_ips.join(", "),
+                dns_corr.latency_ms
+            );
+        }
+
+        let dissect = self.deep_dissect_flow(flow);
+        if let Some(proto) = dissect.detected_protocol {
+            let decrypted_tag = if self.decrypted_streams.contains_key(&flow.id) {
+                " (decrypted)"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "Decoded L7 Protocol: {}{decrypted_tag} | {} transaction(s)",
+                proto.label(),
+                dissect.transactions.len()
+            );
+        }
+
+        let mut emitted = 0usize;
+        let mut omitted = 0usize;
+        let mut skipped_acks = 0usize;
         for stage in &flow.stages {
             for pkt in &stage.packets {
+                if hide_pure_ack && is_pure_tcp_ack(pkt) {
+                    skipped_acks += 1;
+                    continue;
+                }
+                if emitted >= max_packets {
+                    omitted += 1;
+                    continue;
+                }
+                emitted += 1;
                 let pair = pkt
                     .pair_id
                     .map(|p| format!(" pair={p}"))
                     .unwrap_or_default();
+                let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
+                let lat_tag = if delta_ms >= 500.0 {
+                    format!(" [SEVERE Δ{delta_ms:.1}ms]")
+                } else if delta_ms >= 100.0 {
+                    format!(" [SLOW Δ{delta_ms:.1}ms]")
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     out,
-                    "  #{} +{:>6.1}ms {} {} ({}B){}",
+                    "  #{} +{:>6.1}ms {} {} ({}B){}{}",
                     pkt.frame_no,
                     pkt.rel_ns as f64 / 1_000_000.0,
                     pkt.direction.glyph(),
                     self.redactor.redact_text(&pkt.summary),
                     pkt.wire_len,
-                    pair
+                    pair,
+                    lat_tag
                 );
             }
+        }
+        if skipped_acks > 0 {
+            let _ = writeln!(out, "  (skipped {skipped_acks} pure TCP ACK packets)");
+        }
+        if omitted > 0 {
+            let _ = writeln!(
+                out,
+                "  ... ({omitted} more packets omitted; max_packets={max_packets})"
+            );
         }
         Ok(out)
     }
 
+    // -------------------------------------------------------------------------
+    // Tool 5: get_flow_transactions
+    // -------------------------------------------------------------------------
+    fn tool_get_flow_transactions(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let flow = self.find_flow(args, "flow_id")?;
+        let only_errors = args
+            .and_then(|a| a.get("only_errors"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let query = args
+            .and_then(|a| a.get("query"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let include_payloads = args
+            .and_then(|a| a.get("include_payloads"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+        let limit = parse_bounded_limit(args, "limit", DEFAULT_TX_LIMIT, MAX_TX_LIMIT);
+
+        let dissect = self.deep_dissect_flow(flow);
+        let decrypted = self.decrypted_streams.contains_key(&flow.id);
+        let protocol_label = dissect
+            .detected_protocol
+            .map(|p| p.label().to_string())
+            .unwrap_or_else(|| flow.app_proto.label().to_string());
+
+        let mut txs_json = Vec::new();
+        let mut total_matched = 0usize;
+        for tx in &dissect.transactions {
+            if only_errors && tx.severity == TxSeverity::Ok {
+                continue;
+            }
+            if let Some(ref q) = query
+                && !tx_matches_query(tx, q)
+            {
+                continue;
+            }
+            total_matched += 1;
+            if txs_json.len() < limit {
+                txs_json.push(redacted_tx_json(tx, include_payloads, &self.redactor));
+            }
+        }
+
+        let result = json!({
+            "flow_id": flow.id.0,
+            "protocol": protocol_label,
+            "decrypted": decrypted,
+            "total_transactions": dissect.transactions.len(),
+            "matched_transactions": total_matched,
+            "transactions": txs_json,
+        });
+        serde_json::to_string_pretty(&result).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 6: search_payloads
+    // -------------------------------------------------------------------------
+    fn tool_search_payloads(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let raw_query = args
+            .and_then(|a| a.get("query"))
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "missing required argument: query".to_string())?;
+        let query = raw_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return Err("query must not be empty".to_string());
+        }
+        let protocol_filter = args
+            .and_then(|a| a.get("protocol"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let only_errors = args
+            .and_then(|a| a.get("only_errors"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        let limit = parse_bounded_limit(args, "limit", DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT);
+
+        let mut matches = Vec::new();
+
+        'outer: for flow in &self.flows {
+            if let Some(ref proto) = protocol_filter
+                && !flow_matches_protocol(flow, proto)
+            {
+                continue;
+            }
+            let dissect = self.deep_dissect_flow(flow);
+            let mut matched_in_flow_tx = false;
+
+            for tx in &dissect.transactions {
+                if only_errors && tx.severity == TxSeverity::Ok {
+                    continue;
+                }
+                if let Some(snippet) = find_tx_snippet(tx, &query) {
+                    matched_in_flow_tx = true;
+                    let mut packet_ids = Vec::new();
+                    if let Some(ref r) = tx.request {
+                        packet_ids.extend(r.packet_ids.iter().map(|p| p.0));
+                    }
+                    if let Some(ref r) = tx.response {
+                        for pid in &r.packet_ids {
+                            if !packet_ids.contains(&pid.0) {
+                                packet_ids.push(pid.0);
+                            }
+                        }
+                    }
+                    matches.push(json!({
+                        "flow_id": flow.id.0,
+                        "service": self.redactor.redact_text(&flow.service_name),
+                        "protocol": tx.kind.label(),
+                        "tx_tag": tx.tag,
+                        "operation": tx.operation,
+                        "target": self.redactor.redact_text(&tx.target),
+                        "status": tx.status_text,
+                        "severity": tx_severity_label(tx.severity),
+                        "duration_ms": tx.duration_ns.map(|d| round_ms(d as f64 / 1_000_000.0)),
+                        "match_snippet": self.redactor.redact_text(&truncate_preview(&snippet, 280)),
+                        "packet_ids": packet_ids,
+                    }));
+                    if matches.len() >= limit {
+                        break 'outer;
+                    }
+                }
+            }
+
+            // Fallback: search packet summaries and L7 fields when no transaction matched.
+            if !matched_in_flow_tx {
+                for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
+                    if only_errors && pkt.direction != Direction::Error {
+                        continue;
+                    }
+                    if let Some(snippet) = find_packet_snippet(pkt, &query) {
+                        matches.push(json!({
+                            "flow_id": flow.id.0,
+                            "service": self.redactor.redact_text(&flow.service_name),
+                            "protocol": flow.app_proto.label(),
+                            "tx_tag": format!("pkt#{}", pkt.frame_no),
+                            "operation": pkt.direction.glyph(),
+                            "target": self.redactor.redact_text(&flow.title),
+                            "status": if pkt.direction == Direction::Error { "ERROR" } else { "OK" },
+                            "severity": if pkt.direction == Direction::Error { "error" } else { "ok" },
+                            "duration_ms": round_ms(pkt.rel_ns as f64 / 1_000_000.0),
+                            "match_snippet": self.redactor.redact_text(&truncate_preview(&snippet, 280)),
+                            "packet_ids": [pkt.id.0],
+                        }));
+                        if matches.len() >= limit {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        serde_json::to_string_pretty(&matches).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 7: get_expert_findings
+    // -------------------------------------------------------------------------
+    fn tool_get_expert_findings(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let severity_filter = args
+            .and_then(|a| a.get("severity"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("all")
+            .to_ascii_lowercase();
+        let protocol_filter = args
+            .and_then(|a| a.get("protocol"))
+            .and_then(JsonValue::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let limit = parse_bounded_limit(args, "limit", DEFAULT_FINDINGS_LIMIT, MAX_FINDINGS_LIMIT);
+
+        let mut findings: Vec<(u8, Value)> = Vec::new();
+
+        for flow in &self.flows {
+            if let Some(ref proto) = protocol_filter
+                && !flow_matches_protocol(flow, proto)
+            {
+                continue;
+            }
+            let svc = self.redactor.redact_text(&flow.service_name);
+
+            // Stage break events (TCP RST, Rejected, Timeout, TLS Fatal Alert).
+            for stage in &flow.stages {
+                if let Some(ref brk) = stage.break_event {
+                    findings.push((
+                        0,
+                        json!({
+                            "severity": "error",
+                            "category": "break_event",
+                            "flow_id": flow.id.0,
+                            "protocol": flow.app_proto.label(),
+                            "service": svc,
+                            "stage": stage.title,
+                            "summary": self.redactor.redact_text(&brk.summary),
+                            "rel_ms": round_ms(brk.rel_ns as f64 / 1_000_000.0),
+                        }),
+                    ));
+                }
+
+                for pkt in &stage.packets {
+                    // Packet Error / Retransmission markers.
+                    match pkt.direction {
+                        Direction::Error => {
+                            findings.push((
+                                0,
+                                json!({
+                                    "severity": "error",
+                                    "category": "packet_error",
+                                    "flow_id": flow.id.0,
+                                    "packet_id": pkt.id.0,
+                                    "protocol": flow.app_proto.label(),
+                                    "service": svc,
+                                    "summary": self.redactor.redact_text(&pkt.summary),
+                                    "rel_ms": round_ms(pkt.rel_ns as f64 / 1_000_000.0),
+                                }),
+                            ));
+                        }
+                        Direction::Retransmission => {
+                            findings.push((
+                                1,
+                                json!({
+                                    "severity": "warn",
+                                    "category": "retransmission",
+                                    "flow_id": flow.id.0,
+                                    "packet_id": pkt.id.0,
+                                    "protocol": flow.app_proto.label(),
+                                    "service": svc,
+                                    "summary": self.redactor.redact_text(&pkt.summary),
+                                    "rel_ms": round_ms(pkt.rel_ns as f64 / 1_000_000.0),
+                                }),
+                            ));
+                        }
+                        _ => {}
+                    }
+
+                    // High inter-packet latency.
+                    let delta_ms = pkt.delta_prev_ns as f64 / 1_000_000.0;
+                    if delta_ms >= 500.0 {
+                        findings.push((
+                            0,
+                            json!({
+                                "severity": "error",
+                                "category": "high_latency",
+                                "flow_id": flow.id.0,
+                                "packet_id": pkt.id.0,
+                                "protocol": flow.app_proto.label(),
+                                "service": svc,
+                                "summary": format!("Severe latency spike +{delta_ms:.1}ms at #{}", pkt.frame_no),
+                                "delta_ms": round_ms(delta_ms),
+                            }),
+                        ));
+                    } else if delta_ms >= 100.0 {
+                        findings.push((
+                            1,
+                            json!({
+                                "severity": "warn",
+                                "category": "high_latency",
+                                "flow_id": flow.id.0,
+                                "packet_id": pkt.id.0,
+                                "protocol": flow.app_proto.label(),
+                                "service": svc,
+                                "summary": format!("Latency warning +{delta_ms:.1}ms at #{}", pkt.frame_no),
+                                "delta_ms": round_ms(delta_ms),
+                            }),
+                        ));
+                    }
+
+                    // DNS NXDOMAIN / SERVFAIL / REFUSED.
+                    if flow.app_proto == AppProto::Dns {
+                        let up = pkt.summary.to_ascii_uppercase();
+                        if up.contains("NXDOMAIN")
+                            || up.contains("SERVFAIL")
+                            || up.contains("REFUSED")
+                        {
+                            findings.push((
+                                0,
+                                json!({
+                                    "severity": "error",
+                                    "category": "dns_error",
+                                    "flow_id": flow.id.0,
+                                    "packet_id": pkt.id.0,
+                                    "protocol": "DNS",
+                                    "service": svc,
+                                    "summary": self.redactor.redact_text(&pkt.summary),
+                                }),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Deep L7 protocol anomalies across all 9 dissected protocols.
+            let dissect = self.deep_dissect_flow(flow);
+            for tx in &dissect.transactions {
+                if tx.severity == TxSeverity::Ok {
+                    continue;
+                }
+                let rank = if tx.severity == TxSeverity::Error {
+                    0
+                } else {
+                    1
+                };
+                let sev = tx_severity_label(tx.severity);
+                let detail = tx
+                    .error_detail
+                    .as_deref()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| tx.title());
+                findings.push((
+                    rank,
+                    json!({
+                        "severity": sev,
+                        "category": "l7_protocol_error",
+                        "flow_id": flow.id.0,
+                        "packet_id": tx.first_packet().map(|p| p.0),
+                        "protocol": tx.kind.label(),
+                        "service": svc,
+                        "tx_tag": tx.tag,
+                        "status": tx.status_text,
+                        "summary": self.redactor.redact_text(&detail),
+                        "duration_ms": tx.duration_ns.map(|d| round_ms(d as f64 / 1_000_000.0)),
+                    }),
+                ));
+            }
+        }
+
+        findings.retain(|(rank, _)| match severity_filter.as_str() {
+            "error" => *rank == 0,
+            "warn" => *rank == 1,
+            _ => true,
+        });
+        findings.sort_by_key(|(rank, _)| *rank);
+
+        let total = findings.len();
+        let items: Vec<Value> = findings.into_iter().take(limit).map(|(_, v)| v).collect();
+        let out = json!({
+            "total_findings": total,
+            "returned": items.len(),
+            "findings": items,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 8: get_packet_layers
+    // -------------------------------------------------------------------------
     fn tool_get_packet_layers(&self, args: Option<&JsonValue>) -> Result<String, String> {
-        let pkt = self.find_packet(args)?;
+        let (flow, pkt) = self.find_flow_and_packet(args)?;
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -235,11 +905,114 @@ impl McpServer {
                 );
             }
         }
+
+        let dissect = self.deep_dissect_flow(flow);
+        if let Some(tx) = dissect
+            .transactions
+            .iter()
+            .find(|t| t.contains_packet(pkt.id))
+        {
+            let _ = writeln!(
+                out,
+                "\nDecoded L7 Transaction ({} {}): {}",
+                tx.kind.label(),
+                tx.tag,
+                self.redactor.redact_text(&tx.title())
+            );
+            if let Some(ref err) = tx.error_detail {
+                let _ = writeln!(out, "  Error: {}", self.redactor.redact_text(err));
+            }
+            if let Some(ref req) = tx.request
+                && req.packet_ids.contains(&pkt.id)
+            {
+                let preview = format_side_payload_preview(req, &self.redactor, 600);
+                if !preview.is_empty() {
+                    let _ = writeln!(out, "  Request Payload: {preview}");
+                }
+            }
+            if let Some(ref resp) = tx.response
+                && resp.packet_ids.contains(&pkt.id)
+            {
+                let preview = format_side_payload_preview(resp, &self.redactor, 600);
+                if !preview.is_empty() {
+                    let _ = writeln!(out, "  Response Payload: {preview}");
+                }
+            }
+        }
         Ok(out)
     }
 
+    // -------------------------------------------------------------------------
+    // Tool 9: get_packet_hex
+    // -------------------------------------------------------------------------
     fn tool_get_packet_hex(&self, args: Option<&JsonValue>) -> Result<String, String> {
-        let pkt = self.find_packet(args)?;
+        let (flow, pkt) = self.find_flow_and_packet(args)?;
+        let source = args
+            .and_then(|a| a.get("source"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("frame")
+            .to_ascii_lowercase();
+        let max_bytes = parse_bounded_limit(args, "max_bytes", DEFAULT_HEX_BYTES, MAX_HEX_BYTES);
+
+        if source == "reassembled" {
+            let (out_stream, in_stream) = self.flow_streams(flow);
+            let dissect = self.deep_dissect_flow(flow);
+            let mut label = format!("Packet #{} Reassembled Stream Hex", pkt.frame_no);
+            let slice: &[u8] = if let Some(tx) = dissect
+                .transactions
+                .iter()
+                .find(|t| t.contains_packet(pkt.id))
+            {
+                if let Some(ref req) = tx.request
+                    && req.packet_ids.contains(&pkt.id)
+                {
+                    label = format!(
+                        "Packet #{} Reassembled Request Hex ({} {} [{}..{}])",
+                        pkt.frame_no,
+                        tx.kind.label(),
+                        tx.tag,
+                        req.stream_range.0,
+                        req.stream_range.1
+                    );
+                    safe_slice(&out_stream.bytes, req.stream_range.0, req.stream_range.1)
+                } else if let Some(ref resp) = tx.response
+                    && resp.packet_ids.contains(&pkt.id)
+                {
+                    label = format!(
+                        "Packet #{} Reassembled Response Hex ({} {} [{}..{}])",
+                        pkt.frame_no,
+                        tx.kind.label(),
+                        tx.tag,
+                        resp.stream_range.0,
+                        resp.stream_range.1
+                    );
+                    safe_slice(&in_stream.bytes, resp.stream_range.0, resp.stream_range.1)
+                } else {
+                    &pkt.raw_bytes
+                }
+            } else if pkt.direction == Direction::Inbound && !in_stream.bytes.is_empty() {
+                &in_stream.bytes
+            } else if !out_stream.bytes.is_empty() {
+                &out_stream.bytes
+            } else {
+                &pkt.raw_bytes
+            };
+
+            let clipped = &slice[..slice.len().min(max_bytes)];
+            let mut out = String::new();
+            let _ = writeln!(out, "{label} ({} of {} bytes):", clipped.len(), slice.len());
+            write_hex_dump(&mut out, clipped);
+            if slice.len() > max_bytes {
+                let _ = writeln!(
+                    out,
+                    "... ({} more bytes truncated; max_bytes={max_bytes})",
+                    slice.len() - max_bytes
+                );
+            }
+            return Ok(out);
+        }
+
+        let clipped = &pkt.raw_bytes[..pkt.raw_bytes.len().min(max_bytes)];
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -247,47 +1020,209 @@ impl McpServer {
             pkt.frame_no,
             pkt.raw_bytes.len()
         );
-        for (row_idx, chunk) in pkt.raw_bytes.chunks(16).enumerate() {
-            let offset = row_idx * 16;
-            let _ = write!(out, "{offset:04x}  ");
-            for i in 0..16 {
-                if i == 8 {
-                    out.push(' ');
-                }
-                if let Some(b) = chunk.get(i) {
-                    let _ = write!(out, "{b:02x} ");
-                } else {
-                    out.push_str("   ");
-                }
-            }
-            out.push(' ');
-            for b in chunk {
-                let ch = if (0x20..=0x7e).contains(b) {
-                    *b as char
-                } else {
-                    '.'
-                };
-                out.push(ch);
-            }
-            out.push('\n');
+        write_hex_dump(&mut out, clipped);
+        if pkt.raw_bytes.len() > max_bytes {
+            let _ = writeln!(
+                out,
+                "... ({} more bytes truncated; max_bytes={max_bytes})",
+                pkt.raw_bytes.len() - max_bytes
+            );
         }
         Ok(out)
     }
 
+    // -------------------------------------------------------------------------
+    // Tool 10: follow_stream
+    // -------------------------------------------------------------------------
+    fn tool_follow_stream(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let flow = self.find_flow(args, "flow_id")?;
+        let format = args
+            .and_then(|a| a.get("format"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("text")
+            .to_ascii_lowercase();
+        let max_chars =
+            parse_bounded_limit(args, "max_chars", DEFAULT_STREAM_CHARS, MAX_STREAM_CHARS);
+
+        let result = match format.as_str() {
+            "json" => {
+                let dissect = self.deep_dissect_flow(flow);
+                let items: Vec<Value> = dissect
+                    .transactions
+                    .iter()
+                    .map(|tx| redacted_tx_json(tx, true, &self.redactor))
+                    .collect();
+                let payload = json!({
+                    "flow_id": flow.id.0,
+                    "protocol": dissect.detected_protocol.map(|p| p.label()).unwrap_or(flow.app_proto.label()),
+                    "decrypted": self.decrypted_streams.contains_key(&flow.id),
+                    "transactions": items,
+                });
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("json serialize error: {e}"))?
+            }
+            "hex" => {
+                let (out_stream, in_stream) = self.flow_streams(flow);
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "=== Flow #{} Client → Server ({} bytes) ===",
+                    flow.id.0,
+                    out_stream.bytes.len()
+                );
+                let cap_bytes = (max_chars / 10).clamp(256, MAX_HEX_BYTES);
+                write_hex_dump(&mut out, &out_stream.bytes[..out_stream.bytes.len().min(cap_bytes)]);
+                let _ = writeln!(
+                    out,
+                    "=== Flow #{} Server → Client ({} bytes) ===",
+                    flow.id.0,
+                    in_stream.bytes.len()
+                );
+                write_hex_dump(&mut out, &in_stream.bytes[..in_stream.bytes.len().min(cap_bytes)]);
+                out
+            }
+            _ => {
+                let (out_stream, in_stream) = self.flow_streams(flow);
+                let mut out = String::new();
+                let _ = writeln!(
+                    out,
+                    "=== Flow #{} Stream [{}] {} ===",
+                    flow.id.0,
+                    flow.app_proto.label(),
+                    self.redactor.redact_text(&flow.title)
+                );
+                if !out_stream.bytes.is_empty() {
+                    let text = String::from_utf8_lossy(&out_stream.bytes);
+                    let _ = writeln!(
+                        out,
+                        "\n--- Client → Server ({} bytes) ---\n{}",
+                        out_stream.bytes.len(),
+                        self.redactor.redact_text(&text)
+                    );
+                }
+                if !in_stream.bytes.is_empty() {
+                    let text = String::from_utf8_lossy(&in_stream.bytes);
+                    let _ = writeln!(
+                        out,
+                        "\n--- Server → Client ({} bytes) ---\n{}",
+                        in_stream.bytes.len(),
+                        self.redactor.redact_text(&text)
+                    );
+                }
+                if out_stream.bytes.is_empty() && in_stream.bytes.is_empty() {
+                    let _ = writeln!(out, "(no reassembled TCP/decrypted stream bytes available)");
+                }
+                out
+            }
+        };
+
+        Ok(truncate_preview(&result, max_chars))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 11: get_dns_correlations
+    // -------------------------------------------------------------------------
+    fn tool_get_dns_correlations(&self, args: Option<&JsonValue>) -> Result<String, String> {
+        let flow = self.find_flow(args, "flow_id")?;
+
+        if flow.app_proto == AppProto::Dns {
+            let info = extract_dns_info(flow);
+            let downstream: Vec<Value> = self
+                .flows
+                .iter()
+                .filter(|other| other.id != flow.id && other.app_proto != AppProto::Dns)
+                .filter(|other| {
+                    let ip_match = info
+                        .resolved_ips
+                        .iter()
+                        .any(|ip| ip.parse::<IpAddr>().ok() == Some(other.key.server.ip));
+                    let domain_match = !info.query.is_empty()
+                        && (other
+                            .service_name
+                            .eq_ignore_ascii_case(&info.query)
+                            || other
+                                .service_name
+                                .to_ascii_lowercase()
+                                .contains(&info.query.to_ascii_lowercase()));
+                    ip_match || domain_match
+                })
+                .map(|other| {
+                    json!({
+                        "flow_id": other.id.0,
+                        "protocol": other.app_proto.label(),
+                        "service": self.redactor.redact_text(&other.service_name),
+                        "title": self.redactor.redact_text(&other.title),
+                        "server": other.key.server.to_string(),
+                        "duration_ms": round_ms(other.duration_ms()),
+                        "severity": severity_label(other.severity),
+                    })
+                })
+                .collect();
+
+            let out = json!({
+                "flow_id": flow.id.0,
+                "role": "dns_flow",
+                "query": self.redactor.redact_text(&info.query),
+                "resolved_ips": info.resolved_ips,
+                "latency_ms": round_ms(info.latency_ms),
+                "downstream_flows": downstream,
+            });
+            return serde_json::to_string_pretty(&out)
+                .map_err(|e| format!("json serialize error: {e}"));
+        }
+
+        let correlations: Vec<Value> = self
+            .find_dns_for_client_flow(flow)
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "dns_flow_id": c.dns_flow_id,
+                    "query": self.redactor.redact_text(&c.query),
+                    "resolved_ips": c.resolved_ips,
+                    "dns_latency_ms": round_ms(c.latency_ms),
+                    "time_before_flow_ms": round_ms(c.time_before_flow_ms),
+                })
+            })
+            .collect();
+
+        let out = json!({
+            "flow_id": flow.id.0,
+            "role": "client_flow",
+            "service": self.redactor.redact_text(&flow.service_name),
+            "server_ip": flow.key.server.ip.to_string(),
+            "correlations": correlations,
+        });
+        serde_json::to_string_pretty(&out).map_err(|e| format!("json serialize error: {e}"))
+    }
+
+    // -------------------------------------------------------------------------
+    // Tool 12: compare_flows
+    // -------------------------------------------------------------------------
     fn tool_compare_flows(&self, args: Option<&JsonValue>) -> Result<String, String> {
         let a = self.find_flow(args, "flow_a")?;
         let b = self.find_flow(args, "flow_b")?;
+        let stats_a = self.flow_compare_stats(a);
+        let stats_b = self.flow_compare_stats(b);
+
         let mut out = String::new();
         let _ = writeln!(
             out,
             "Compare Flow #{} ({}) vs Flow #{} ({})",
-            a.id.0, a.title, b.id.0, b.title
+            a.id.0,
+            self.redactor.redact_text(&a.title),
+            b.id.0,
+            self.redactor.redact_text(&b.title)
         );
         let _ = writeln!(
             out,
             "- Protocol: {} vs {}",
             a.app_proto.label(),
             b.app_proto.label()
+        );
+        let _ = writeln!(
+            out,
+            "- Endpoints: {} -> {} vs {} -> {}",
+            a.key.client, a.key.server, b.key.client, b.key.server
         );
         let _ = writeln!(
             out,
@@ -303,11 +1238,132 @@ impl McpServer {
         );
         let _ = writeln!(
             out,
+            "- Retransmissions: {} vs {}",
+            stats_a.retransmissions, stats_b.retransmissions
+        );
+        let _ = writeln!(
+            out,
             "- Flag: {} vs {}",
             a.flag_text.as_deref().unwrap_or("OK"),
             b.flag_text.as_deref().unwrap_or("OK")
         );
+        let _ = writeln!(
+            out,
+            "- L7 Transactions: {} vs {}",
+            stats_a.tx_count, stats_b.tx_count
+        );
+        let _ = writeln!(
+            out,
+            "- L7 Error Transactions: {} vs {}",
+            stats_a.tx_errors, stats_b.tx_errors
+        );
+        let _ = writeln!(
+            out,
+            "- Avg L7 Tx Latency: {} vs {}",
+            stats_a
+                .avg_tx_latency_ms
+                .map(|m| format!("{m:.2}ms"))
+                .unwrap_or_else(|| "n/a".to_string()),
+            stats_b
+                .avg_tx_latency_ms
+                .map(|m| format!("{m:.2}ms"))
+                .unwrap_or_else(|| "n/a".to_string())
+        );
         Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
+    fn flow_streams(&self, flow: &FlowChain) -> (ReassembledStream, ReassembledStream) {
+        if let Some((out, inp, _)) = self.decrypted_streams.get(&flow.id) {
+            (out.clone(), inp.clone())
+        } else {
+            let tcp = reassemble_tcp_flow(flow);
+            (tcp.outbound, tcp.inbound)
+        }
+    }
+
+    fn flow_compare_stats(&self, flow: &FlowChain) -> FlowCompareStats {
+        let retransmissions = flow
+            .stages
+            .iter()
+            .flat_map(|s| s.packets.iter())
+            .filter(|p| p.direction == Direction::Retransmission)
+            .count();
+        let dissect = self.deep_dissect_flow(flow);
+        let tx_count = dissect.transactions.len();
+        let tx_errors = dissect
+            .transactions
+            .iter()
+            .filter(|t| t.severity != TxSeverity::Ok)
+            .count();
+        let mut lat_sum = 0.0f64;
+        let mut lat_n = 0usize;
+        for tx in &dissect.transactions {
+            if let Some(d) = tx.duration_ns {
+                lat_sum += d as f64 / 1_000_000.0;
+                lat_n += 1;
+            }
+        }
+        FlowCompareStats {
+            retransmissions,
+            tx_count,
+            tx_errors,
+            avg_tx_latency_ms: (lat_n > 0).then(|| lat_sum / lat_n as f64),
+        }
+    }
+
+    fn find_dns_for_client_flow(&self, flow: &FlowChain) -> Vec<DnsCorrelation> {
+        let server_ip = flow.key.server.ip;
+        let svc_lower = flow.service_name.to_ascii_lowercase();
+        let mut matches: Vec<(u64, DnsCorrelation)> = Vec::new();
+
+        for other in &self.flows {
+            if other.app_proto != AppProto::Dns || other.id == flow.id {
+                continue;
+            }
+            let info = extract_dns_info(other);
+            let ip_hit = info
+                .resolved_ips
+                .iter()
+                .any(|ip| ip.parse::<IpAddr>().ok() == Some(server_ip));
+            let name_hit = !info.query.is_empty()
+                && !svc_lower.is_empty()
+                && (info.query.eq_ignore_ascii_case(&flow.service_name)
+                    || svc_lower.contains(&info.query.to_ascii_lowercase()));
+            if !ip_hit && !name_hit {
+                continue;
+            }
+            let preceding = other.start_ns <= flow.start_ns;
+            let diff_ns = if preceding {
+                flow.start_ns.saturating_sub(other.start_ns)
+            } else {
+                other.start_ns.saturating_sub(flow.start_ns)
+            };
+            let sort_key = if preceding {
+                diff_ns
+            } else {
+                u64::MAX / 2 + diff_ns
+            };
+            matches.push((
+                sort_key,
+                DnsCorrelation {
+                    dns_flow_id: other.id.0,
+                    query: info.query,
+                    resolved_ips: info.resolved_ips,
+                    latency_ms: info.latency_ms,
+                    time_before_flow_ms: if preceding {
+                        diff_ns as f64 / 1_000_000.0
+                    } else {
+                        -(diff_ns as f64 / 1_000_000.0)
+                    },
+                },
+            ));
+        }
+
+        matches.sort_by_key(|(k, _)| *k);
+        matches.into_iter().map(|(_, c)| c).collect()
     }
 
     fn find_flow(&self, args: Option<&JsonValue>, field: &str) -> Result<&FlowChain, String> {
@@ -321,14 +1377,17 @@ impl McpServer {
             .ok_or_else(|| format!("flow #{id} not found"))
     }
 
-    fn find_packet(&self, args: Option<&JsonValue>) -> Result<&DecodedPacket, String> {
+    fn find_flow_and_packet(
+        &self,
+        args: Option<&JsonValue>,
+    ) -> Result<(&FlowChain, &DecodedPacket), String> {
         let pkt_id = args
             .and_then(|a| a.get("packet_id"))
             .and_then(JsonValue::as_u64)
             .ok_or_else(|| "missing required integer argument: packet_id".to_string())?;
         for flow in &self.flows {
             if let Some(pkt) = flow.find_packet(PacketId(pkt_id)) {
-                return Ok(pkt);
+                return Ok((flow, pkt));
             }
             if let Some(pkt) = flow
                 .stages
@@ -336,11 +1395,376 @@ impl McpServer {
                 .flat_map(|s| s.packets.iter())
                 .find(|p| p.frame_no == pkt_id)
             {
-                return Ok(pkt);
+                return Ok((flow, pkt));
             }
         }
         Err(format!("packet #{pkt_id} not found"))
     }
+}
+
+struct FlowCompareStats {
+    retransmissions: usize,
+    tx_count: usize,
+    tx_errors: usize,
+    avg_tx_latency_ms: Option<f64>,
+}
+
+struct DnsFlowInfo {
+    query: String,
+    resolved_ips: Vec<String>,
+    latency_ms: f64,
+}
+
+struct DnsCorrelation {
+    dns_flow_id: u64,
+    query: String,
+    resolved_ips: Vec<String>,
+    latency_ms: f64,
+    time_before_flow_ms: f64,
+}
+
+fn extract_dns_info(flow: &FlowChain) -> DnsFlowInfo {
+    let mut query = String::new();
+    let mut resolved_ips = Vec::new();
+    for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
+        for layer in pkt.layers.iter().filter(|l| l.level == LayerLevel::L7) {
+            for field in &layer.fields {
+                if query.is_empty() && field.name.eq_ignore_ascii_case("Query Name") {
+                    query = field.value.trim().to_string();
+                } else if field.name.starts_with("Answer (") || field.name == "Answer" {
+                    for token in field.value.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+                        if let Ok(ip) = token.parse::<IpAddr>() {
+                            let s = ip.to_string();
+                            if !resolved_ips.contains(&s) {
+                                resolved_ips.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if query.is_empty() {
+        query = flow.service_name.clone();
+    }
+    DnsFlowInfo {
+        query,
+        resolved_ips,
+        latency_ms: flow.duration_ms(),
+    }
+}
+
+fn flow_hints_h2(flow: &FlowChain) -> bool {
+    if flow.app_proto == AppProto::Grpc {
+        return true;
+    }
+    flow.stages.iter().flat_map(|s| &s.packets).any(|p| {
+        p.summary.contains("ALPN=h2")
+            || p.layers.iter().any(|l| {
+                l.level == LayerLevel::L7
+                    && l.fields.iter().any(|f| {
+                        f.name.to_ascii_lowercase().contains("alpn") && f.value.contains("h2")
+                    })
+            })
+    })
+}
+
+fn flow_matches_protocol(flow: &FlowChain, proto: &str) -> bool {
+    match proto {
+        "http" | "http1" | "http/1.1" | "http2" | "http/2" => {
+            matches!(flow.app_proto, AppProto::Http1 | AppProto::Https)
+        }
+        "https" => flow.app_proto == AppProto::Https,
+        "tls" | "ssl" | "tlcp" => matches!(flow.app_proto, AppProto::Tls | AppProto::Https),
+        "dns" => flow.app_proto == AppProto::Dns,
+        "ws" | "websocket" => flow.app_proto == AppProto::WebSocket,
+        "grpc" => flow.app_proto == AppProto::Grpc,
+        "redis" => flow.app_proto == AppProto::Redis,
+        "mysql" => flow.app_proto == AppProto::MySql,
+        "pg" | "postgres" | "postgresql" => flow.app_proto == AppProto::Postgres,
+        "kafka" => flow.app_proto == AppProto::Kafka,
+        "oracle" | "tns" => flow.app_proto == AppProto::Oracle,
+        "tcp" => flow.key.proto == wirefin_core::TransportProto::Tcp,
+        "udp" => flow.key.proto == wirefin_core::TransportProto::Udp,
+        other => flow.app_proto.label().to_ascii_lowercase() == other,
+    }
+}
+
+fn severity_label(s: Severity) -> &'static str {
+    match s {
+        Severity::Error => "error",
+        Severity::Warn => "warn",
+        Severity::Ok => "ok",
+    }
+}
+
+fn severity_rank(s: Severity) -> u8 {
+    match s {
+        Severity::Error => 0,
+        Severity::Warn => 1,
+        Severity::Ok => 2,
+    }
+}
+
+fn tx_severity_label(s: TxSeverity) -> &'static str {
+    match s {
+        TxSeverity::Error => "error",
+        TxSeverity::Warn => "warn",
+        TxSeverity::Ok => "ok",
+    }
+}
+
+fn parse_bounded_limit(
+    args: Option<&JsonValue>,
+    key: &str,
+    default: usize,
+    max: usize,
+) -> usize {
+    args.and_then(|a| a.get(key))
+        .and_then(JsonValue::as_u64)
+        .map(|n| (n as usize).clamp(1, max))
+        .unwrap_or(default)
+}
+
+fn round_ms(ms: f64) -> f64 {
+    (ms * 100.0).round() / 100.0
+}
+
+fn is_pure_tcp_ack(pkt: &DecodedPacket) -> bool {
+    if pkt.layers.iter().any(|l| l.level == LayerLevel::L7) {
+        return false;
+    }
+    let has_tcp = pkt
+        .layers
+        .iter()
+        .any(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"));
+    if !has_tcp {
+        return false;
+    }
+    pkt.summary.contains("[ACK]")
+}
+
+fn safe_slice(bytes: &[u8], start: usize, end: usize) -> &[u8] {
+    let s = start.min(bytes.len());
+    let e = end.min(bytes.len()).max(s);
+    &bytes[s..e]
+}
+
+fn write_hex_dump(out: &mut String, bytes: &[u8]) {
+    for (row_idx, chunk) in bytes.chunks(16).enumerate() {
+        let offset = row_idx * 16;
+        let _ = write!(out, "{offset:04x}  ");
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if let Some(b) = chunk.get(i) {
+                let _ = write!(out, "{b:02x} ");
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push(' ');
+        for b in chunk {
+            let ch = if (0x20..=0x7e).contains(b) {
+                *b as char
+            } else {
+                '.'
+            };
+            out.push(ch);
+        }
+        out.push('\n');
+    }
+}
+
+fn redacted_side_json(
+    side: &ProtocolMessageSide,
+    include_payloads: bool,
+    redactor: &SecretRedactor,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "label".to_string(),
+        Value::String(side.label.clone()),
+    );
+    obj.insert(
+        "summary".to_string(),
+        Value::String(redactor.redact_text(&side.summary)),
+    );
+    obj.insert("byte_len".to_string(), Value::from(side.byte_len));
+    if !side.packet_ids.is_empty() {
+        obj.insert(
+            "packet_ids".to_string(),
+            Value::Array(side.packet_ids.iter().map(|p| Value::from(p.0)).collect()),
+        );
+    }
+    if !side.query_params.is_empty() {
+        let mut qmap = Map::new();
+        for (k, v) in &side.query_params {
+            qmap.insert(k.clone(), Value::String(redactor.redact_header(k, v)));
+        }
+        obj.insert("query".to_string(), Value::Object(qmap));
+    }
+    if !side.metadata.is_empty() {
+        let mut mmap = Map::new();
+        for (k, v) in &side.metadata {
+            mmap.insert(k.clone(), Value::String(redactor.redact_header(k, v)));
+        }
+        obj.insert("metadata".to_string(), Value::Object(mmap));
+    }
+    if include_payloads && side.payload != DecodedPayload::Empty {
+        let payload_str = format_side_payload_preview(side, redactor, MAX_PAYLOAD_SIDE_CHARS);
+        obj.insert("payload".to_string(), Value::String(payload_str));
+    }
+    if let Some(ref note) = side.note {
+        obj.insert("note".to_string(), Value::String(redactor.redact_text(note)));
+    }
+    Value::Object(obj)
+}
+
+fn format_side_payload_preview(
+    side: &ProtocolMessageSide,
+    redactor: &SecretRedactor,
+    max_chars: usize,
+) -> String {
+    let raw = match &side.payload {
+        DecodedPayload::Empty => return String::new(),
+        DecodedPayload::Json { pretty, .. } => pretty.clone(),
+        DecodedPayload::FormUrlEncoded { as_json, .. } => as_json.clone(),
+        DecodedPayload::Multipart { summary_json, .. } => summary_json.clone(),
+        DecodedPayload::Text { text, .. } => text.clone(),
+        DecodedPayload::Binary {
+            mime,
+            size,
+            magic_hint,
+        } => {
+            if let Some(hint) = magic_hint {
+                format!("[binary {mime}, {size}B, {hint}]")
+            } else {
+                format!("[binary {mime}, {size}B]")
+            }
+        }
+    };
+    truncate_preview(&redactor.redact_text(&raw), max_chars)
+}
+
+fn redacted_tx_json(
+    tx: &ProtocolTransaction,
+    include_payloads: bool,
+    redactor: &SecretRedactor,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert(
+        "protocol".to_string(),
+        Value::String(tx.kind.label().to_string()),
+    );
+    obj.insert("tag".to_string(), Value::String(tx.tag.clone()));
+    obj.insert(
+        "operation".to_string(),
+        Value::String(tx.operation.clone()),
+    );
+    obj.insert(
+        "target".to_string(),
+        Value::String(redactor.redact_text(&tx.target)),
+    );
+    obj.insert(
+        "status".to_string(),
+        Value::String(tx.status_text.clone()),
+    );
+    obj.insert(
+        "severity".to_string(),
+        Value::String(tx_severity_label(tx.severity).to_string()),
+    );
+    if let Some(ref err) = tx.error_detail {
+        obj.insert("error".to_string(), Value::String(redactor.redact_text(err)));
+    }
+    if let Some(dur) = tx.duration_ns {
+        obj.insert(
+            "duration_ms".to_string(),
+            Value::from(round_ms(dur as f64 / 1_000_000.0)),
+        );
+    }
+    if !tx.badges.is_empty() {
+        obj.insert(
+            "badges".to_string(),
+            Value::Array(tx.badges.iter().map(|b| Value::String(b.clone())).collect()),
+        );
+    }
+    if let Some(ref req) = tx.request {
+        obj.insert(
+            "request".to_string(),
+            redacted_side_json(req, include_payloads, redactor),
+        );
+    }
+    if let Some(ref resp) = tx.response {
+        obj.insert(
+            "response".to_string(),
+            redacted_side_json(resp, include_payloads, redactor),
+        );
+    }
+    Value::Object(obj)
+}
+
+fn side_search_texts(side: &ProtocolMessageSide) -> Vec<String> {
+    let mut texts = vec![side.summary.clone()];
+    for (k, v) in &side.metadata {
+        texts.push(format!("{k}: {v}"));
+    }
+    if let Some(ref rt) = side.raw_text {
+        texts.push(rt.clone());
+    }
+    match &side.payload {
+        DecodedPayload::Json { pretty, .. } => texts.push(pretty.clone()),
+        DecodedPayload::FormUrlEncoded { as_json, .. } => texts.push(as_json.clone()),
+        DecodedPayload::Multipart { summary_json, .. } => texts.push(summary_json.clone()),
+        DecodedPayload::Text { text, .. } => texts.push(text.clone()),
+        _ => {}
+    }
+    texts
+}
+
+fn tx_matches_query(tx: &ProtocolTransaction, query_lower: &str) -> bool {
+    find_tx_snippet(tx, query_lower).is_some()
+}
+
+fn find_tx_snippet(tx: &ProtocolTransaction, query_lower: &str) -> Option<String> {
+    let header_candidates = [
+        tx.operation.as_str(),
+        tx.target.as_str(),
+        tx.status_text.as_str(),
+        tx.error_detail.as_deref().unwrap_or(""),
+    ];
+    for c in header_candidates {
+        if !c.is_empty() && c.to_ascii_lowercase().contains(query_lower) {
+            return Some(c.to_string());
+        }
+    }
+    for side in [tx.request.as_ref(), tx.response.as_ref()].into_iter().flatten() {
+        for text in side_search_texts(side) {
+            if let Some(idx) = text.to_ascii_lowercase().find(query_lower) {
+                let start = text.floor_char_boundary(idx.saturating_sub(40));
+                let end = text.ceil_char_boundary((idx + query_lower.len() + 120).min(text.len()));
+                return Some(text[start..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_packet_snippet(pkt: &DecodedPacket, query_lower: &str) -> Option<String> {
+    if pkt.summary.to_ascii_lowercase().contains(query_lower) {
+        return Some(pkt.summary.clone());
+    }
+    for layer in pkt.layers.iter().filter(|l| l.level == LayerLevel::L7) {
+        for field in &layer.fields {
+            if field.value.to_ascii_lowercase().contains(query_lower)
+                || field.name.to_ascii_lowercase().contains(query_lower)
+            {
+                return Some(format!("{}: {}", field.name, field.value));
+            }
+        }
+    }
+    None
 }
 
 fn json_rpc_error(id_str: &str, code: i32, message: &str) -> String {
@@ -350,15 +1774,155 @@ fn json_rpc_error(id_str: &str, code: i32, message: &str) -> String {
     )
 }
 
-fn tools_list_json() -> &'static str {
-    concat!(
-        "[",
-        "{\"name\":\"open_capture\",\"description\":\"Open and analyze a .pcap or .pcapng file\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},",
-        "{\"name\":\"list_flows\",\"description\":\"List reconstructed flows with optional error/query filter\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"only_errors\":{\"type\":\"boolean\"},\"query\":{\"type\":\"string\"}}}},",
-        "{\"name\":\"get_flow_timeline\",\"description\":\"Return redacted stage timeline and break events for one flow\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"flow_id\":{\"type\":\"integer\"}},\"required\":[\"flow_id\"]}},",
-        "{\"name\":\"get_packet_layers\",\"description\":\"Return top-down L7->L1 decoded layers and byte spans for one packet\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"packet_id\":{\"type\":\"integer\"}},\"required\":[\"packet_id\"]}},",
-        "{\"name\":\"get_packet_hex\",\"description\":\"Return 16-byte aligned Hex+ASCII dump for one packet\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"packet_id\":{\"type\":\"integer\"}},\"required\":[\"packet_id\"]}},",
-        "{\"name\":\"compare_flows\",\"description\":\"Compare protocol, latency, packet count, and break flags between two flows\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"flow_a\":{\"type\":\"integer\"},\"flow_b\":{\"type\":\"integer\"}},\"required\":[\"flow_a\",\"flow_b\"]}}",
-        "]"
-    )
+fn tools_list_json() -> String {
+    json!([
+        {
+            "name": "open_capture",
+            "description": "Open and analyze a .pcap or .pcapng file (including embedded PCAPNG DSB TLS keylog secrets)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "get_capture_summary",
+            "description": "Return overall capture statistics: flow/packet counts, protocol breakdown, top slowest flows, and error/warn flows",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "list_flows",
+            "description": "List reconstructed flows with optional protocol, error, query filters, sort order, and limit",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "only_errors": { "type": "boolean" },
+                    "protocol": { "type": "string" },
+                    "query": { "type": "string" },
+                    "sort_by": { "type": "string", "enum": ["time", "duration", "packets", "errors"] },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "get_flow_timeline",
+            "description": "Return redacted stage timeline, DNS correlation, decoded protocol info, latency markers, and break events for one flow",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "flow_id": { "type": "integer" },
+                    "hide_pure_ack": { "type": "boolean" },
+                    "max_packets": { "type": "integer" }
+                },
+                "required": ["flow_id"]
+            }
+        },
+        {
+            "name": "get_flow_transactions",
+            "description": "Deeply dissect and return redacted L7 transactions (HTTP/1.1, HTTP/2, gRPC/Protobuf, WebSocket, Redis, MySQL, PostgreSQL, Kafka, Oracle) for one flow",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "flow_id": { "type": "integer" },
+                    "only_errors": { "type": "boolean" },
+                    "query": { "type": "string" },
+                    "include_payloads": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["flow_id"]
+            }
+        },
+        {
+            "name": "search_payloads",
+            "description": "Search across all flows' decoded L7 transactions, headers, SQL/Redis/Protobuf/JSON payloads, and packet summaries",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "protocol": { "type": "string" },
+                    "only_errors": { "type": "boolean" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "get_expert_findings",
+            "description": "Scan all flows for transport break events, retransmissions, latency spikes, DNS errors, and deep L7 protocol anomalies",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "severity": { "type": "string", "enum": ["error", "warn", "all"] },
+                    "protocol": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }
+        },
+        {
+            "name": "get_packet_layers",
+            "description": "Return top-down L7->L1 decoded layers, byte spans, and owning L7 transaction payload preview for one packet",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "packet_id": { "type": "integer" }
+                },
+                "required": ["packet_id"]
+            }
+        },
+        {
+            "name": "get_packet_hex",
+            "description": "Return 16-byte aligned Hex+ASCII dump for one packet frame or its reassembled transaction stream",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "packet_id": { "type": "integer" },
+                    "source": { "type": "string", "enum": ["frame", "reassembled"] },
+                    "max_bytes": { "type": "integer" }
+                },
+                "required": ["packet_id"]
+            }
+        },
+        {
+            "name": "follow_stream",
+            "description": "Follow a flow's bidirectional reassembled or decrypted L7 stream in json, text, or hex format",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "flow_id": { "type": "integer" },
+                    "format": { "type": "string", "enum": ["json", "text", "hex"] },
+                    "max_chars": { "type": "integer" }
+                },
+                "required": ["flow_id"]
+            }
+        },
+        {
+            "name": "get_dns_correlations",
+            "description": "Correlate a client flow with its preceding DNS query/answer, or a DNS flow with its downstream connections",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "flow_id": { "type": "integer" }
+                },
+                "required": ["flow_id"]
+            }
+        },
+        {
+            "name": "compare_flows",
+            "description": "Compare protocol, endpoints, latency, packet/retransmission counts, break flags, and L7 transaction stats between two flows",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "flow_a": { "type": "integer" },
+                    "flow_b": { "type": "integer" }
+                },
+                "required": ["flow_a", "flow_b"]
+            }
+        }
+    ])
+    .to_string()
 }
