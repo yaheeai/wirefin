@@ -1,9 +1,12 @@
 //! Zero-dependency LLM HTTP request builders and external CLI agent command runners.
 
+use std::env;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use crate::cli_detect::cli_search_dirs;
 use crate::config::{ApiProtocol, CliAgentConfig, CliAgentKind, ProviderConfig};
+use crate::json::{JsonVal, parse_json};
 
 /// Prepared HTTP request specification for a direct LLM API call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +122,15 @@ pub fn build_cli_command(agent: &CliAgentConfig, prompt: &str) -> CliInvocation 
         .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
 
     match agent.kind {
+        CliAgentKind::Antigravity => {
+            if let Some(m) = explicit_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("--disable-slash-commands".to_string());
+            args.push("-p".to_string());
+            args.push(prompt.to_string());
+        }
         CliAgentKind::ClaudeCode => {
             if let Some(m) = explicit_model {
                 args.push("--model".to_string());
@@ -166,8 +178,12 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
         ));
     }
     let inv = build_cli_command(agent, prompt);
-    let output = Command::new(&inv.program)
-        .args(&inv.args)
+    let mut cmd = Command::new(&inv.program);
+    cmd.args(&inv.args);
+    if let Ok(joined_path) = env::join_paths(cli_search_dirs()) {
+        cmd.env("PATH", joined_path);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("启动 `{}` 失败：{e}", inv.program))?;
     if !output.status.success() {
@@ -206,6 +222,8 @@ pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<
             "-sS",
             "--max-time",
             &timeout_str,
+            "-w",
+            "\n%{http_code}",
             "-X",
             "POST",
             "-K",
@@ -231,8 +249,25 @@ pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("HTTP 请求失败：{}", stderr.trim()));
     }
-    let body = String::from_utf8_lossy(&output.stdout);
-    parse_http_response(protocol, &body)
+    let raw_out = String::from_utf8_lossy(&output.stdout);
+    let (body, status_code) = split_curl_body_and_status(&raw_out);
+    parse_http_response_with_status(protocol, status_code, body)
+}
+
+fn split_curl_body_and_status(raw: &str) -> (&str, Option<u16>) {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if let Some((body, code_str)) = trimmed.rsplit_once('\n')
+        && let Ok(code) = code_str.trim().parse::<u16>()
+        && (100..=599).contains(&code)
+    {
+        return (body, Some(code));
+    }
+    if let Ok(code) = trimmed.trim().parse::<u16>()
+        && (100..=599).contains(&code)
+    {
+        return ("", Some(code));
+    }
+    (raw, None)
 }
 
 fn curl_config_quote(s: &str) -> String {
@@ -252,66 +287,315 @@ fn curl_config_quote(s: &str) -> String {
 
 /// Extracts the assistant reply text from a JSON response body across all 4 supported protocols.
 pub fn parse_http_response(protocol: ApiProtocol, body_json: &str) -> Result<String, String> {
+    parse_http_response_with_status(protocol, None, body_json)
+}
+
+/// Parses an HTTP response body together with an optional HTTP status code using a real JSON AST.
+///
+/// Properly ignores `"error": null` fields (standard in OpenAI Responses API 200 OK payloads),
+/// extracts structured text across Chat Completions / Responses / Anthropic / Gemini formats,
+/// and surfaces actionable diagnostics when an endpoint returns an HTTP error.
+pub fn parse_http_response_with_status(
+    protocol: ApiProtocol,
+    status_code: Option<u16>,
+    body_json: &str,
+) -> Result<String, String> {
     let trimmed = body_json.trim();
+    let is_http_err = status_code.is_some_and(|c| c >= 400);
+
     if trimmed.is_empty() {
+        if let Some(code) = status_code
+            && code >= 400
+        {
+            return Err(format_http_error(protocol, code, None));
+        }
         return Err("服务端返回空响应".to_string());
     }
-    // Check explicit API error message first.
-    if trimmed.contains("\"error\"")
-        && let Some(msg) = extract_json_string_after_key(trimmed, "\"message\"")
-        && !msg.is_empty()
-    {
-        return Err(format!("API 返回错误：{msg}"));
+
+    let root = match parse_json(trimmed) {
+        Ok(v) => v,
+        Err(_) => {
+            if let Some(code) = status_code
+                && code >= 400
+            {
+                return Err(format_http_error(
+                    protocol,
+                    code,
+                    Some(&truncate_snippet(trimmed, 240)),
+                ));
+            }
+            return Err(format!(
+                "服务端未返回有效 JSON：{}",
+                truncate_snippet(trimmed, 200)
+            ));
+        }
+    };
+
+    // 1. Check real non-null top-level `error` field (never misclassify `"error": null`).
+    if let Some(err_msg) = extract_api_error(&root) {
+        return Err(match status_code {
+            Some(code) if code >= 400 => format_http_error(protocol, code, Some(&err_msg)),
+            _ => format!("API 返回错误：{err_msg}"),
+        });
     }
 
+    // 2. Check OpenAI Responses explicit failed status.
+    if root.get("status").and_then(JsonVal::as_str) == Some("failed") {
+        let reason = root
+            .get("incomplete_details")
+            .and_then(|d| d.get("reason"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("status=failed");
+        return Err(format!("API 返回错误：{reason}"));
+    }
+
+    // 3. Non-2xx HTTP status without a structured `error` field.
+    if is_http_err {
+        let code = status_code.unwrap_or(500);
+        let detail = root
+            .get("message")
+            .or_else(|| root.get("detail"))
+            .or_else(|| root.get("msg"))
+            .and_then(JsonVal::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| truncate_snippet(trimmed, 240));
+        return Err(format_http_error(protocol, code, Some(&detail)));
+    }
+
+    // 4. Protocol-specific structured reply extraction.
     let extracted = match protocol {
-        ApiProtocol::OpenAiChatCompletions => extract_json_string_after_key(trimmed, "\"content\""),
-        ApiProtocol::OpenAiResponses => extract_json_string_after_key(trimmed, "\"output_text\"")
-            .or_else(|| extract_json_string_after_key(trimmed, "\"text\"")),
-        ApiProtocol::AnthropicMessages => extract_json_string_after_key(trimmed, "\"text\""),
-        ApiProtocol::GeminiGenerateContent => extract_json_string_after_key(trimmed, "\"text\""),
+        ApiProtocol::OpenAiChatCompletions => extract_openai_chat_text(&root),
+        ApiProtocol::OpenAiResponses => {
+            extract_openai_responses_text(&root).or_else(|| extract_openai_chat_text(&root))
+        }
+        ApiProtocol::AnthropicMessages => extract_anthropic_text(&root),
+        ApiProtocol::GeminiGenerateContent => extract_gemini_text(&root),
     };
 
     extracted
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "未能从响应 JSON 中提取回复文本".to_string())
+        .ok_or_else(|| {
+            format!(
+                "未能从响应 JSON 中提取回复文本：{}",
+                truncate_snippet(trimmed, 200)
+            )
+        })
 }
 
-fn extract_json_string_after_key(json: &str, quoted_key: &str) -> Option<String> {
-    let key_pos = json.find(quoted_key)?;
-    let after_key = json.get(key_pos + quoted_key.len()..)?;
-    let colon_pos = after_key.find(':')?;
-    let rest = after_key.get(colon_pos + 1..)?.trim_start();
-    let content = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = content.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            return Some(out);
-        }
-        if ch == '\\' {
-            match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        hex.push(chars.next()?);
-                    }
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
-                    out.push(char::from_u32(code)?);
-                }
-                other => out.push(other),
-            }
-        } else {
-            out.push(ch);
+fn format_http_error(protocol: ApiProtocol, code: u16, detail: Option<&str>) -> String {
+    let hint = if protocol == ApiProtocol::OpenAiResponses && matches!(code, 400 | 404 | 405 | 422)
+    {
+        "（提示：当前请求格式为 Responses，若该服务商仅支持 Chat Completions，请在服务商配置中切换请求格式）"
+    } else {
+        ""
+    };
+    match detail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(msg) => format!("HTTP {code}：{msg}{hint}"),
+        None => format!("HTTP {code} 请求失败{hint}"),
+    }
+}
+
+fn extract_api_error(root: &JsonVal) -> Option<String> {
+    let err = root.get("error")?;
+    if err.is_null() || err.as_bool() == Some(false) {
+        return None;
+    }
+    if let Some(s) = err.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
         }
     }
+    if err.as_object().is_some() {
+        let msg = err
+            .get("message")
+            .or_else(|| err.get("msg"))
+            .or_else(|| err.get("detail"))
+            .and_then(JsonVal::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let code_or_type = err
+            .get("code")
+            .or_else(|| err.get("type"))
+            .and_then(JsonVal::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return match (msg, code_or_type) {
+            (Some(m), Some(c)) if !m.contains(c) => Some(format!("{m} ({c})")),
+            (Some(m), _) => Some(m.to_string()),
+            (None, Some(c)) => Some(c.to_string()),
+            (None, None) => Some("未知 API 错误".to_string()),
+        };
+    }
     None
+}
+
+fn extract_openai_chat_text(root: &JsonVal) -> Option<String> {
+    let choice = root.get("choices")?.as_array()?.first()?;
+    let msg = choice.get("message").or_else(|| choice.get("delta"))?;
+
+    if let Some(content) = msg.get("content") {
+        if let Some(s) = content.as_str()
+            && !s.trim().is_empty()
+        {
+            return Some(s.to_string());
+        }
+        if let Some(parts) = content.as_array() {
+            let joined = join_text_parts(parts, &["text", "output_text"]);
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+        }
+    }
+    // Fallback for reasoning models when final `content` is empty/null.
+    if let Some(reasoning) = msg.get("reasoning_content").and_then(JsonVal::as_str)
+        && !reasoning.trim().is_empty()
+    {
+        return Some(reasoning.to_string());
+    }
+    // Legacy completions shape (`choices[0].text`)
+    choice
+        .get("text")
+        .and_then(JsonVal::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+}
+
+fn extract_openai_responses_text(root: &JsonVal) -> Option<String> {
+    if let Some(top) = root.get("output_text").and_then(JsonVal::as_str)
+        && !top.trim().is_empty()
+    {
+        return Some(top.to_string());
+    }
+    let output = root.get("output")?.as_array()?;
+    let mut texts: Vec<String> = Vec::new();
+    let mut refusals: Vec<String> = Vec::new();
+
+    for item in output {
+        let item_type = item.get("type").and_then(JsonVal::as_str).unwrap_or("");
+        if item_type == "reasoning" {
+            continue;
+        }
+        if let Some(content) = item.get("content") {
+            if let Some(s) = content.as_str()
+                && !s.trim().is_empty()
+            {
+                texts.push(s.to_string());
+            } else if let Some(parts) = content.as_array() {
+                for part in parts {
+                    let ptype = part.get("type").and_then(JsonVal::as_str).unwrap_or("");
+                    if matches!(ptype, "output_text" | "text" | "")
+                        && let Some(t) = part.get("text").and_then(JsonVal::as_str)
+                        && !t.trim().is_empty()
+                    {
+                        texts.push(t.to_string());
+                    } else if ptype == "refusal"
+                        && let Some(r) = part.get("refusal").and_then(JsonVal::as_str)
+                        && !r.trim().is_empty()
+                    {
+                        refusals.push(r.to_string());
+                    }
+                }
+            }
+        } else if let Some(t) = item.get("text").and_then(JsonVal::as_str)
+            && !t.trim().is_empty()
+        {
+            texts.push(t.to_string());
+        }
+    }
+
+    if !texts.is_empty() {
+        return Some(texts.join("\n"));
+    }
+    if !refusals.is_empty() {
+        return Some(refusals.join("\n"));
+    }
+    None
+}
+
+fn extract_anthropic_text(root: &JsonVal) -> Option<String> {
+    let content = root.get("content")?.as_array()?;
+    let mut texts: Vec<String> = Vec::new();
+    let mut fallback: Vec<String> = Vec::new();
+    for block in content {
+        let btype = block.get("type").and_then(JsonVal::as_str).unwrap_or("");
+        if btype == "text"
+            && let Some(t) = block.get("text").and_then(JsonVal::as_str)
+            && !t.trim().is_empty()
+        {
+            texts.push(t.to_string());
+        } else if btype != "thinking"
+            && let Some(t) = block.get("text").and_then(JsonVal::as_str)
+            && !t.trim().is_empty()
+        {
+            fallback.push(t.to_string());
+        }
+    }
+    if !texts.is_empty() {
+        Some(texts.join("\n"))
+    } else if !fallback.is_empty() {
+        Some(fallback.join("\n"))
+    } else {
+        None
+    }
+}
+
+fn extract_gemini_text(root: &JsonVal) -> Option<String> {
+    let parts = root
+        .get("candidates")?
+        .as_array()?
+        .first()?
+        .get("content")?
+        .get("parts")?
+        .as_array()?;
+    let mut normal: Vec<String> = Vec::new();
+    let mut all_text: Vec<String> = Vec::new();
+    for part in parts {
+        if let Some(t) = part.get("text").and_then(JsonVal::as_str)
+            && !t.trim().is_empty()
+        {
+            let is_thought = part.get("thought").and_then(JsonVal::as_bool) == Some(true);
+            if !is_thought {
+                normal.push(t.to_string());
+            }
+            all_text.push(t.to_string());
+        }
+    }
+    if !normal.is_empty() {
+        Some(normal.join("\n"))
+    } else if !all_text.is_empty() {
+        Some(all_text.join("\n"))
+    } else {
+        None
+    }
+}
+
+fn join_text_parts(parts: &[JsonVal], allowed_types: &[&str]) -> String {
+    let mut out = Vec::new();
+    for part in parts {
+        let ptype = part.get("type").and_then(JsonVal::as_str).unwrap_or("");
+        if (ptype.is_empty() || allowed_types.contains(&ptype))
+            && let Some(t) = part.get("text").and_then(JsonVal::as_str)
+            && !t.trim().is_empty()
+        {
+            out.push(t);
+        }
+    }
+    out.join("\n")
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in clean.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn json_escape(s: &str) -> String {
@@ -410,6 +694,21 @@ mod tests {
             cinv.args,
             vec!["exec", "--model", "o4-mini", "compare flows"]
         );
+
+        let agy = CliAgentConfig {
+            id: "agy-cli".to_string(),
+            kind: CliAgentKind::Antigravity,
+            display_name: "Antigravity CLI (agy)".to_string(),
+            executable: "/Users/test/.local/bin/agy".to_string(),
+            extra_args: Vec::new(),
+            selected_model: None,
+            enabled: true,
+        };
+        let ainv = build_cli_command(&agy, "analyze handshake");
+        assert_eq!(
+            ainv.args,
+            vec!["--disable-slash-commands", "-p", "analyze handshake"]
+        );
     }
 
     #[test]
@@ -426,6 +725,55 @@ mod tests {
             parse_http_response(ApiProtocol::OpenAiResponses, responses).expect("responses ok"),
             "Keep-Alive reset"
         );
+
+        // Real OpenAI/DeepSeek Responses wire format with `"error": null`, float temperature,
+        // top-level `"text": {"format": ...}`, and `"type":"message","id":"<uuid>"`.
+        let real_responses = r#"{
+            "id": "resp_123",
+            "object": "response",
+            "status": "completed",
+            "error": null,
+            "temperature": 1.0,
+            "text": {"format": {"type": "text"}},
+            "output": [
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+                {
+                    "type": "message",
+                    "id": "f59c6c98-8000-466d-9c67-8a2f3313af0d",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": "TLS handshake succeeded \uD83D\uDE80"}
+                    ]
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_http_response_with_status(
+                ApiProtocol::OpenAiResponses,
+                Some(200),
+                real_responses
+            )
+            .expect("real responses wire format ok"),
+            "TLS handshake succeeded 🚀"
+        );
+
+        // Reply text mentioning `"error"` and `"message"` must not false-positive as API error.
+        let reply_with_error_word = r#"{"choices":[{"message":{"role":"assistant","content":"Check \"error\" and \"message\" fields"}}]}"#;
+        assert_eq!(
+            parse_http_response(ApiProtocol::OpenAiChatCompletions, reply_with_error_word)
+                .expect("should not misclassify reply text"),
+            "Check \"error\" and \"message\" fields"
+        );
+
+        // HTTP 404 on Responses gives a clear status + Chat Completions hint.
+        let err_404 = parse_http_response_with_status(
+            ApiProtocol::OpenAiResponses,
+            Some(404),
+            r#"{"error":{"message":"Not Found","type":"not_found"}}"#,
+        )
+        .unwrap_err();
+        assert!(err_404.contains("HTTP 404"));
+        assert!(err_404.contains("Chat Completions"));
 
         let anthropic = r#"{"content":[{"type":"text","text":"DNS timeout"}]}"#;
         assert_eq!(

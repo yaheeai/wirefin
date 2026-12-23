@@ -432,6 +432,7 @@ impl ProviderConfig {
 /// Independent external CLI agent runner kinds (separated from direct LLM providers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliAgentKind {
+    Antigravity,
     ClaudeCode,
     Codex,
     GeminiCli,

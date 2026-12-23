@@ -628,6 +628,7 @@ pub(crate) struct WirefinApp {
     ai_prov_modal_preset: ProviderPreset,
     ai_prov_modal_protocol: ApiProtocol,
     ai_prov_modal_status: Option<(bool, String)>,
+    ai_prov_modal_tested_models: Option<Vec<String>>,
     settings_status: Option<String>,
     update_status: String,
     update_phase: UpdatePhase,
@@ -938,6 +939,7 @@ impl WirefinApp {
             ai_prov_modal_preset: ProviderPreset::Custom,
             ai_prov_modal_protocol: ApiProtocol::OpenAiChatCompletions,
             ai_prov_modal_status: None,
+            ai_prov_modal_tested_models: None,
             settings_status: None,
             update_status: format!("v{APP_VERSION}"),
             update_phase: initial_update_phase,
@@ -9018,6 +9020,7 @@ impl WirefinApp {
         self.ai_prov_modal_preset = prov.preset;
         self.ai_prov_modal_protocol = prov.protocol;
         self.ai_prov_modal_status = None;
+        self.ai_prov_modal_tested_models = None;
 
         let name = prov.display_name.clone();
         let base_url = prov.display_base_url();
@@ -9057,6 +9060,7 @@ impl WirefinApp {
         self.ai_prov_modal_preset = ProviderPreset::Custom;
         self.ai_prov_modal_protocol = ApiProtocol::OpenAiChatCompletions;
         self.ai_prov_modal_status = None;
+        self.ai_prov_modal_tested_models = None;
 
         self.ai_prov_name_input
             .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
@@ -9201,6 +9205,19 @@ impl WirefinApp {
             .iter()
             .find(|p| !self.ai_prov_modal_is_new && p.id == self.ai_prov_modal_id);
 
+        let mut models = existing.map(|p| p.models.clone()).unwrap_or_default();
+        if let Some(ref tested) = self.ai_prov_modal_tested_models {
+            if models.is_empty() {
+                models = tested.clone();
+            } else {
+                for m in tested {
+                    if !models.iter().any(|cur| cur == m) {
+                        models.push(m.clone());
+                    }
+                }
+            }
+        }
+
         Ok(ProviderConfig {
             id: self.ai_prov_modal_id.clone(),
             display_name: name,
@@ -9213,7 +9230,7 @@ impl WirefinApp {
             api_key_env,
             extra_headers,
             timeout_secs,
-            models: existing.map(|p| p.models.clone()).unwrap_or_default(),
+            models,
             enabled: existing.map(|p| p.enabled).unwrap_or(true),
         })
     }
@@ -9238,6 +9255,7 @@ impl WirefinApp {
                 self.persist_ai_settings();
                 self.ai_prov_modal_open = false;
                 self.ai_prov_modal_status = None;
+                self.ai_prov_modal_tested_models = None;
                 self.settings_status = Some(crate::tr_fmt!(
                     "已保存服务商「{target_name}」",
                     "Saved provider \"{target_name}\""
@@ -9270,17 +9288,8 @@ impl WirefinApp {
                         "Connected: found {count} model(s) (click Save to apply)"
                     ),
                 ));
-                // If editing an existing provider and it had no models yet, populate them directly
-                if !self.ai_prov_modal_is_new
-                    && !models.is_empty()
-                    && let Some(slot) = self
-                        .ai_settings
-                        .providers
-                        .iter_mut()
-                        .find(|p| p.id == draft.id)
-                    && slot.models.is_empty()
-                {
-                    slot.models = models;
+                if !models.is_empty() {
+                    self.ai_prov_modal_tested_models = Some(models);
                 }
             }
             Err(err) => {

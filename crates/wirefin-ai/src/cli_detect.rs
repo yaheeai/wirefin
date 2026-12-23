@@ -21,6 +21,13 @@ struct KnownCliSpec {
 
 const KNOWN_CLI_SPECS: &[KnownCliSpec] = &[
     KnownCliSpec {
+        id: "agy-cli",
+        kind: CliAgentKind::Antigravity,
+        display_name: "Antigravity CLI (agy)",
+        binaries: &["agy"],
+        extra_args: &[],
+    },
+    KnownCliSpec {
         id: "claude-cli",
         kind: CliAgentKind::ClaudeCode,
         display_name: "Claude Code",
@@ -105,6 +112,20 @@ const KNOWN_CLI_SPECS: &[KnownCliSpec] = &[
         extra_args: &["-p"],
     },
     KnownCliSpec {
+        id: "codebuddy-cli",
+        kind: CliAgentKind::Custom,
+        display_name: "CodeBuddy CLI",
+        binaries: &["codebuddy"],
+        extra_args: &["-p"],
+    },
+    KnownCliSpec {
+        id: "kiro-cli",
+        kind: CliAgentKind::Custom,
+        display_name: "Kiro CLI",
+        binaries: &["kiro-cli"],
+        extra_args: &["chat", "--no-interactive"],
+    },
+    KnownCliSpec {
         id: "aichat-cli",
         kind: CliAgentKind::Custom,
         display_name: "AIChat",
@@ -156,6 +177,9 @@ pub fn cli_search_dirs() -> Vec<PathBuf> {
         if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
             for rel in [
                 ".local/bin",
+                ".gemini/antigravity/bin",
+                "Library/Application Support/Antigravity/bin",
+                ".codebuddy/bin",
                 ".npm-global/bin",
                 ".pnpm",
                 "Library/pnpm",
@@ -367,6 +391,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
+        let agy_path = make_fake_exec(&tmp, "agy");
         let claude_path = make_fake_exec(&tmp, "claude");
         let kimi_path = make_fake_exec(&tmp, "kimi");
         let custom_path = make_fake_exec(&tmp, "my-corp-ai");
@@ -404,8 +429,13 @@ mod tests {
         ];
 
         let count = sync_cli_agents_with_dirs(&mut list, std::slice::from_ref(&tmp));
-        assert_eq!(count, 3);
+        assert_eq!(count, 4);
         assert!(list.iter().all(|a| a.id != "codex-cli"));
+
+        let agy = list.iter().find(|a| a.id == "agy-cli").unwrap();
+        assert_eq!(agy.kind, CliAgentKind::Antigravity);
+        assert_eq!(agy.executable, agy_path.to_string_lossy());
+        assert!(agy.enabled);
 
         let claude = list.iter().find(|a| a.id == "claude-cli").unwrap();
         assert_eq!(claude.executable, claude_path.to_string_lossy());

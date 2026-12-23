@@ -3,6 +3,7 @@
 pub mod cli_detect;
 pub mod config;
 pub mod context;
+pub(crate) mod json;
 pub mod persist;
 pub mod redactor;
 pub mod runner;
