@@ -1,4 +1,4 @@
-//! Native macOS `libpcap` live packet capture backend (no external `tcpdump` subprocess).
+//! Native Unix (`macOS` / `Linux`) `libpcap` live packet capture backend (no external `tcpdump` subprocess).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint};
 use std::ptr;
@@ -7,6 +7,7 @@ use std::sync::Arc;
 use wirefin_core::{CoreError, LinkType, PacketId, RawPacket};
 
 use crate::platform::{InterfaceInfo, check_capture_permission};
+#[cfg(target_os = "macos")]
 use crate::proc_macos::ProcessIndex;
 use crate::source::{CaptureConfig, CaptureStatus, PacketSource};
 
@@ -34,7 +35,10 @@ struct PcapIf {
 #[repr(C)]
 struct TimeVal {
     tv_sec: c_long,
+    #[cfg(target_os = "macos")]
     tv_usec: c_int,
+    #[cfg(target_os = "linux")]
+    tv_usec: c_long,
 }
 
 #[repr(C)]
@@ -153,13 +157,14 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
     Ok(out)
 }
 
-/// Native macOS `libpcap` live packet source implementing [`PacketSource`].
+/// Native `libpcap` live packet source implementing [`PacketSource`].
 pub struct LibpcapSource {
     config: CaptureConfig,
     status: CaptureStatus,
     handle: *mut PcapT,
     link_type: LinkType,
     next_id: u64,
+    #[cfg(target_os = "macos")]
     proc_index: ProcessIndex,
 }
 
@@ -174,6 +179,7 @@ impl LibpcapSource {
             handle: ptr::null_mut(),
             link_type: LinkType::Ethernet,
             next_id: 1,
+            #[cfg(target_os = "macos")]
             proc_index: ProcessIndex::default(),
         }
     }
@@ -270,13 +276,18 @@ impl PacketSource for LibpcapSource {
             let lower = msg.to_ascii_lowercase();
             if lower.contains("permission")
                 || lower.contains("/dev/bpf")
+                || lower.contains("cap_net_raw")
+                || lower.contains("operation not permitted")
                 || lower.contains("denied")
             {
+                let fallback_hint = if cfg!(target_os = "linux") {
+                    "Grant CAP_NET_RAW (`sudo setcap cap_net_raw,cap_net_admin=eip /path/to/wirefin`) or run as root to capture."
+                } else {
+                    "Grant read access to /dev/bpf* (e.g. ChmodBPF) to capture without sudo."
+                };
                 let hint = check_capture_permission()
                     .hint()
-                    .unwrap_or(
-                        "Grant read access to /dev/bpf* (e.g. ChmodBPF) to capture without sudo.",
-                    )
+                    .unwrap_or(fallback_hint)
                     .to_string();
                 self.status = CaptureStatus::PermissionRequired { hint: hint.clone() };
                 return Err(CoreError::Io(std::io::Error::new(
@@ -327,6 +338,7 @@ impl PacketSource for LibpcapSource {
             return Vec::new();
         }
 
+        #[cfg(target_os = "macos")]
         self.proc_index.refresh_if_stale();
         let mut batch = Vec::new();
         while batch.len() < max_packets {
@@ -354,7 +366,10 @@ impl PacketSource for LibpcapSource {
                     };
                     let id = PacketId(self.next_id);
                     self.next_id += 1;
+                    #[cfg(target_os = "macos")]
                     let process = self.proc_index.lookup_for_frame(&bytes, self.link_type);
+                    #[cfg(not(target_os = "macos"))]
+                    let process = None;
                     batch.push(RawPacket {
                         id,
                         timestamp_ns: ts_ns,

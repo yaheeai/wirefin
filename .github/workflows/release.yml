@@ -4,9 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   build:
@@ -17,44 +21,98 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            ext: ".exe"
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Linux desktop & capture dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake \
+            libpcap-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype6-dev \
+            libdbus-1-dev libssl-dev
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }} -p wirefin-cli -p wirefin-desktop
-      - name: Stage release archives (macOS)
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p wirefin-cli -p wirefin-desktop
+
+      - name: Stage release archive (macOS)
         if: runner.os == 'macOS'
         run: |
           mkdir -p dist
-          VER="${GITHUB_REF_NAME#v}"
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          if [[ "$TAG" != v* ]]; then
+            VER="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${VER:-0.1.0}"
+          fi
           ./scripts/package-macos-app.sh --skip-build \
             --target-dir "target/${{ matrix.target }}/release" \
             --out-dir dist \
             --version "$VER"
           cp "target/${{ matrix.target }}/release/wirefin" dist/
           cp scripts/install-mcp.sh dist/
-          tar -czf "wirefin-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist .
-      - name: Stage release archives (Windows)
+          tar -czf "wirefin-${TAG}-${{ matrix.target }}.tar.gz" -C dist .
+
+      - name: Stage release archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/wirefin.exe dist/
-          Copy-Item target/${{ matrix.target }}/release/wirefin-desktop.exe dist/
-          Compress-Archive -Path dist/* -DestinationPath wirefin-${{ github.ref_name }}-${{ matrix.target }}.zip
+          $tag = $env:GITHUB_REF_NAME
+          if (-not $tag.StartsWith("v")) {
+            $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+            $tag = "v$ver"
+          }
+          Copy-Item "target/${{ matrix.target }}/release/wirefin.exe" dist/
+          Copy-Item "target/${{ matrix.target }}/release/wirefin-desktop.exe" dist/
+          Compress-Archive -Path dist/* -DestinationPath "wirefin-$tag-${{ matrix.target }}.zip"
+
+      - name: Stage release archive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            VER="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${VER:-0.1.0}"
+          fi
+          cp "target/${{ matrix.target }}/release/wirefin" dist/
+          cp "target/${{ matrix.target }}/release/wirefin-desktop" dist/
+          cp scripts/install-mcp.sh dist/
+          cp packaging/linux/wirefin.desktop dist/
+          cp assets/brand/wirefin-icon-ui-512.png dist/wirefin.png
+          tar -czf "wirefin-${TAG}-${{ matrix.target }}.tar.gz" -C dist .
+
       - uses: actions/upload-artifact@v4
         with:
           name: wirefin-${{ matrix.target }}
-          path: wirefin-${{ github.ref_name }}-${{ matrix.target }}.*
+          path: wirefin-*-${{ matrix.target }}.*
 
   publish:
     name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -62,6 +120,14 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: artifacts
+        run: |
+          sha256sum wirefin-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: artifacts/*

@@ -27,6 +27,9 @@ pub enum PermissionState {
         device: String,
         install_hint: String,
     },
+    NeedsCapNetRaw {
+        install_hint: String,
+    },
     NeedsNpcap {
         install_hint: String,
     },
@@ -40,9 +43,9 @@ impl PermissionState {
     pub fn hint(&self) -> Option<&str> {
         match self {
             Self::Ready => None,
-            Self::NeedsBpfAccess { install_hint, .. } | Self::NeedsNpcap { install_hint } => {
-                Some(install_hint.as_str())
-            }
+            Self::NeedsBpfAccess { install_hint, .. }
+            | Self::NeedsCapNetRaw { install_hint }
+            | Self::NeedsNpcap { install_hint } => Some(install_hint.as_str()),
         }
     }
 }
@@ -94,10 +97,45 @@ pub fn check_capture_permission() -> PermissionState {
             install_hint: "Install Npcap (enable non-admin capture mode) to start live capture. Offline .pcapng inspection works without Npcap.".to_string(),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        if linux_has_capture_capability() {
+            PermissionState::Ready
+        } else {
+            PermissionState::NeedsCapNetRaw {
+                install_hint: "需要 CAP_NET_RAW 抓包权限：执行 `sudo setcap cap_net_raw,cap_net_admin=eip /path/to/wirefin-desktop`（或 `wirefin`）即可免 root 实时抓包".to_string(),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         PermissionState::Ready
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_has_capture_capability() -> bool {
+    const CAP_NET_RAW_BIT: u64 = 1u64 << 13;
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            if let Some(euid) = rest.split_whitespace().nth(1)
+                && euid == "0"
+            {
+                return true;
+            }
+        } else if let Some(rest) = line.strip_prefix("CapEff:") {
+            let hex = rest.trim();
+            if let Ok(mask) = u64::from_str_radix(hex, 16)
+                && (mask & CAP_NET_RAW_BIT) != 0
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Returns default platform interface descriptors for the capture selector UI.

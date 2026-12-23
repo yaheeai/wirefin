@@ -1,6 +1,6 @@
 //! Cross-platform packet capture abstraction, native live backends, replay source, and batch coalescing.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod macos;
 pub mod platform;
 #[cfg(target_os = "macos")]
@@ -8,7 +8,7 @@ pub mod proc_macos;
 pub mod replay;
 pub mod source;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use macos::{LibpcapSource, list_live_interfaces};
 #[cfg(target_os = "macos")]
 pub use platform::request_bpf_permission_persistent;
@@ -99,7 +99,7 @@ mod tests {
         assert!(!default_interfaces().is_empty());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn libpcap_lists_interfaces_or_reports_error_cleanly() {
         match list_live_interfaces() {

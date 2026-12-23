@@ -19,10 +19,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Overflow, Pixels, Point, Render, ScrollHandle, SharedString, StyleRefinement,
-    WeakEntity, Window, deferred, div, point, px, relative, rems,
+    AnyElement, AnyView, App, ClipboardItem, Context, Div, DragMoveEvent, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Overflow, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
+    SharedString, StyleRefinement, WeakEntity, Window, deferred, div, point, px, relative, rems,
 };
 use serde::{Deserialize, Serialize};
 use wirefin_ai::{
@@ -34,7 +34,7 @@ use wirefin_ai::{
     run_http_request_stream, save_settings, strip_wirefin_tool_calls, sync_installed_cli_agents,
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use wirefin_capture::{CaptureConfig, DEFAULT_MAX_BATCH_SIZE, PacketSource};
 use wirefin_capture::{
     InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
@@ -3155,7 +3155,7 @@ impl WirefinApp {
                 return;
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             if let Ok(mut buf) = self.capture_packets.lock() {
                 buf.clear();
@@ -3241,7 +3241,7 @@ impl WirefinApp {
             })
             .detach();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             self.update_status = crate::i18n::tr("当前平台暂未接入实时抓包后端").to_string();
         }
@@ -3465,27 +3465,7 @@ impl WirefinApp {
             })
             .collect();
         let default_name = format!("flow-{}-{}.pcapng", flow.id.0, safe_host);
-        let target_path = match pick_save_pcapng_path_native(&default_name) {
-            Ok(Some(path)) => path,
-            Ok(None) => return,
-            Err(err) => {
-                self.update_status =
-                    crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
-                cx.notify();
-                return;
-            }
-        };
-        let bytes = write_pcapng(&raw_packets);
-        let res = fs::write(&target_path, bytes);
-        self.update_status = match res {
-            Ok(()) => crate::tr_fmt!(
-                "已导出 {target_path} ({} pkts)",
-                "Exported {target_path} ({} pkts)",
-                raw_packets.len()
-            ),
-            Err(err) => crate::tr_fmt!("导出失败：{err}", "Export failed: {err}"),
-        };
-        cx.notify();
+        self.save_pcapng_with_dialog(default_name, raw_packets, false, 1, cx);
     }
 
     fn export_filtered_pcapng(&mut self, cx: &mut Context<Self>) {
@@ -3522,27 +3502,119 @@ impl WirefinApp {
             "filtered-{flow_count}flows-{}pkts.pcapng",
             raw_packets.len()
         );
-        let target_path = match pick_save_pcapng_path_native(&default_name) {
-            Ok(Some(path)) => path,
-            Ok(None) => return,
-            Err(err) => {
-                self.update_status =
-                    crate::tr_fmt!("打开保存对话框失败：{err}", "Save dialog failed: {err}");
+        self.save_pcapng_with_dialog(default_name, raw_packets, true, flow_count, cx);
+    }
+
+    fn save_pcapng_with_dialog(
+        &mut self,
+        default_name: String,
+        raw_packets: Vec<RawPacket>,
+        is_filtered: bool,
+        flow_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_dir = default_dialog_directory();
+        let rx = cx.prompt_for_new_path(&initial_dir, Some(&default_name));
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |app, cx| {
+                let target_path = match outcome {
+                    Ok(Ok(Some(path))) => ensure_pcapng_extension(path),
+                    Ok(Ok(None)) | Err(_) => return,
+                    Ok(Err(err)) => {
+                        app.update_status = crate::tr_fmt!(
+                            "打开保存对话框失败：{err}",
+                            "Save dialog failed: {err}"
+                        );
+                        cx.notify();
+                        return;
+                    }
+                };
+                let target_display = target_path.display().to_string();
+                let bytes = write_pcapng(&raw_packets);
+                let res = fs::write(&target_path, bytes);
+                app.update_status = match (is_filtered, res) {
+                    (false, Ok(())) => crate::tr_fmt!(
+                        "已导出 {target_display} ({} pkts)",
+                        "Exported {target_display} ({} pkts)",
+                        raw_packets.len()
+                    ),
+                    (false, Err(err)) => crate::tr_fmt!("导出失败：{err}", "Export failed: {err}"),
+                    (true, Ok(())) => crate::tr_fmt!(
+                        "已导出筛选结果 {target_display} ({flow_count} flows / {} pkts)",
+                        "Exported filtered {target_display} ({flow_count} flows / {} pkts)",
+                        raw_packets.len()
+                    ),
+                    (true, Err(err)) => {
+                        crate::tr_fmt!("导出筛选结果失败：{err}", "Export filtered failed: {err}")
+                    }
+                };
                 cx.notify();
-                return;
-            }
-        };
-        let bytes = write_pcapng(&raw_packets);
-        let res = fs::write(&target_path, bytes);
-        self.update_status = match res {
-            Ok(()) => crate::tr_fmt!(
-                "已导出筛选结果 {target_path} ({flow_count} flows / {} pkts)",
-                "Exported filtered {target_path} ({flow_count} flows / {} pkts)",
-                raw_packets.len()
-            ),
-            Err(err) => crate::tr_fmt!("导出筛选结果失败：{err}", "Export filtered failed: {err}"),
-        };
-        cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_capture_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(crate::i18n::tr(
+                "选择 .pcap / .pcapng 抓包文件",
+            ))),
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update(cx, |app, cx| match outcome {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        let path_str = path.to_string_lossy().into_owned();
+                        app.load_capture_path(&path_str, cx);
+                    }
+                }
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(err)) => {
+                    app.update_status =
+                        crate::tr_fmt!("打开文件对话框失败：{err}", "File dialog failed: {err}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_key_file_dialog(
+        &mut self,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_pick: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from(prompt)),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = rx.await;
+            let _ = this.update_in(cx, |app, window, cx| match outcome {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        let path_str = path.to_string_lossy().into_owned();
+                        on_pick(app, path_str, window, cx);
+                    }
+                }
+                Ok(Ok(None)) | Err(_) => {}
+                Ok(Err(err)) => {
+                    app.sslkeylog_status =
+                        crate::tr_fmt!("打开文件对话框失败：{err}", "File dialog failed: {err}");
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn copy_flow_payload_text(&mut self, flow_id: FlowId, cx: &mut Context<Self>) {
@@ -3585,14 +3657,12 @@ impl WirefinApp {
         if out.is_empty() {
             self.update_status = crate::i18n::tr("当前会话没有可复制的文本载荷").to_string();
         } else {
-            self.update_status = match copy_text_to_clipboard(&out) {
-                Ok(()) => crate::tr_fmt!(
-                    "已复制载荷文本（{} 字符）",
-                    "Copied payload text ({} chars)",
-                    out.len()
-                ),
-                Err(e) => e,
-            };
+            copy_text_to_clipboard(&out, cx);
+            self.update_status = crate::tr_fmt!(
+                "已复制载荷文本（{} 字符）",
+                "Copied payload text ({} chars)",
+                out.len()
+            );
         }
         cx.notify();
     }
@@ -3634,14 +3704,12 @@ impl WirefinApp {
         if out.is_empty() {
             self.update_status = crate::i18n::tr("当前会话没有可复制的 Hex 数据").to_string();
         } else {
-            self.update_status = match copy_text_to_clipboard(&out) {
-                Ok(()) => crate::tr_fmt!(
-                    "已复制 Hex 流（{} 字符）",
-                    "Copied hex stream ({} chars)",
-                    out.len()
-                ),
-                Err(e) => e,
-            };
+            copy_text_to_clipboard(&out, cx);
+            self.update_status = crate::tr_fmt!(
+                "已复制 Hex 流（{} 字符）",
+                "Copied hex stream ({} chars)",
+                out.len()
+            );
         }
         cx.notify();
     }
@@ -4033,15 +4101,7 @@ impl WirefinApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match pick_capture_file_native() {
-            Ok(Some(path)) => self.load_capture_path(&path, cx),
-            Ok(None) => {}
-            Err(err) => {
-                self.update_status =
-                    crate::tr_fmt!("打开文件对话框失败：{err}", "File dialog failed: {err}");
-                cx.notify();
-            }
-        }
+        self.open_capture_file_dialog(cx);
     }
 
     fn on_close_capture(&mut self, _: &CloseCapture, _window: &mut Window, cx: &mut Context<Self>) {
@@ -4835,13 +4895,10 @@ impl WirefinApp {
                                             .small()
                                             .label(crate::i18n::tr("复制全部"))
                                             .on_click(cx.listener(move |this, _, _window, cx| {
+                                                copy_text_to_clipboard(&copy_buf, cx);
                                                 this.update_status =
-                                                    match copy_text_to_clipboard(&copy_buf) {
-                                                        Ok(()) => {
-                                                            crate::i18n::tr("已复制流内容到剪贴板").to_string()
-                                                        }
-                                                        Err(e) => crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
-                                                    };
+                                                    crate::i18n::tr("已复制流内容到剪贴板")
+                                                        .to_string();
                                                 cx.notify();
                                             })),
                                     )
@@ -4943,13 +5000,11 @@ impl WirefinApp {
                 move |this, _, cx| {
                     if let Some(fid) = cur_flow_id {
                         let id_text = format!("#{}", fid.0);
-                        this.update_status = match copy_text_to_clipboard(&id_text) {
-                            Ok(()) => crate::tr_fmt!(
-                                "已复制流 ID：{id_text}（可直接粘贴到 AI 提问）",
-                                "Copied Flow ID: {id_text} (paste in AI chat)"
-                            ),
-                            Err(e) => crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
-                        };
+                        copy_text_to_clipboard(&id_text, cx);
+                        this.update_status = crate::tr_fmt!(
+                            "已复制流 ID：{id_text}（可直接粘贴到 AI 提问）",
+                            "Copied Flow ID: {id_text} (paste in AI chat)"
+                        );
                         cx.notify();
                     }
                 },
@@ -5890,20 +5945,18 @@ impl WirefinApp {
                                                             .cursor_pointer()
                                                             .on_click(cx.listener(
                                                                 move |this, _, _window, cx| {
-                                                                    if copy_text_to_clipboard(
+                                                                    copy_text_to_clipboard(
                                                                         &http_url_copy,
-                                                                    )
-                                                                    .is_ok()
-                                                                    {
-                                                                        this.mcp_status_msg = Some((
-                                                                            true,
-                                                                            crate::i18n::tr(
-                                                                                "已复制本地回环 HTTP MCP 地址",
-                                                                            )
-                                                                            .to_string(),
-                                                                        ));
-                                                                        cx.notify();
-                                                                    }
+                                                                        cx,
+                                                                    );
+                                                                    this.mcp_status_msg = Some((
+                                                                        true,
+                                                                        crate::i18n::tr(
+                                                                            "已复制本地回环 HTTP MCP 地址",
+                                                                        )
+                                                                        .to_string(),
+                                                                    ));
+                                                                    cx.notify();
                                                                 },
                                                             ))
                                                             .child(SharedString::from(
@@ -6205,25 +6258,17 @@ impl WirefinApp {
                                                             .label(crate::i18n::tr("复制安装脚本"))
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
-                                                                    this.mcp_status_msg =
-                                                                        match copy_text_to_clipboard(
-                                                                            script_cmd,
-                                                                        ) {
-                                                                            Ok(()) => Some((
-                                                                                true,
-                                                                                crate::tr_fmt!(
-                                                                                    "已复制：{script_cmd}",
-                                                                                    "Copied: {script_cmd}"
-                                                                                ),
-                                                                            )),
-                                                                            Err(e) => Some((
-                                                                                false,
-                                                                                crate::tr_fmt!(
-                                                                                    "复制失败：{e}",
-                                                                                    "Copy failed: {e}"
-                                                                                ),
-                                                                            )),
-                                                                        };
+                                                                    copy_text_to_clipboard(
+                                                                        script_cmd,
+                                                                        cx,
+                                                                    );
+                                                                    this.mcp_status_msg = Some((
+                                                                        true,
+                                                                        crate::tr_fmt!(
+                                                                            "已复制：{script_cmd}",
+                                                                            "Copied: {script_cmd}"
+                                                                        ),
+                                                                    ));
                                                                     cx.notify();
                                                                 },
                                                             )),
@@ -6367,17 +6412,11 @@ impl WirefinApp {
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
                                                                             this.persist_mcp_custom_cli_path(cx);
-                                                                            this.mcp_status_msg =
-                                                                                match copy_text_to_clipboard(&preview_body_copy) {
-                                                                                    Ok(()) => Some((
-                                                                                        true,
-                                                                                        crate::i18n::tr("已复制客户端配置").to_string(),
-                                                                                    )),
-                                                                                    Err(e) => Some((
-                                                                                        false,
-                                                                                        crate::tr_fmt!("复制失败：{e}", "Copy failed: {e}"),
-                                                                                    )),
-                                                                                };
+                                                                            copy_text_to_clipboard(&preview_body_copy, cx);
+                                                                            this.mcp_status_msg = Some((
+                                                                                true,
+                                                                                crate::i18n::tr("已复制客户端配置").to_string(),
+                                                                            ));
                                                                             cx.notify();
                                                                         },
                                                                     )),
@@ -10448,16 +10487,10 @@ impl WirefinApp {
                                                 })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
-                                                        match copy_text_to_clipboard(&copy_val) {
-                                                            Ok(()) => {
-                                                                this.update_status =
-                                                                    crate::i18n::tr(
-                                                                        "已复制字段完整值",
-                                                                    )
-                                                                    .to_string()
-                                                            }
-                                                            Err(e) => this.update_status = e,
-                                                        }
+                                                        copy_text_to_clipboard(&copy_val, cx);
+                                                        this.update_status =
+                                                            crate::i18n::tr("已复制字段完整值")
+                                                                .to_string();
                                                         cx.notify();
                                                     },
                                                 ))
@@ -10770,17 +10803,11 @@ impl WirefinApp {
                                         .small()
                                         .label("cURL")
                                         .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.update_status = match copy_text_to_clipboard(&cmd)
-                                            {
-                                                Ok(()) => crate::tr_fmt!(
-                                                    "已复制 #{pkt_no} cURL",
-                                                    "Copied #{pkt_no} cURL"
-                                                ),
-                                                Err(err) => crate::tr_fmt!(
-                                                    "复制失败：{err}",
-                                                    "Copy failed: {err}"
-                                                ),
-                                            };
+                                            copy_text_to_clipboard(&cmd, cx);
+                                            this.update_status = crate::tr_fmt!(
+                                                "已复制 #{pkt_no} cURL",
+                                                "Copied #{pkt_no} cURL"
+                                            );
                                             cx.notify();
                                         })),
                                 )
@@ -10791,17 +10818,11 @@ impl WirefinApp {
                                     .small()
                                     .label("Hex")
                                     .on_click(cx.listener(move |this, _, _window, cx| {
-                                        this.update_status = match copy_text_to_clipboard(&raw_hex)
-                                        {
-                                            Ok(()) => crate::tr_fmt!(
-                                                "已复制 #{pkt_no} Raw Hex",
-                                                "Copied #{pkt_no} Raw Hex"
-                                            ),
-                                            Err(err) => crate::tr_fmt!(
-                                                "复制失败：{err}",
-                                                "Copy failed: {err}"
-                                            ),
-                                        };
+                                        copy_text_to_clipboard(&raw_hex, cx);
+                                        this.update_status = crate::tr_fmt!(
+                                            "已复制 #{pkt_no} Raw Hex",
+                                            "Copied #{pkt_no} Raw Hex"
+                                        );
                                         cx.notify();
                                     })),
                             )
@@ -16591,7 +16612,7 @@ impl WirefinApp {
                             .child(
                                 h_flex()
                                     .gap_1()
-                                    .when(!self.capture_perm.is_ready(), |this| {
+                                    .when(cfg!(target_os = "macos") && !self.capture_perm.is_ready(), |this| {
                                         this.child(
                                             Button::new("iface-grant-bpf")
                                                 .primary()
@@ -17987,22 +18008,17 @@ impl WirefinApp {
                                     .small()
                                     .label(self.t("decrypt.btn.browse"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        match pick_sslkeylog_file_native() {
-                                            Ok(Some(path)) => {
-                                                this.sslkeylog_input.update(cx, |inp, cx| {
+                                        this.open_key_file_dialog(
+                                            crate::i18n::tr("选择密钥日志文件（SSLKEYLOGFILE）"),
+                                            window,
+                                            cx,
+                                            |app, path, window, cx| {
+                                                app.sslkeylog_input.update(cx, |inp, cx| {
                                                     inp.set_value(path.clone(), window, cx);
                                                 });
-                                                this.apply_sslkeylog_path(&path, cx);
-                                            }
-                                            Ok(None) => {}
-                                            Err(err) => {
-                                                this.sslkeylog_status = crate::tr_fmt!(
-                                                    "打开文件对话框失败：{err}",
-                                                    "File dialog failed: {err}"
-                                                );
-                                                cx.notify();
-                                            }
-                                        }
+                                                app.apply_sslkeylog_path(&path, cx);
+                                            },
+                                        );
                                     })),
                             ),
                     )
@@ -18196,22 +18212,19 @@ impl WirefinApp {
                                         .small()
                                         .label(self.t("decrypt.btn.browse"))
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            match pick_sslkeylog_file_native() {
-                                                Ok(Some(path)) => {
-                                                    this.sslkeylog_input.update(cx, |inp, cx| {
+                                            this.open_key_file_dialog(
+                                                crate::i18n::tr(
+                                                    "选择密钥日志文件（SSLKEYLOGFILE）",
+                                                ),
+                                                window,
+                                                cx,
+                                                |app, path, window, cx| {
+                                                    app.sslkeylog_input.update(cx, |inp, cx| {
                                                         inp.set_value(path.clone(), window, cx);
                                                     });
-                                                    this.apply_sslkeylog_path(&path, cx);
-                                                }
-                                                Ok(None) => {}
-                                                Err(err) => {
-                                                    this.sslkeylog_status = crate::tr_fmt!(
-                                                        "打开文件对话框失败：{err}",
-                                                        "File dialog failed: {err}"
-                                                    );
-                                                    cx.notify();
-                                                }
-                                            }
+                                                    app.apply_sslkeylog_path(&path, cx);
+                                                },
+                                            );
                                         })),
                                 ),
                         )
@@ -18393,22 +18406,19 @@ impl WirefinApp {
                                         .small()
                                         .label(self.t("decrypt.btn.browse"))
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            match pick_sslkeylog_file_native() {
-                                                Ok(Some(path)) => {
-                                                    this.tlcp_keylog_input.update(cx, |inp, cx| {
+                                            this.open_key_file_dialog(
+                                                crate::i18n::tr(
+                                                    "选择密钥日志文件（SSLKEYLOGFILE）",
+                                                ),
+                                                window,
+                                                cx,
+                                                |app, path, window, cx| {
+                                                    app.tlcp_keylog_input.update(cx, |inp, cx| {
                                                         inp.set_value(path.clone(), window, cx);
                                                     });
-                                                    this.apply_tlcp_keylog_path(&path, cx);
-                                                }
-                                                Ok(None) => {}
-                                                Err(err) => {
-                                                    this.sslkeylog_status = crate::tr_fmt!(
-                                                        "打开文件对话框失败：{err}",
-                                                        "File dialog failed: {err}"
-                                                    );
-                                                    cx.notify();
-                                                }
-                                            }
+                                                    app.apply_tlcp_keylog_path(&path, cx);
+                                                },
+                                            );
                                         })),
                                 ),
                         )
@@ -18636,22 +18646,19 @@ impl WirefinApp {
                                     .small()
                                     .label(self.t("decrypt.btn.browse"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        match pick_sm2_key_file_native() {
-                                            Ok(Some(path)) => {
-                                                this.sm2_keypath_input.update(cx, |inp, cx| {
+                                        this.open_key_file_dialog(
+                                            crate::i18n::tr(
+                                                "选择国密 SM2 加密私钥文件（.pem / .key / .der）",
+                                            ),
+                                            window,
+                                            cx,
+                                            |app, path, window, cx| {
+                                                app.sm2_keypath_input.update(cx, |inp, cx| {
                                                     inp.set_value(path, window, cx);
                                                 });
                                                 cx.notify();
-                                            }
-                                            Ok(None) => {}
-                                            Err(err) => {
-                                                this.sslkeylog_status = crate::tr_fmt!(
-                                                    "打开文件对话框失败：{err}",
-                                                    "File dialog failed: {err}"
-                                                );
-                                                cx.notify();
-                                            }
-                                        }
+                                            },
+                                        );
                                     })),
                             )
                             .child(
@@ -19474,19 +19481,7 @@ impl WirefinApp {
                                                     .border_color(pal.border_strong)
                                             })
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                match pick_capture_file_native() {
-                                                    Ok(Some(path)) => {
-                                                        this.load_capture_path(&path, cx)
-                                                    }
-                                                    Ok(None) => {}
-                                                    Err(err) => {
-                                                        this.update_status = crate::tr_fmt!(
-                                                            "打开文件对话框失败：{err}",
-                                                            "File dialog failed: {err}"
-                                                        );
-                                                        cx.notify();
-                                                    }
-                                                }
+                                                this.open_capture_file_dialog(cx);
                                             }))
                                             .child(wf_icon(IconName::FolderOpen, tokens::ICON_SM))
                                             .child(self.t("welcome.open_file")),
@@ -19767,135 +19762,28 @@ fn classify_field_anomaly(
     None
 }
 
-fn pick_capture_file_native() -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::process::Command;
-        let prompt = crate::i18n::tr("选择 .pcap / .pcapng 抓包文件").replace('"', "\\\"");
-        let script = format!(
-            "try\nPOSIX path of (choose file with prompt \"{prompt}\" of type {{\"pcap\", \"pcapng\", \"cap\"}})\non error number -128\nreturn \"\"\nend try"
-        );
-        let output = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(stderr.trim().to_string());
-        }
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if path.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(path))
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(crate::i18n::tr("当前平台暂未实现原生文件对话框").to_string())
-    }
+fn default_dialog_directory() -> std::path::PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
-fn pick_sslkeylog_file_native() -> Result<Option<String>, String> {
-    pick_generic_key_file_native(crate::i18n::tr("选择密钥日志文件（SSLKEYLOGFILE）"))
+fn ensure_pcapng_extension(mut path: std::path::PathBuf) -> std::path::PathBuf {
+    let has_cap_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pcapng") || ext.eq_ignore_ascii_case("pcap"));
+    if !has_cap_ext {
+        let mut os = path.into_os_string();
+        os.push(".pcapng");
+        path = std::path::PathBuf::from(os);
+    }
+    path
 }
 
-fn pick_sm2_key_file_native() -> Result<Option<String>, String> {
-    pick_generic_key_file_native(crate::i18n::tr(
-        "选择国密 SM2 加密私钥文件（.pem / .key / .der）",
-    ))
-}
-
-fn pick_generic_key_file_native(prompt_text: &str) -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::process::Command;
-        let prompt = prompt_text.replace('"', "\\\"");
-        let script = format!(
-            "try\nPOSIX path of (choose file with prompt \"{prompt}\")\non error number -128\nreturn \"\"\nend try"
-        );
-        let output = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(stderr.trim().to_string());
-        }
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if path.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(path))
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = prompt_text;
-        Err(crate::i18n::tr("当前平台暂未实现原生文件对话框").to_string())
-    }
-}
-
-fn pick_save_pcapng_path_native(default_name: &str) -> Result<Option<String>, String> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::process::Command;
-        let prompt = crate::i18n::tr("选择导出保存位置").replace('"', "\\\"");
-        let safe_default = default_name.replace('"', "");
-        let script = format!(
-            "try\nPOSIX path of (choose file name with prompt \"{prompt}\" default name \"{safe_default}\")\non error number -128\nreturn \"\"\nend try"
-        );
-        let output = Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(stderr.trim().to_string());
-        }
-        let mut path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if path.is_empty() {
-            Ok(None)
-        } else {
-            if !path.ends_with(".pcapng") && !path.ends_with(".pcap") {
-                path.push_str(".pcapng");
-            }
-            Ok(Some(path))
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = default_name;
-        Err(crate::i18n::tr("当前平台暂未实现原生文件保存对话框").to_string())
-    }
-}
-
-fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        let status = child.wait().map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(crate::i18n::tr("pbcopy 退出异常").to_string())
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = text;
-        Err(crate::i18n::tr("当前平台暂未实现剪贴板写入").to_string())
-    }
+fn copy_text_to_clipboard(text: &str, cx: &App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
 }
 
 fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
@@ -19920,7 +19808,7 @@ fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
 }
 
 fn load_capture_interfaces() -> Vec<InterfaceInfo> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if let Ok(ifaces) = wirefin_capture::list_live_interfaces()
             && !ifaces.is_empty()
