@@ -92,9 +92,9 @@ pub mod tokens {
     pub const FLOWS_DEFAULT_W: Pixels = px(300.);
     pub const FLOWS_MIN_W: Pixels = px(240.);
     pub const FLOWS_MAX_W: Pixels = px(440.);
-    pub const PACKET_DEFAULT_W: Pixels = px(440.);
-    pub const PACKET_MIN_W: Pixels = px(340.);
-    pub const PACKET_MAX_W: Pixels = px(640.);
+    pub const PACKET_DEFAULT_W: Pixels = px(460.);
+    pub const PACKET_MIN_W: Pixels = px(380.);
+    pub const PACKET_MAX_W: Pixels = px(680.);
     pub const AI_DEFAULT_W: Pixels = px(340.);
     pub const AI_MIN_W: Pixels = px(280.);
     pub const AI_MAX_W: Pixels = px(480.);

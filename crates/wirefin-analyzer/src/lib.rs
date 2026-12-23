@@ -315,6 +315,71 @@ mod tests {
     }
 
     #[test]
+    fn keeps_trailing_fin_ack_in_connection_close_and_merges_tls_handshake_fragments() {
+        let c = [10, 0, 0, 2];
+        let s = [10, 0, 0, 10];
+        let t0 = 3_000_000_000u64;
+
+        // 1) HTTP followed by FIN + FIN + trailing ACK -> trailing ACK must stay in ConnectionClose
+        let http_close_pkts = vec![
+            eth_ipv4_tcp(
+                1,
+                t0,
+                c,
+                s,
+                59888,
+                80,
+                10,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"GET /ping HTTP/1.1\r\nHost: api.local\r\n\r\n",
+            ),
+            eth_ipv4_tcp(
+                2,
+                t0 + 5_000_000,
+                s,
+                c,
+                80,
+                59888,
+                50,
+                TcpFlags::PSH | TcpFlags::ACK,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_tcp(3, t0 + 6_000_000, c, s, 59888, 80, 49, TcpFlags::FIN | TcpFlags::ACK, &[]),
+            eth_ipv4_tcp(4, t0 + 7_000_000, s, c, 80, 59888, 88, TcpFlags::FIN | TcpFlags::ACK, &[]),
+            eth_ipv4_tcp(5, t0 + 8_000_000, c, s, 59888, 80, 50, TcpFlags::ACK, &[]),
+        ];
+        let flows = analyze_packets(&http_close_pkts);
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].stages.len(), 2);
+        assert_eq!(flows[0].stages[0].kind, StageKind::HttpExchange { index: 1 });
+        assert_eq!(flows[0].stages[1].kind, StageKind::ConnectionClose);
+        assert_eq!(flows[0].stages[1].packets.len(), 3);
+
+        // 2) TLS ClientHello split across 2 segments + ACK + ServerHello + bulk client data
+        let ch = [0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0x00, 0x00, 0x0c, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let sh = [0x16, 0x03, 0x03, 0x00, 0x06, 0x02, 0x00, 0x00, 0x02, 0x03, 0x03];
+        let tls_pkts = vec![
+            eth_ipv4_tcp(10, t0, c, s, 59883, 443, 1, TcpFlags::PSH | TcpFlags::ACK, &ch),
+            eth_ipv4_tcp(11, t0 + 1_000_000, c, s, 59883, 443, 22, TcpFlags::PSH | TcpFlags::ACK, b"ch-tail"),
+            eth_ipv4_tcp(12, t0 + 2_000_000, s, c, 443, 59883, 1, TcpFlags::ACK, &[]),
+            eth_ipv4_tcp(13, t0 + 40_000_000, s, c, 443, 59883, 1, TcpFlags::PSH | TcpFlags::ACK, &sh),
+            eth_ipv4_tcp(14, t0 + 41_000_000, c, s, 59883, 443, 29, TcpFlags::ACK, &[]),
+            eth_ipv4_tcp(15, t0 + 45_000_000, c, s, 59883, 443, 29, TcpFlags::ACK, &[0xaa; 200]),
+        ];
+        let tls_flows = analyze_packets(&tls_pkts);
+        assert_eq!(tls_flows.len(), 1);
+        assert_eq!(tls_flows[0].stages.len(), 2);
+        assert_eq!(tls_flows[0].stages[0].kind, StageKind::TlsHandshake);
+        assert_eq!(tls_flows[0].stages[0].packets.len(), 5);
+        assert_eq!(
+            tls_flows[0].stages[0].packets[0].pair_id,
+            tls_flows[0].stages[0].packets[3].pair_id
+        );
+        assert_eq!(tls_flows[0].stages[1].kind, StageKind::DataTransfer);
+        assert_eq!(tls_flows[0].stages[1].packets.len(), 1);
+    }
+
+    #[test]
     fn detects_tcp_rejected_and_tls_fatal_alert() {
         let c = [10, 0, 0, 2];
         let s = [10, 0, 0, 11];

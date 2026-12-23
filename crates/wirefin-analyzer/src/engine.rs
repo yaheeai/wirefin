@@ -6,7 +6,7 @@ use wirefin_core::{
     AppProto, BreakEvent, BreakKind, Direction, Endpoint, FlowChain, FlowId, FlowKey, FlowStage,
     RawPacket, Severity, StageId, StageKind, TransportProto,
 };
-use wirefin_protocol::{ParsedPacket, parse_packet};
+use wirefin_protocol::{ParsedPacket, extract_tcp_segment_info, parse_packet};
 
 const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
 
@@ -98,6 +98,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut prev_ns = start_ns;
     let mut next_pair_id = 1u64;
     let mut handshake_pair: Option<u64> = None;
+    let mut tls_handshake_pair: Option<u64> = None;
     let mut dns_pending: HashMap<u16, u64> = HashMap::new();
     let mut http_pending: VecDeque<u64> = VecDeque::new();
     let mut seen_tcp_segs: HashSet<(bool, u32, usize)> = HashSet::new();
@@ -106,6 +107,9 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut http_index = 0u32;
     let mut saw_syn = false;
     let mut handshake_complete = false;
+    let mut saw_fin = false;
+    let mut in_tls_handshake = false;
+    let mut saw_tls_server_hello = false;
     let mut awaiting_http_response = false;
     let mut retrans_count = 0u32;
     let mut break_flag: Option<String> = None;
@@ -157,13 +161,16 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             }
         }
 
-        // Duplicate TCP segment detection (retransmission / retry)
-        let payload_len = pkt
-            .decoded
-            .payload_preview
-            .as_ref()
-            .map(|s| s.len())
-            .unwrap_or(0);
+        // Duplicate TCP segment detection (retransmission / retry) using exact byte-level TCP payload length
+        let payload_len = extract_tcp_segment_info(&pkt.decoded)
+            .map(|(_, r)| r.len())
+            .unwrap_or_else(|| {
+                pkt.decoded
+                    .payload_preview
+                    .as_ref()
+                    .map(|s| s.len())
+                    .unwrap_or(0)
+            });
         if let (Some(seq), Some(flags)) = (pkt.tcp_seq, pkt.tcp_flags)
             && (flags.syn() || flags.fin() || payload_len > 0)
             && !seen_tcp_segs.insert((is_client, seq, payload_len))
@@ -241,9 +248,15 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                     StageKind::ConnectionClose
                 }
             } else if flags.fin() {
+                saw_fin = true;
+                in_tls_handshake = false;
+                StageKind::ConnectionClose
+            } else if saw_fin && pkt.app_proto != AppProto::Http1 && pkt.app_proto != AppProto::Tls {
+                // Keep trailing FIN ACKs inside ConnectionClose instead of falling back into HTTP #N
                 StageKind::ConnectionClose
             } else if pkt.app_proto == AppProto::Tls {
                 if let Some((code, ref desc)) = pkt.l7_meta.tls_alert_fatal {
+                    in_tls_handshake = false;
                     break_flag = Some(format!("TLS {code}"));
                     break_event = Some(BreakEvent {
                         kind: BreakKind::TlsFatalAlert {
@@ -256,11 +269,23 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                     });
                     StageKind::TlsHandshake
                 } else if pkt.decoded.summary.starts_with("TLS Application Data") {
+                    in_tls_handshake = false;
                     StageKind::DataTransfer
                 } else {
+                    in_tls_handshake = true;
+                    if pkt.decoded.summary.contains("ServerHello") {
+                        saw_tls_server_hello = true;
+                    }
+                    let pid = *tls_handshake_pair.get_or_insert_with(|| {
+                        let id = next_pair_id;
+                        next_pair_id += 1;
+                        id
+                    });
+                    pkt.decoded.pair_id = Some(pid);
                     StageKind::TlsHandshake
                 }
             } else if pkt.app_proto == AppProto::Http1 {
+                in_tls_handshake = false;
                 if pkt.l7_meta.http_method.is_some() {
                     http_index += 1;
                     awaiting_http_response = true;
@@ -282,6 +307,16 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 handshake_complete = true;
                 pkt.decoded.pair_id = handshake_pair;
                 StageKind::TcpHandshake
+            } else if in_tls_handshake {
+                // Keep ClientHello continuation fragments, handshake ACKs, and server handshake
+                // flight continuations inside the single TLS Handshake stage; exit once client
+                // starts sending post-ServerHello bulk payload data.
+                if !saw_tls_server_hello || !is_client || payload_len == 0 {
+                    StageKind::TlsHandshake
+                } else {
+                    in_tls_handshake = false;
+                    StageKind::DataTransfer
+                }
             } else if http_index > 0 {
                 // Keep HTTP body continuation segments and accompanying pure TCP ACKs inside
                 // the owning HTTP exchange instead of splitting it with `Data Transfer` blocks.

@@ -10,8 +10,8 @@ use wirefin_core::{
 };
 use wirefin_protocol::{
     DecodedPayload, H2FrameSummary, HttpMessage, HttpTransaction, HttpVersion, ReassembledStream,
-    StreamSegment, decode_payload, dissect_http1_streams, dissect_http2_streams, looks_like_http1,
-    looks_like_http2, reassemble_tcp_flow,
+    StreamSegment, decode_payload, dissect_http1_streams, dissect_http2_streams,
+    extract_tcp_segment_info, looks_like_http1, looks_like_http2, reassemble_tcp_flow,
 };
 
 use crate::tls_decrypt::TlsDecryptResult;
@@ -620,7 +620,11 @@ fn packet_mentions_h2_alpn(pkt: &DecodedPacket) -> bool {
     })
 }
 
-/// Returns `true` when `pkt` is a zero-payload pure TCP ACK (non-SYN/FIN/RST, non-retransmission).
+/// Returns `true` ONLY when `pkt` is a strict zero-payload pure TCP ACK (non-SYN/FIN/RST,
+/// non-retransmission, no L7 layer, and byte-level TCP payload length == 0).
+///
+/// Full-MTU `[ACK]` segments carrying encrypted TLS/TCP continuation bytes (e.g. 1514B) have
+/// non-zero TCP payload length and will NEVER be misclassified as pure ACKs.
 pub fn is_pure_tcp_ack(pkt: &DecodedPacket) -> bool {
     if !matches!(pkt.direction, Direction::Outbound | Direction::Inbound) {
         return false;
@@ -631,7 +635,13 @@ pub fn is_pure_tcp_ack(pkt: &DecodedPacket) -> bool {
     if pkt.layers.iter().any(|l| l.level == LayerLevel::L7) {
         return false;
     }
-    pkt.summary.starts_with("TCP ") && pkt.summary.ends_with("[ACK]")
+    if !(pkt.summary.starts_with("TCP ") && pkt.summary.ends_with("[ACK]")) {
+        return false;
+    }
+    match extract_tcp_segment_info(pkt) {
+        Some((_, payload_range)) => payload_range.is_empty(),
+        None => false,
+    }
 }
 
 /// Resolves the true physical `(src, dst, is_from_client)` endpoints of `pkt` within `flow`,
@@ -1111,6 +1121,11 @@ mod tests {
         let mut ack_pkt = make_flow_packet(11, Direction::Outbound, 1, 54321, 443, b"");
         ack_pkt.summary = "TCP 54321 -> 443 [ACK]".to_string();
         assert!(is_pure_tcp_ack(&ack_pkt));
+
+        // 1514B bulk TCP [ACK] carrying encrypted TLS continuation bytes MUST NOT be treated as pure ACK
+        let mut bulk_ack_pkt = make_flow_packet(13, Direction::Outbound, 100, 54321, 443, &[0xfe; 1448]);
+        bulk_ack_pkt.summary = "TCP 54321 -> 443 [ACK]".to_string();
+        assert!(!is_pure_tcp_ack(&bulk_ack_pkt));
 
         let mut rst_pkt = make_flow_packet(12, Direction::Error, 2, 443, 54321, b"");
         rst_pkt.summary = "TCP 443 -> 54321 [RST, ACK]".to_string();

@@ -6676,15 +6676,20 @@ impl WirefinApp {
                     }
                 }
             }
-            // Fallback to pair_id correlation (DNS / TCP handshake / single-packet HTTP)
+            // Fallback to pair_id correlation (TCP 3-way handshake / TLS handshake / DNS / single-packet HTTP)
             if bracket_start.is_none() || bracket_end.is_none() {
                 let mut pair_first: HashMap<u64, usize> = HashMap::new();
+                let mut active_pair: Option<u64> = None;
                 for (ri, pkt) in visible_pkts.iter().enumerate() {
                     if let Some(pr) = pkt.pair_id {
-                        if let Some(&first_i) = pair_first.get(&pr) {
+                        if let Some(target_pr) = active_pair {
+                            if pr == target_pr {
+                                bracket_end = Some(ri);
+                            }
+                        } else if let Some(&first_i) = pair_first.get(&pr) {
+                            active_pair = Some(pr);
                             bracket_start = Some(first_i);
                             bracket_end = Some(ri);
-                            break;
                         } else {
                             pair_first.insert(pr, ri);
                         }
@@ -6700,19 +6705,14 @@ impl WirefinApp {
                     .iter()
                     .any(|p| selected_pkt_id == Some(p.id))
             });
-            let bracket_line_col = if bracket_active {
-                pal.blue
-            } else {
+            let bracket_line_col = if !bracket_active {
                 pal.border_strong
-            };
-            let bracket_end_col = if st_has_err {
+            } else if st_has_err {
                 err_color
             } else if st_has_warn {
                 warn_color
-            } else if bracket_active {
-                in_color
             } else {
-                pal.border_strong
+                pal.blue
             };
 
             for (ri, pkt) in visible_pkts.iter().enumerate() {
@@ -6811,16 +6811,16 @@ impl WirefinApp {
                     }
                 };
 
-                // Build crisp 16px bracket rail cell (┌ / │ / ├ / └)
-                let mut rail_cell = div().relative().w(px(16.)).h_full().flex_shrink_0();
+                // Build lightweight 12px hairline bracket rail (┌ / │ / ├ / └, no circles)
+                let mut rail_cell = div().relative().w(px(12.)).h_full().flex_shrink_0();
                 if let Some((bs, be)) = bracket_span {
                     if ri == bs {
                         rail_cell = rail_cell
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(6.))
-                                    .top(px(15.))
+                                    .left(px(4.))
+                                    .top(px(14.))
                                     .bottom_0()
                                     .w(px(1.5))
                                     .bg(bracket_line_col),
@@ -6828,60 +6828,38 @@ impl WirefinApp {
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(6.))
+                                    .left(px(4.))
                                     .top(px(14.))
-                                    .w(px(8.))
+                                    .w(px(6.))
                                     .h(px(1.5))
                                     .bg(bracket_line_col),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(px(4.))
-                                    .top(px(12.))
-                                    .size(px(5.))
-                                    .rounded_full()
-                                    .bg(if bracket_active {
-                                        out_color
-                                    } else {
-                                        pal.blue_bd
-                                    }),
                             );
                     } else if ri == be {
                         rail_cell = rail_cell
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(6.))
+                                    .left(px(4.))
                                     .top_0()
-                                    .h(px(15.))
+                                    .h(px(15.5))
                                     .w(px(1.5))
                                     .bg(bracket_line_col),
                             )
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(6.))
-                                    .top(px(14.))
-                                    .w(px(8.))
-                                    .h(px(1.5))
-                                    .bg(bracket_end_col),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
                                     .left(px(4.))
-                                    .top(px(12.))
-                                    .size(px(5.))
-                                    .rounded_full()
-                                    .bg(bracket_end_col),
+                                    .top(px(14.))
+                                    .w(px(6.))
+                                    .h(px(1.5))
+                                    .bg(bracket_line_col),
                             );
                     } else if ri > bs && ri < be {
                         rail_cell = rail_cell
                             .child(
                                 div()
                                     .absolute()
-                                    .left(px(6.))
+                                    .left(px(4.))
                                     .top_0()
                                     .bottom_0()
                                     .w(px(1.5))
@@ -6891,9 +6869,9 @@ impl WirefinApp {
                                 el.child(
                                     div()
                                         .absolute()
-                                        .left(px(7.))
+                                        .left(px(5.5))
                                         .top(px(14.))
-                                        .w(px(7.))
+                                        .w(px(4.5))
                                         .h(px(1.5))
                                         .bg(bracket_line_col),
                                 )
@@ -7177,8 +7155,8 @@ impl WirefinApp {
         let client_ep_str = flow.key.client.to_string();
         let server_ep_str = flow.key.server.to_string();
         let (dir_arrow, dir_arrow_col) = match selected_from_client {
-            Some(true) => ("──▶", out_color),
-            Some(false) => ("◀──", in_color),
+            Some(true) => ("→", out_color),
+            Some(false) => ("←", in_color),
             None => ("↔", muted),
         };
         let hide_ack_active = self.timeflow_hide_pure_ack;
@@ -7188,13 +7166,16 @@ impl WirefinApp {
 
         v_flex()
             .size_full()
+            .min_w_0()
             .overflow_hidden()
             .bg(bg)
             .child(
                 h_flex()
                     .h(px(36.))
                     .px_3()
-                    .gap_2()
+                    .gap(tokens::SPACE_1_5)
+                    .min_w_0()
+                    .overflow_hidden()
                     .justify_between()
                     .items_center()
                     .border_b_1()
@@ -7204,6 +7185,7 @@ impl WirefinApp {
                             .id("pane-drag-timeflow")
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .gap(tokens::SPACE_1_5)
                             .items_center()
                             .cursor_grab()
@@ -7228,7 +7210,8 @@ impl WirefinApp {
                             .when(show_distinct_service, |el| {
                                 el.child(
                                     div()
-                                        .flex_shrink_0()
+                                        .max_w(px(150.))
+                                        .truncate()
                                         .text_size(tokens::FONT_COMPACT)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(pal.fg)
@@ -7334,7 +7317,7 @@ impl WirefinApp {
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .gap(px(5.))
+                            .gap(tokens::SPACE_1)
                             .items_center()
                             .when(tx_count > 0, |el| {
                                 el.child(
@@ -7370,7 +7353,7 @@ impl WirefinApp {
                                     div()
                                         .id("btn-hide-ack")
                                         .h(px(26.))
-                                        .px(px(8.))
+                                        .px(px(7.))
                                         .flex()
                                         .items_center()
                                         .rounded(tokens::RADIUS_MD)
@@ -7408,7 +7391,7 @@ impl WirefinApp {
                                 div()
                                     .id("btn-follow-stream")
                                     .h(px(26.))
-                                    .px(px(8.))
+                                    .px(px(7.))
                                     .flex()
                                     .items_center()
                                     .rounded(tokens::RADIUS_MD)
@@ -7429,7 +7412,7 @@ impl WirefinApp {
                                 div()
                                     .id("btn-tcp-trend")
                                     .h(px(26.))
-                                    .px(px(8.))
+                                    .px(px(7.))
                                     .flex()
                                     .items_center()
                                     .rounded(tokens::RADIUS_MD)
@@ -7450,7 +7433,7 @@ impl WirefinApp {
                                 div()
                                     .id("time-mode")
                                     .h(px(26.))
-                                    .px(px(8.))
+                                    .px(px(7.))
                                     .flex()
                                     .items_center()
                                     .rounded(tokens::RADIUS_MD)
@@ -7523,7 +7506,7 @@ impl WirefinApp {
                     .text_size(tokens::FONT_CAPTION)
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(muted)
-                    .child(div().w(px(16.)).flex_shrink_0())
+                    .child(div().w(px(12.)).flex_shrink_0())
                     .child(div().w(px(48.)).flex_shrink_0().truncate().child(self.t("detail.col_seq")))
                     .child(div().w(px(68.)).flex_shrink_0().truncate().child(self.t("detail.col_time")))
                     .child(
@@ -8557,11 +8540,11 @@ impl WirefinApp {
 
         for row in hex_rows {
             let addr = format!("{:04x}", row.base_offset);
-            let mut byte_cells = h_flex().gap(px(2.)).flex_shrink_0();
+            let mut byte_cells = h_flex().gap(px(1.5)).flex_shrink_0();
             let mut ascii_cells = h_flex().flex_shrink_0();
             for col in 0..16usize {
                 if col == 8 {
-                    byte_cells = byte_cells.child(div().w(px(6.)));
+                    byte_cells = byte_cells.child(div().w(px(5.)));
                 }
                 if let Some((offset, b)) = row.bytes.get(col).copied() {
                     let focused = focus_range.is_some_and(|r| r.contains(offset));
@@ -8570,7 +8553,7 @@ impl WirefinApp {
                     byte_cells = byte_cells.child(
                         div()
                             .id(("hex-b", offset))
-                            .w(px(16.))
+                            .w(px(15.))
                             .flex()
                             .justify_center()
                             .rounded(tokens::RADIUS_XS)
@@ -8592,7 +8575,7 @@ impl WirefinApp {
                     );
                     ascii_cells = ascii_cells.child(
                         div()
-                            .w(px(7.))
+                            .w(px(6.5))
                             .bg(cell_bg)
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_COMPACT)
@@ -8604,16 +8587,16 @@ impl WirefinApp {
                             .child(SharedString::from(ascii_glyph(b).to_string())),
                     );
                 } else {
-                    byte_cells = byte_cells.child(div().w(px(16.)));
-                    ascii_cells = ascii_cells.child(div().w(px(7.)));
+                    byte_cells = byte_cells.child(div().w(px(15.)));
+                    ascii_cells = ascii_cells.child(div().w(px(6.5)));
                 }
             }
             hex_grid = hex_grid.child(
                 h_flex()
-                    .gap_2()
+                    .gap(tokens::SPACE_1_5)
                     .child(
                         div()
-                            .w(px(34.))
+                            .w(px(32.))
                             .flex_shrink_0()
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_COMPACT)
@@ -8642,6 +8625,8 @@ impl WirefinApp {
 
         v_flex()
             .size_full()
+            .min_w_0()
+            .overflow_hidden()
             .bg(bg)
             .child(
                 h_flex()
@@ -11195,6 +11180,8 @@ impl WirefinApp {
             .id(("dock-pane-wrap", kind as usize))
             .relative()
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .overflow_hidden()
             .on_drag_move(cx.listener(
                 move |this, ev: &DragMoveEvent<PaneDragPayload>, _window, cx| {
@@ -11311,7 +11298,21 @@ impl WirefinApp {
                 self.wrap_dockable_pane(*pane, body, active_drag, cx)
             }
             LayoutNode::Split { axis, children } => {
-                let group_key = (self.layout_version << 16) ^ path_id;
+                // Include a deterministic child-composition signature in the resizable group key
+                // so toggling the Packet or AI pane never reuses stale N-1 panel widths and causes
+                // a 1-frame jump on the next hover/repaint.
+                let mut child_sig = 0u64;
+                for ch in children {
+                    let code = match ch {
+                        LayoutNode::Leaf { pane } => (*pane as u64) + 1,
+                        LayoutNode::Split { axis, .. } => match axis {
+                            SplitAxis::Horizontal => 9,
+                            SplitAxis::Vertical => 10,
+                        },
+                    };
+                    child_sig = child_sig.wrapping_mul(17).wrapping_add(code);
+                }
+                let group_key = (self.layout_version << 32) ^ (child_sig << 16) ^ path_id;
                 let mut group = match axis {
                     SplitAxis::Horizontal => h_resizable(("wf-split-h", group_key)),
                     SplitAxis::Vertical => v_resizable(("wf-split-v", group_key)),
