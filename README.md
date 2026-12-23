@@ -1,131 +1,231 @@
-<p align="left">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/wirefin-lockup-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/brand/wirefin-lockup-light.svg">
-    <img alt="Wirefin" src="assets/brand/wirefin-lockup-light.svg" height="56">
+    <img alt="Wirefin" src="assets/brand/wirefin-lockup-light.svg" height="60">
   </picture>
 </p>
 
-用 Rust + GPUI 原生构建的会话链优先网络抓包、全协议深度拆包与 AI/MCP 排障工具。它不以一维包表为中心，而是把数据包重组为**会话链**，按 DNS → TCP → TLS/TLCP → L7 协议事务展示双向时序与括号关联线，并标出延迟热点、重传、协议报错与中断断口。
+<p align="center">
+  <strong>Flow-First Network Packet Analyzer, Deep Protocol Dissector &amp; AI/MCP Troubleshooting Workbench</strong>
+</p>
 
-## 核心能力
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-- **9 大企业级 L7 协议深度拆包**：HTTP/1.1（chunked / gzip / JSON / Form / Multipart）、HTTP/2（完整 RFC 7541 HPACK）、gRPC / Protobuf（无 `.proto` 启发式字段解码）、WebSocket、Redis（RESP2/RESP3）、MySQL、PostgreSQL（Simple + Extended Query）、Kafka（v0–v12 帧与关联）、Oracle TNS（含嵌套描述符与 ORA 报错）。
-- **TLS 1.2/1.3 与国密 TLCP 解密二次拆包**：支持 `SSLKEYLOGFILE`、PCAPNG DSB 内嵌密钥、国密 SM2 静态密钥 / SM4-CBC/GCM 解密，解密明文自动进入 9 大 L7 协议解析器。
-- **会话链与双视图工作台**：左栏平铺 / 按服务 / 按进程分组 + 前置 DNS 关联；中栏「报文 / 事务」双视图 + 轻量括号轨道线 + 隐藏纯 ACK；右栏 L7→L1 树、结构化载荷查看器与原始帧 / 重组流 / 解密明文多源 Hex 联动；支持任意拖拽分屏与悬浮 AI 窗口。
-- **双模式 MCP 服务（16 个工具）**：
-  - **免启动 `stdio` 模式**（零端口按需拉起，支持文件分析 + 4 个无头实时抓包工具 `list_interfaces / capture_live / start_capture / stop_capture`）；
-  - **本地回环实时 `HTTP` 模式**（严格仅绑定 `127.0.0.1` / `::1`，含 `Host`/`Origin` DNS Rebinding 防护与可选 Bearer Token，实时同步桌面抓包与解密明文）；
-  - **一键客户端接入**：内置支持 DeepSeek Harness (DSH)、Claude Code、Cursor、Codex、Gemini CLI、Antigravity 与 Claude Desktop，附 [scripts/install-mcp.sh](scripts/install-mcp.sh)。
-- **内置自主下钻 AI 助手**：支持 OpenAI / Anthropic / Gemini / Responses 4 种 API 协议及本机已安装 CLI Agent，流式思维链展示，并可自主调用本地只读取证工具深入定位根因。
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-007AFF.svg"></a>
+  <img alt="Rust 1.100+" src="https://img.shields.io/badge/rust-1.100%2B%20(Edition%202024)-orange.svg">
+  <img alt="Safe Rust" src="https://img.shields.io/badge/unsafe__code-forbid-28A745.svg">
+  <img alt="Platforms" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-555555.svg">
+  <img alt="MCP Tools" src="https://img.shields.io/badge/MCP-16%20Tools%20(stdio%20%2B%20HTTP)-7C3AED.svg">
+</p>
 
-## 文档
+---
 
-- [桌面端 UI 设计与工程规范](docs/UI_DESIGN_SPEC.md)
-- [技术架构与分阶段实施方案](docs/IMPLEMENTATION_PLAN.md)
-- [协议解析扩展指南](CONTRIBUTING_PROTOCOLS.md)
+**Wirefin** is a native desktop and CLI network analyzer built from scratch in **100% safe Rust (`unsafe_code = "forbid"`) + GPUI**.
 
-## 目录结构
+Instead of dumping thousands of flat packets into an overwhelming table, Wirefin reconstructs traffic into **correlated flow chains** — tracing **DNS → TCP → TLS/TLCP → L7 transactions** along a bidirectional timeline with transaction bracket rails, latency hotspots, retransmissions, protocol errors, and connection break points — while exposing the exact same deep forensic engine to **AI coding agents via MCP** and an autonomous built-in AI assistant.
 
-```text
-crates/
-  wirefin-core       统一领域模型、筛选与选区状态机
-  wirefin-protocol   L1–L7 零拷贝解析、TCP 重组、HPACK/HTTP2、9 大 L7 协议与统一事务模型
-  wirefin-analyzer   .pcap / .pcapng（含 DSB 密钥）读写、会话链聚合、阶段切分与断口诊断
-  wirefin-capture    跨平台抓包抽象（macOS 原生 libpcap + libproc 进程归因）
-  wirefin-ai         敏感凭据脱敏、多轮流式 HTTP/CLI 运行器、通用工具下钻协议与持久化
-  wirefin-mcp        双模式 MCP Server（stdio + 仅回环 Streamable HTTP，16 工具）与跨客户端安装器
-apps/
-  wirefin-desktop    GPUI 原生桌面端（可拖拽分屏工作台 + 悬浮 AI 助手 + 系统设置）
-  wirefin-cli        命令行工具（inspect / txs / search / expert / follow / interfaces / capture / mcp）
-scripts/
-  install-mcp.sh     一键链接 wirefin CLI 并向本机 AI 客户端注册 MCP
-docs/                UI 设计规范与实施方案
-fixtures/            内置确定性演示抓包样本（demo.pcapng）
-```
+## Key Capabilities
 
-## 本地构建与运行
+- **Flow-Chain-First Dual-View Workbench**
+  - **Left Pane**: Group flows flat, by service, or by local process (macOS `libproc`), with automatic upstream DNS correlation, pinning, and display-filter autocomplete (`ip.addr ==`, `tcp.port ==`, protocol & error filters).
+  - **Center Pane**: Switch between **Packet Timeline** and **L7 Transaction** views with lightweight bracket rails grouping request/response pairs, directional arrows, latency color coding (`<100ms` / `100–500ms` / `≥500ms`), and one-click *Hide Pure ACK*.
+  - **Right Pane**: L7→L1 protocol tree, structured JSON/SQL/Headers/Protobuf payload viewer, and synchronized Hex+ASCII across raw frames, reassembled TCP streams, and decrypted plaintext.
+  - **Flexible Workspace**: Drag-and-drop split panes, pop-out floating AI window, full light/dark themes, and bilingual UI (English / Simplified Chinese).
+- **9 Enterprise L7 Deep Dissectors**
+  - Full TCP stream reassembly feeding structured transaction parsers (see protocol matrix below).
+- **TLS 1.2/1.3 & GM TLCP Decryption + Secondary Dissection**
+  - Supports `SSLKEYLOGFILE`, embedded PCAPNG Decryption Secrets Blocks (DSB), and Chinese GM **TLCP** (`SM2` static key / `SM4-CBC` / `SM4-GCM`). Decrypted plaintext automatically flows back into all 9 L7 dissectors.
+- **Dual-Mode MCP Server (16 Forensic & Live-Capture Tools)**
+  - **Zero-Port `stdio` Mode**: Spawned on demand by your AI client without opening the desktop app; supports both offline `.pcap/.pcapng` analysis and **headless live packet capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).
+  - **Loopback-Only `Streamable HTTP` Mode**: Strictly bound to `127.0.0.1` / `::1` (rejects `0.0.0.0`), with `Host`/`Origin` DNS-rebinding defense and optional Bearer Token; shares live desktop captures and decrypted TLS/TLCP plaintext in real time.
+  - **One-Click Client Onboarding**: Built-in detection, config preview, and install/uninstall for **DeepSeek Harness (DSH)**, **Claude Code**, **Cursor**, **Codex**, **Gemini CLI**, **Antigravity**, and **Claude Desktop**, plus [scripts/install-mcp.sh](scripts/install-mcp.sh).
+- **Autonomous Built-In AI Assistant**
+  - Supports **OpenAI**, **Anthropic**, **Gemini**, and **OpenAI Responses** APIs alongside locally installed CLI agents.
+  - Streams reasoning/thought chains, strips secrets before upload, lets you drag flows/requests or reference `#flow_id`, and autonomously invokes local read-only forensic tools to pinpoint root causes.
 
-需要 Rust `1.100+`（Edition 2024，`unsafe_code = "forbid"`）。若本机同时安装了 Homebrew Rust 与 `rustup`，请显式指定 `rustup` stable 工具链：
+## Supported Protocols & Decryption
+
+| Layer / Protocol | Deep Dissection & Analysis Features |
+| :--- | :--- |
+| **HTTP/1.1** | Full TCP reassembly, `chunked` decoding, `gzip`/`deflate` decompression, JSON / Form / Multipart body viewer, request–response pairing & RTT |
+| **HTTP/2** | Complete RFC 7541 HPACK header decompression, stream multiplexing, frame decoding & transaction correlation |
+| **gRPC / Protobuf** | Length-prefixed framing, gRPC status & message extraction, schema-less heuristic Protobuf field decoding |
+| **WebSocket** | Frame opcode decoding, masking/unmasking, fragmented message reassembly & UTF-8 / JSON preview |
+| **Redis** | RESP2 & RESP3 command/response pairing, pipelining correlation, error detection & latency tracking |
+| **MySQL** | Client/server packet reassembly, SQL queries, prepared statements, result-set metadata & `ERR_Packet` diagnostics |
+| **PostgreSQL** | Simple Query & Extended Query (`Parse` / `Bind` / `Execute` / `Sync`) reconstruction, SQL extraction & `ErrorResponse` fields |
+| **Kafka** | Wire protocol v0–v12 request/response framing, CorrelationId pairing, ApiKey & Topic/Partition decoding |
+| **Oracle TNS** | TNS Connect/Data/Redirect packets, nested descriptors, SQL extraction & `ORA-xxxxx` error diagnostics |
+| **TLS 1.2 / 1.3 & TLCP** | Handshake/SNI/ALPN/Cipher analysis, `SSLKEYLOGFILE` & PCAPNG DSB decryption, GM TLCP (`SM2` / `SM4-CBC` / `SM4-GCM`) decryption + secondary L7 parsing |
+
+## Installation
+
+### Option 1: Download Prebuilt Releases
+
+Download the latest archive for your platform from **GitHub Releases**:
+
+- **macOS (Apple Silicon `aarch64-apple-darwin`)**: Extract `wirefin-v*-aarch64-apple-darwin.tar.gz`, drag `Wirefin.app` into `/Applications`, and optionally install the CLI (`wirefin`) into `/usr/local/bin`.
+  > **macOS First-Launch Note (Unsigned Open-Source Build)**
+  > Prebuilt open-source releases are currently ad-hoc signed without Apple notarization. If macOS Gatekeeper reports *"Wirefin is damaged and can't be opened"* or blocks launch, remove the quarantine attribute once:
+  > ```bash
+  > xattr -cr /Applications/Wirefin.app
+  > ```
+  > For live capture without `sudo` on macOS, install BPF permissions (`ChmodBPF` or `wirefin` in-app setup guide).
+- **Windows (`x86_64-pc-windows-msvc`)**: Extract `wirefin-v*-x86_64-pc-windows-msvc.zip` and run `wirefin-desktop.exe` or `wirefin.exe`.
+
+### Option 2: Build from Source
+
+Requires **Rust `1.100+`** (Edition 2024). If you have both Homebrew Rust and `rustup` installed on macOS, make sure to invoke the `rustup` stable toolchain:
 
 ```bash
+git clone https://github.com/<owner>/wirefin.git
+cd wirefin
+
 export RUSTC="$(rustup which --toolchain stable rustc)"
 export CARGO="$(rustup which --toolchain stable cargo)"
 export RUSTDOC="$(rustup which --toolchain stable rustdoc)"
 
-# 全量测试
+# Run the full workspace test suite
 "$CARGO" test --workspace
 
-# 编译 Release 客户端与 CLI
+# Build release Desktop app & CLI
 "$CARGO" build --release -p wirefin-desktop -p wirefin-cli
 
-# 启动桌面端
+# Launch Desktop directly
 ./target/release/wirefin-desktop
 ```
 
-## CLI 与 MCP 常用命令
+To package a native macOS application bundle (`target/release/Wirefin.app`) with app icon and `Info.plist`:
 
 ```bash
-# 查看离线抓包文件的会话链、协议分布或 JSON
-wirefin inspect fixtures/demo.pcapng [--protocol http] [--errors] [--json]
+./scripts/package-macos-app.sh
+open target/release/Wirefin.app
+```
 
-# 提取 9 大协议解码事务（含 JSON/SQL/Protobuf/报错与耗时）
-wirefin txs fixtures/demo.pcapng --flow 2 [--json]
+## MCP Server & AI Agent Integration
 
-# 全抓包深度检索 URL / SQL / Redis Key / Kafka Topic / ORA 报错 / JSON
-wirefin search fixtures/demo.pcapng "orders" [--json]
+Wirefin exposes **16 MCP tools** covering capture inspection (`open_capture`, `get_capture_summary`, `list_flows`, `get_flow_timeline`, `get_flow_transactions`, `search_payloads`, `get_expert_findings`, `get_packet_layers`, `get_packet_hex`, `follow_stream`, `get_dns_correlations`, `compare_flows`) and **headless live capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).
 
-# 全量网络与 L7 协议专家异常诊断排行
-wirefin expert fixtures/demo.pcapng [--severity error] [--json]
+### One-Click Installation Script
 
-# 追踪单条会话重组流（json / text / hex）
-wirefin follow fixtures/demo.pcapng 2 --format json
+```bash
+# Link the wirefin CLI and register stdio MCP across detected AI clients
+./scripts/install-mcp.sh
 
-# 列出可用网卡 & macOS 原生实时抓包（需 BPF 权限 / ChmodBPF）
-wirefin interfaces
-wirefin capture --iface en0 --duration 10 --out live.pcapng
+# Or register both zero-port stdio ("wirefin") and live loopback HTTP ("wirefin-live")
+./scripts/install-mcp.sh --both
 
-# MCP 双模式启动与一键安装
-wirefin mcp --stdio [--file fixtures/demo.pcapng]
-wirefin mcp --http 127.0.0.1:17890 [--token <secret>]
-./scripts/install-mcp.sh --both     # 同时注册 wirefin (stdio) 与 wirefin-live (http)
+# Check registration status across installed clients
 wirefin mcp status
 ```
 
-## 桌面端快捷键
+Supported clients for automatic detection & config generation (also available in **Settings → MCP Server**):
+- **DeepSeek Harness (DSH)** (`~/.dsh/profiles/desktop/cordis.patch.yml`)
+- **Claude Code** / **Cursor** / **Codex** / **Gemini CLI** / **Antigravity** / **Claude Desktop**
 
-| 分类 | macOS | Windows / Linux | 作用 |
+### Running MCP Manually
+
+```bash
+# Mode 1: Zero-port stdio (on-demand subprocess, works without opening Desktop)
+wirefin mcp --stdio
+wirefin mcp --stdio --file fixtures/demo.pcapng
+
+# Mode 2: Loopback-only Streamable HTTP (strictly 127.0.0.1 / ::1)
+wirefin mcp --http 127.0.0.1:17890
+wirefin mcp --http 127.0.0.1:17890 --token "<your-secret-token>"
+```
+
+## CLI Quickstart
+
+```bash
+# Inspect flows, protocol breakdown, or emit machine-readable JSON
+wirefin inspect fixtures/demo.pcapng [--protocol http] [--errors] [--json]
+
+# Extract decoded L7 transactions (JSON / SQL / Protobuf / errors / latency)
+wirefin txs fixtures/demo.pcapng --flow 2 [--json]
+
+# Deep search across URLs, SQL, Redis keys, Kafka topics, ORA errors & JSON bodies
+wirefin search fixtures/demo.pcapng "orders" [--json]
+
+# Ranked network & L7 expert diagnostics
+wirefin expert fixtures/demo.pcapng [--severity error] [--json]
+
+# Follow reassembled stream (json / text / hex)
+wirefin follow fixtures/demo.pcapng 2 --format json
+
+# List network interfaces & capture live traffic (macOS libpcap + libproc)
+wirefin interfaces
+wirefin capture --iface en0 --duration 10 --out live.pcapng
+```
+
+## Desktop Keyboard Shortcuts
+
+| Category | macOS | Windows / Linux | Action |
 | :--- | :--- | :--- | :--- |
-| 文件与捕获 | `⌘O` | `Ctrl+O` | 打开抓包文件（`.pcap / .pcapng`） |
-| 文件与捕获 | `⌘R` | `Ctrl+R` | 开始 / 停止实时抓包 |
-| 文件与捕获 | `⌘I` | `Ctrl+I` | 选择网卡与 BPF 过滤 |
-| 文件与捕获 | `⌘⇧E` / `⌘⌥E` | `Ctrl+Shift+E` / `Ctrl+Alt+E` | 导出当前会话 / 导出已筛选会话 |
-| 文件与捕获 | `⌘⇧W` | `Ctrl+Shift+W` | 清空当前捕获 |
-| 视图与导航 | `⌘F` / `/` | `Ctrl+F` / `/` | 聚焦过滤与 Display Filter 搜索 |
-| 视图与导航 | `P` | `P` | 置顶 / 取消置顶当前会话 |
-| 视图与导航 | `⌘⇧S` / `⌘⇧D` | `Ctrl+Shift+S` / `Ctrl+Shift+D` | 折叠/展开全部阶段 / 切换时间轴格式 |
-| 视图与导航 | `⌘⇧T` / `T` | `Ctrl+Shift+T` / `T` | 切换深浅色主题 |
-| 视图与导航 | `⌘⇧0` | `Ctrl+Shift+0` | 重置工作区布局 |
-| 深度分析 | `⌘⇧F` / `⌘⇧X` | `Ctrl+Shift+F` / `Ctrl+Shift+X` | 追踪流（Follow Stream）/ 专家异常信息 |
-| 深度分析 | `⌘⇧G` / `⌘⇧L` | `Ctrl+Shift+G` / `Ctrl+Shift+L` | 协议与端点统计 / TCP 趋势图 |
-| 深度分析 | `⌘⇧K` / `⌘⇧M` | `Ctrl+Shift+K` / `Ctrl+Shift+M` | 导入解密密钥（TLS/TLCP）/ MCP 服务设置 |
-| AI 与系统 | `⌘⇧A` / `A` | `Ctrl+Shift+A` / `A` | 显示 / 收起 AI 助手面板 |
-| AI 与系统 | `⌘⌥A` | `Ctrl+Alt+A` | 切换 AI 悬浮 / 停靠窗口 |
-| AI 与系统 | `Enter` / `⇧Enter` | `Enter` / `Shift+Enter` | AI 对话框发送消息 / 换行 |
-| AI 与系统 | `⌘,` / `⌘/` | `Ctrl+,` / `Ctrl+/` | 打开系统设置 / 键盘快捷键一览 |
-| AI 与系统 | `Esc` | `Esc` | 关闭菜单 / 下拉 / 弹窗 / 清除 Hex 锁定 / 收起包详情 |
+| File & Capture | `⌘O` | `Ctrl+O` | Open capture file (`.pcap` / `.pcapng`) |
+| File & Capture | `⌘R` | `Ctrl+R` | Start / stop live capture |
+| File & Capture | `⌘I` | `Ctrl+I` | Choose interface & BPF filter |
+| File & Capture | `⌘⇧E` / `⌘⌥E` | `Ctrl+Shift+E` / `Ctrl+Alt+E` | Export selected flow / filtered flows |
+| File & Capture | `⌘⇧W` | `Ctrl+Shift+W` | Clear current capture |
+| View & Navigation | `⌘F` / `/` | `Ctrl+F` / `/` | Focus filter & display-filter bar |
+| View & Navigation | `P` | `P` | Pin / unpin selected flow |
+| View & Navigation | `⌘⇧S` / `⌘⇧D` | `Ctrl+Shift+S` / `Ctrl+Shift+D` | Collapse/expand phases / toggle timeline format |
+| View & Navigation | `⌘⇧T` / `T` | `Ctrl+Shift+T` / `T` | Toggle light / dark theme |
+| View & Navigation | `⌘⇧0` | `Ctrl+Shift+0` | Reset workspace layout |
+| Deep Analysis | `⌘⇧F` / `⌘⇧X` | `Ctrl+Shift+F` / `Ctrl+Shift+X` | Follow Stream / Expert Findings |
+| Deep Analysis | `⌘⇧G` / `⌘⇧L` | `Ctrl+Shift+G` / `Ctrl+Shift+L` | Protocol & Endpoint Stats / TCP Trends |
+| Deep Analysis | `⌘⇧K` / `⌘⇧M` | `Ctrl+Shift+K` / `Ctrl+Shift+M` | Import Decryption Keys (TLS/TLCP) / MCP Settings |
+| AI & System | `⌘⇧A` / `A` | `Ctrl+Shift+A` / `A` | Show / hide AI Assistant |
+| AI & System | `⌘⌥A` | `Ctrl+Alt+A` | Toggle floating / docked AI window |
+| AI & System | `Enter` / `⇧Enter` | `Enter` / `Shift+Enter` | Send AI prompt / insert newline |
+| AI & System | `⌘,` / `⌘/` | `Ctrl+,` / `Ctrl+/` | Open Settings / Keyboard Shortcuts |
+| AI & System | `Esc` | `Esc` | Dismiss menus/popovers/modals, unlock Hex, or close inspector |
 
-单键快捷键（`/`、`P`、`T`、`A`）在输入框聚焦时自动暂停；`Esc` 与带 `⌘`/`Ctrl` 修饰键的快捷键全局有效。
+Single-key shortcuts (`/`, `P`, `T`, `A`) automatically pause while an input field is focused; `Esc` and `⌘`/`Ctrl` shortcuts work globally.
 
-## 里程碑进度
+## Architecture
 
-- [x] M1：Rust Workspace 骨架、GPUI 原生窗口、Apple HIG 规范与双端 CI（`.github/workflows/ci.yml`）
-- [x] M2：`L1–L7` 零拷贝解析、TCP 流重组、9 大 L7 协议（HTTP/1.1/2、gRPC/Protobuf、WebSocket、Redis、MySQL、PostgreSQL、Kafka、Oracle TNS）与 TLS/TLCP 解密二次拆包
-- [x] M3：GPUI 桌面分析工作台（分组/过滤/Display Filter、双视图时序与括号关联线、结构化载荷与多源 Hex、专家诊断与统计图表、拖拽分屏）
-- [x] M4：macOS 原生 `libpcap` + `libproc` 进程级实时抓包、桌面端一键抓包与 ChmodBPF 持久化授权（Windows Npcap 后端规划中）
-- [x] M5：双模式 MCP Server（16 工具、仅回环 HTTP + 免启动 stdio、无头抓包与跨客户端一键安装）、多轮自主下钻流式 AI 助手与安全脱敏
-- [ ] M6：500k 包性能压测、Windows Npcap 抓包后端与跨平台 `.dmg` / `.msi` 自动发布
+```text
+crates/
+  wirefin-core       Domain models, display-filter & selection state machine
+  wirefin-protocol   Zero-copy L1–L7 parsers, TCP reassembly, HPACK/HTTP2, 9 L7 dissectors, TLS/TLCP crypto
+  wirefin-analyzer   .pcap / .pcapng (with DSB secrets) I/O, flow-chain aggregation, phase splitting & diagnostics
+  wirefin-capture    Cross-platform capture abstraction (macOS native libpcap + libproc attribution)
+  wirefin-ai         Secret redaction, multi-turn streaming HTTP/CLI runners, tool-calling loop & session store
+  wirefin-mcp        Dual-mode MCP Server (stdio + loopback-only Streamable HTTP, 16 tools) & client installer
+apps/
+  wirefin-desktop    Native GPUI desktop workbench (resizable panes, floating AI assistant, settings)
+  wirefin-cli        CLI binary (inspect / txs / search / expert / follow / interfaces / capture / mcp)
+scripts/
+  install-mcp.sh     One-click wirefin CLI linker & multi-client MCP installer
+  package-macos-app.sh  Native macOS Wirefin.app bundle packager
+docs/                UI design spec & implementation plan
+fixtures/            Deterministic sample capture (demo.pcapng)
+```
 
-## 许可
+## Documentation
 
-Apache-2.0，见 [LICENSE](LICENSE)。
+- [Desktop UI Design & Engineering Spec](docs/UI_DESIGN_SPEC.md)
+- [Architecture & Phased Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
+- [Protocol Dissector Contribution Guide](CONTRIBUTING_PROTOCOLS.md)
+
+## Roadmap
+
+- [x] **M1**: Rust workspace skeleton, native GPUI shell, Apple HIG design tokens & cross-platform CI
+- [x] **M2**: Zero-copy L1–L7 parsers, TCP stream reassembly, 9 enterprise L7 dissectors & TLS/TLCP decryption
+- [x] **M3**: GPUI flow-chain desktop workbench (grouping, display filter, dual timeline/transaction views, bracket rails, structured payload & multi-source Hex, expert diagnostics, draggable splits)
+- [x] **M4**: macOS native `libpcap` + `libproc` process-attributed live capture & persistent ChmodBPF setup
+- [x] **M5**: Dual-mode 16-tool MCP server (`stdio` + loopback-only HTTP + headless capture + 7-client installer) & autonomous tool-calling AI assistant
+- [ ] **M6**: 500k-packet stress benchmarks, Windows Npcap live-capture backend, Linux packaging & automated `.dmg` / `.msi` installers
+
+## Contributing
+
+Contributions are welcome — especially new L7 protocol dissectors, Windows/Linux capture backends, and real-world anonymized `.pcapng` regression fixtures. Please see [CONTRIBUTING_PROTOCOLS.md](CONTRIBUTING_PROTOCOLS.md) to get started with protocol plugins.
+
+## License
+
+Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) for details.
