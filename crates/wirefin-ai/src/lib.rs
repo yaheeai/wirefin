@@ -12,8 +12,8 @@ pub use cli_detect::{
     discover_installed_cli_agents, is_cli_installed, sync_installed_cli_agents,
 };
 pub use config::{
-    AiSettings, ApiProtocol, CLI_DEFAULT_MODEL_LABEL, CliAgentConfig, CliAgentKind, EndpointSpec,
-    ProviderConfig, ProviderPreset,
+    AiSettings, ApiProtocol, CLI_DEFAULT_MODEL_LABEL, CliAgentConfig, CliAgentKind,
+    DefaultAiTarget, EndpointSpec, ProviderConfig, ProviderPreset,
 };
 pub use context::{AiAttachment, AiContextScope, build_flow_digest};
 pub use persist::{default_settings_path, load_settings, save_settings};
@@ -192,6 +192,7 @@ mod tests {
         p1.api_key_env = Some("MY_CUSTOM_KEY".to_string());
         p1.extra_headers = vec![("X-Title".to_string(), "Wirefin".to_string())];
         p1.timeout_secs = Some(90);
+        p1.verified = true;
         p1.enabled = false;
 
         let agent = CliAgentConfig {
@@ -204,15 +205,18 @@ mod tests {
             enabled: true,
         };
         let mut settings = AiSettings::new(vec![p1], vec![agent]);
-        settings.default_reply_model = Some(("custom-cn".to_string(), "qwen-max".to_string()));
+        settings.set_default_api("custom-cn", "qwen-max");
         settings.redaction_enabled = false;
 
         let json = persist::to_json(&settings);
         let loaded = persist::from_json(&json).expect("valid persisted JSON");
         assert!(!loaded.redaction_enabled);
         assert_eq!(
-            loaded.default_reply_model,
-            Some(("custom-cn".to_string(), "qwen-max".to_string()))
+            loaded.default_target,
+            Some(DefaultAiTarget::Api {
+                provider_id: "custom-cn".to_string(),
+                model: "qwen-max".to_string(),
+            })
         );
         assert_eq!(loaded.providers.len(), 1);
         assert_eq!(loaded.providers[0].display_name, "中文模型 \"网关\"");
@@ -235,8 +239,44 @@ mod tests {
             vec![("X-Title".to_string(), "Wirefin".to_string())]
         );
         assert_eq!(loaded.providers[0].timeout_secs, Some(90));
+        assert!(loaded.providers[0].verified);
         assert!(!loaded.providers[0].enabled);
         assert_eq!(loaded.cli_agents.len(), 1);
         assert_eq!(loaded.cli_agents[0].extra_args, vec!["--model", "sonnet"]);
+
+        // Single global default: switching to CLI cleanly replaces API default.
+        settings.set_default_cli("claude-cli");
+        assert!(settings.is_default_cli("claude-cli"));
+        assert!(!settings.is_default_api("custom-cn", "qwen-max"));
+        let loaded_cli = persist::from_json(&persist::to_json(&settings)).expect("cli json");
+        assert_eq!(
+            loaded_cli.default_target,
+            Some(DefaultAiTarget::Cli {
+                agent_id: "claude-cli".to_string(),
+            })
+        );
+
+        // One-time legacy v1 migration prunes untouched empty built-in seeds only.
+        let mut legacy = AiSettings::new(
+            vec![
+                ProviderConfig::from_preset("openai", ProviderPreset::OpenAi, Vec::new()),
+                {
+                    let mut ds = ProviderConfig::from_preset(
+                        "deepseek",
+                        ProviderPreset::DeepSeek,
+                        vec!["deepseek-chat".to_string()],
+                    );
+                    ds.api_key = Some("sk-ds".to_string());
+                    ds.verified = true;
+                    ds
+                },
+            ],
+            Vec::new(),
+        );
+        legacy.schema_version = 1;
+        assert!(legacy.prune_legacy_seed_providers());
+        assert_eq!(legacy.providers.len(), 1);
+        assert_eq!(legacy.providers[0].id, "deepseek");
+        assert_eq!(legacy.verified_api_models().len(), 1);
     }
 }

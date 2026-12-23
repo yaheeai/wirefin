@@ -37,57 +37,108 @@ impl ApiProtocol {
     }
 }
 
-/// Built-in provider presets for quick onboarding.
+/// Built-in provider templates shown in the "Add Provider" dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderPreset {
     #[default]
     OpenAi,
+    DeepSeek,
     Anthropic,
     GoogleGemini,
-    DeepSeek,
+    OpenRouter,
+    SiliconFlow,
+    QwenDashScope,
+    ZhipuGlm,
+    Moonshot,
     Ollama,
     Custom,
 }
 
 impl ProviderPreset {
+    pub const ALL: [Self; 11] = [
+        Self::OpenAi,
+        Self::DeepSeek,
+        Self::Anthropic,
+        Self::GoogleGemini,
+        Self::OpenRouter,
+        Self::SiliconFlow,
+        Self::QwenDashScope,
+        Self::ZhipuGlm,
+        Self::Moonshot,
+        Self::Ollama,
+        Self::Custom,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenAi => "OpenAI",
+            Self::DeepSeek => "DeepSeek",
             Self::Anthropic => "Anthropic",
             Self::GoogleGemini => "Google Gemini",
-            Self::DeepSeek => "DeepSeek",
-            Self::Ollama => "Ollama (Local)",
-            Self::Custom => "Custom",
+            Self::OpenRouter => "OpenRouter",
+            Self::SiliconFlow => "SiliconFlow (硅基流动)",
+            Self::QwenDashScope => "阿里云百炼 (Qwen)",
+            Self::ZhipuGlm => "智谱 AI (GLM)",
+            Self::Moonshot => "Moonshot (Kimi)",
+            Self::Ollama => "Ollama (本地)",
+            Self::Custom => "自定义服务商",
         }
     }
 
     pub fn default_protocol(self) -> ApiProtocol {
         match self {
-            Self::OpenAi | Self::DeepSeek | Self::Ollama | Self::Custom => {
-                ApiProtocol::OpenAiChatCompletions
-            }
             Self::Anthropic => ApiProtocol::AnthropicMessages,
             Self::GoogleGemini => ApiProtocol::GeminiGenerateContent,
+            Self::OpenAi
+            | Self::DeepSeek
+            | Self::OpenRouter
+            | Self::SiliconFlow
+            | Self::QwenDashScope
+            | Self::ZhipuGlm
+            | Self::Moonshot
+            | Self::Ollama
+            | Self::Custom => ApiProtocol::OpenAiChatCompletions,
         }
     }
 
     pub fn supported_protocols(self) -> &'static [ApiProtocol] {
         match self {
-            Self::OpenAi => &[
+            Self::OpenAi | Self::DeepSeek | Self::OpenRouter => &[
                 ApiProtocol::OpenAiChatCompletions,
                 ApiProtocol::OpenAiResponses,
             ],
             Self::Anthropic => &[ApiProtocol::AnthropicMessages],
             Self::GoogleGemini => &[ApiProtocol::GeminiGenerateContent],
-            Self::DeepSeek => &[ApiProtocol::OpenAiChatCompletions],
-            Self::Ollama => &[ApiProtocol::OpenAiChatCompletions],
+            Self::SiliconFlow
+            | Self::QwenDashScope
+            | Self::ZhipuGlm
+            | Self::Moonshot
+            | Self::Ollama => &[ApiProtocol::OpenAiChatCompletions],
             Self::Custom => &ApiProtocol::ALL,
+        }
+    }
+
+    pub fn default_env_var(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi => Some("OPENAI_API_KEY"),
+            Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::GoogleGemini => Some("GEMINI_API_KEY"),
+            Self::OpenRouter => Some("OPENROUTER_API_KEY"),
+            Self::SiliconFlow => Some("SILICONFLOW_API_KEY"),
+            Self::QwenDashScope => Some("DASHSCOPE_API_KEY"),
+            Self::ZhipuGlm => Some("ZHIPU_API_KEY"),
+            Self::Moonshot => Some("MOONSHOT_API_KEY"),
+            Self::Ollama | Self::Custom => None,
         }
     }
 
     pub fn default_endpoint(self) -> EndpointSpec {
         match self {
             Self::OpenAi => EndpointSpec::new(true, "api.openai.com", None, "/v1/chat/completions"),
+            Self::DeepSeek => {
+                EndpointSpec::new(true, "api.deepseek.com", None, "/v1/chat/completions")
+            }
             Self::Anthropic => EndpointSpec::new(true, "api.anthropic.com", None, "/v1/messages"),
             Self::GoogleGemini => EndpointSpec::new(
                 true,
@@ -95,8 +146,26 @@ impl ProviderPreset {
                 None,
                 "/v1beta/models",
             ),
-            Self::DeepSeek => {
-                EndpointSpec::new(true, "api.deepseek.com", None, "/v1/chat/completions")
+            Self::OpenRouter => {
+                EndpointSpec::new(true, "openrouter.ai", None, "/api/v1/chat/completions")
+            }
+            Self::SiliconFlow => {
+                EndpointSpec::new(true, "api.siliconflow.cn", None, "/v1/chat/completions")
+            }
+            Self::QwenDashScope => EndpointSpec::new(
+                true,
+                "dashscope.aliyuncs.com",
+                None,
+                "/compatible-mode/v1/chat/completions",
+            ),
+            Self::ZhipuGlm => EndpointSpec::new(
+                true,
+                "open.bigmodel.cn",
+                None,
+                "/api/paas/v4/chat/completions",
+            ),
+            Self::Moonshot => {
+                EndpointSpec::new(true, "api.moonshot.cn", None, "/v1/chat/completions")
             }
             Self::Ollama => {
                 EndpointSpec::new(false, "127.0.0.1", Some(11434), "/v1/chat/completions")
@@ -206,6 +275,8 @@ pub struct ProviderConfig {
     /// Optional request timeout in seconds (defaults to 60s).
     pub timeout_secs: Option<u32>,
     pub models: Vec<String>,
+    /// Whether this provider has passed a live connection test (or model refresh).
+    pub verified: bool,
     pub enabled: bool,
 }
 
@@ -221,17 +292,11 @@ impl ProviderConfig {
             models_url: None,
             proxy_url: None,
             api_key: None,
-            api_key_env: match preset {
-                ProviderPreset::Ollama => None,
-                ProviderPreset::OpenAi => Some("OPENAI_API_KEY".to_string()),
-                ProviderPreset::Anthropic => Some("ANTHROPIC_API_KEY".to_string()),
-                ProviderPreset::GoogleGemini => Some("GEMINI_API_KEY".to_string()),
-                ProviderPreset::DeepSeek => Some("DEEPSEEK_API_KEY".to_string()),
-                ProviderPreset::Custom => None,
-            },
+            api_key_env: preset.default_env_var().map(str::to_string),
             extra_headers: Vec::new(),
             timeout_secs: None,
             models,
+            verified: false,
             enabled: true,
         }
     }
@@ -462,30 +527,154 @@ impl CliAgentConfig {
     }
 }
 
+/// Single global default AI execution target shared across both API models and local CLI agents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultAiTarget {
+    Api { provider_id: String, model: String },
+    Cli { agent_id: String },
+}
+
 /// Active AI settings state with guards preventing stale selection/filter/probe bugs.
 #[derive(Debug, Clone, Default)]
 pub struct AiSettings {
+    pub schema_version: u32,
     pub providers: Vec<ProviderConfig>,
     pub cli_agents: Vec<CliAgentConfig>,
     pub selected_provider_id: Option<String>,
-    pub default_reply_model: Option<(String, String)>,
+    /// Single global default target (API model OR local Agent CLI; mutually exclusive).
+    pub default_target: Option<DefaultAiTarget>,
     pub model_search: String,
     pub model_filter: String,
     pub redaction_enabled: bool,
 }
 
 impl AiSettings {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
     pub fn new(providers: Vec<ProviderConfig>, cli_agents: Vec<CliAgentConfig>) -> Self {
         let selected_provider_id = providers.first().map(|p| p.id.clone());
         Self {
+            schema_version: Self::CURRENT_SCHEMA_VERSION,
             providers,
             cli_agents,
             selected_provider_id,
-            default_reply_model: None,
+            default_target: None,
             model_search: String::new(),
             model_filter: String::new(),
             redaction_enabled: true,
         }
+    }
+
+    /// Sets the single global default to an API `(provider_id, model)`, replacing any CLI default.
+    pub fn set_default_api(&mut self, provider_id: impl Into<String>, model: impl Into<String>) {
+        self.default_target = Some(DefaultAiTarget::Api {
+            provider_id: provider_id.into(),
+            model: model.into(),
+        });
+    }
+
+    /// Sets the single global default to a local Agent CLI, replacing any API model default.
+    pub fn set_default_cli(&mut self, agent_id: impl Into<String>) {
+        self.default_target = Some(DefaultAiTarget::Cli {
+            agent_id: agent_id.into(),
+        });
+    }
+
+    pub fn is_default_api(&self, provider_id: &str, model: &str) -> bool {
+        matches!(
+            &self.default_target,
+            Some(DefaultAiTarget::Api { provider_id: pid, model: m })
+                if pid == provider_id && m == model
+        )
+    }
+
+    pub fn is_default_cli(&self, agent_id: &str) -> bool {
+        matches!(
+            &self.default_target,
+            Some(DefaultAiTarget::Cli { agent_id: aid }) if aid == agent_id
+        )
+    }
+
+    /// Returns all `(provider, model)` pairs from enabled providers that passed connection testing.
+    pub fn verified_api_models(&self) -> Vec<(&ProviderConfig, &str)> {
+        let mut out = Vec::new();
+        for p in self
+            .providers
+            .iter()
+            .filter(|p| p.enabled && p.verified && !p.models.is_empty())
+        {
+            for m in &p.models {
+                out.push((p, m.as_str()));
+            }
+        }
+        out
+    }
+
+    /// Validates whether `target` currently points to an enabled verified API model or enabled CLI.
+    pub fn is_target_available(&self, target: &DefaultAiTarget) -> bool {
+        match target {
+            DefaultAiTarget::Api { provider_id, model } => self.providers.iter().any(|p| {
+                p.id == *provider_id
+                    && p.enabled
+                    && p.verified
+                    && p.models.iter().any(|m| m == model)
+            }),
+            DefaultAiTarget::Cli { agent_id } => self
+                .cli_agents
+                .iter()
+                .any(|a| a.id == *agent_id && a.enabled),
+        }
+    }
+
+    /// Resolves the active default target: uses `default_target` if still available,
+    /// otherwise falls back to the first verified API model, then the first enabled CLI.
+    pub fn resolve_default_target(&self) -> Option<DefaultAiTarget> {
+        if let Some(ref target) = self.default_target
+            && self.is_target_available(target)
+        {
+            return Some(target.clone());
+        }
+        if let Some((prov, model)) = self.verified_api_models().into_iter().next() {
+            return Some(DefaultAiTarget::Api {
+                provider_id: prov.id.clone(),
+                model: model.to_string(),
+            });
+        }
+        self.cli_agents
+            .iter()
+            .find(|a| a.enabled)
+            .map(|a| DefaultAiTarget::Cli {
+                agent_id: a.id.clone(),
+            })
+    }
+
+    /// One-time migration for legacy v1 configs: removes untouched empty built-in seed providers
+    /// while preserving any provider the user actually configured or tested.
+    pub fn prune_legacy_seed_providers(&mut self) -> bool {
+        if self.schema_version >= Self::CURRENT_SCHEMA_VERSION {
+            return false;
+        }
+        let legacy_ids = ["openai", "anthropic", "gemini", "deepseek", "ollama"];
+        let before = self.providers.len();
+        self.providers.retain(|p| {
+            let is_legacy_seed = legacy_ids.contains(&p.id.as_str());
+            let is_untouched = !p.verified
+                && p.models.is_empty()
+                && p.api_key.as_deref().is_none_or(|k| k.trim().is_empty())
+                && p.proxy_url.as_deref().is_none_or(|u| u.trim().is_empty())
+                && p.models_url.as_deref().is_none_or(|u| u.trim().is_empty())
+                && p.extra_headers.is_empty();
+            !(is_legacy_seed && is_untouched)
+        });
+        if self
+            .selected_provider_id
+            .as_deref()
+            .is_some_and(|sel| !self.providers.iter().any(|p| p.id == sel))
+        {
+            self.selected_provider_id = self.providers.first().map(|p| p.id.clone());
+        }
+        self.schema_version = Self::CURRENT_SCHEMA_VERSION;
+        self.providers.len() != before
     }
 
     /// Resolves the currently displayed provider ID, falling back to the first available provider.
@@ -507,7 +696,7 @@ impl AiSettings {
         }
     }
 
-    /// Removes a provider and resets stale selection/filters/default reply model if affected.
+    /// Removes a provider and resets stale selection/filters/default target if affected.
     pub fn remove_provider(&mut self, provider_id: &str) {
         self.providers.retain(|p| p.id != provider_id);
         if self.selected_provider_id.as_deref() == Some(provider_id) {
@@ -515,10 +704,11 @@ impl AiSettings {
             self.model_search.clear();
             self.model_filter.clear();
         }
-        if let Some((ref pid, _)) = self.default_reply_model
-            && pid == provider_id
-        {
-            self.default_reply_model = None;
+        if matches!(
+            &self.default_target,
+            Some(DefaultAiTarget::Api { provider_id: pid, .. }) if pid == provider_id
+        ) {
+            self.default_target = None;
         }
     }
 

@@ -23,10 +23,10 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use wirefin_ai::{
-    AiSettings, ApiProtocol, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
-    ProviderPreset, SecretRedactor, build_flow_digest, build_http_request, default_settings_path,
-    discover_installed_cli_agents, is_cli_installed, load_settings, run_cli_agent,
-    run_http_request, save_settings, sync_installed_cli_agents,
+    AiSettings, ApiProtocol, CliAgentConfig, CliAgentKind, DefaultAiTarget, EndpointSpec,
+    ProviderConfig, ProviderPreset, SecretRedactor, build_flow_digest, build_http_request,
+    default_settings_path, discover_installed_cli_agents, is_cli_installed, load_settings,
+    run_cli_agent, run_http_request, save_settings, sync_installed_cli_agents,
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
 use wirefin_capture::{
@@ -601,14 +601,14 @@ pub(crate) struct WirefinApp {
     ai_settings: AiSettings,
     ai_prompt_input: Entity<TextareaState>,
     ai_attachments: Vec<AiAttachment>,
-    ai_use_cli: bool,
+    ai_active_target: Option<DefaultAiTarget>,
+    ai_picker_filter: &'static str,
     ai_digest_expanded: bool,
     ai_messages: Vec<AiChatMessage>,
     ai_sessions: Vec<AiChatSession>,
     active_ai_session_id: Option<u64>,
     ai_history_open: bool,
     ai_model_picker_open: bool,
-    ai_selected_cli_id: Option<String>,
     ai_pending: Arc<Mutex<Option<(String, Result<String, String>)>>>,
     ai_in_flight: bool,
     ai_prov_name_input: Entity<InputState>,
@@ -627,6 +627,8 @@ pub(crate) struct WirefinApp {
     ai_prov_modal_id: String,
     ai_prov_modal_preset: ProviderPreset,
     ai_prov_modal_protocol: ApiProtocol,
+    ai_prov_modal_verified: bool,
+    ai_prov_preset_menu_open: bool,
     ai_prov_modal_status: Option<(bool, String)>,
     ai_prov_modal_tested_models: Option<Vec<String>>,
     settings_status: Option<String>,
@@ -889,11 +891,7 @@ impl WirefinApp {
         let initial_ai_float_rect = initial_settings.ai_float_rect;
 
         let initial_ai_settings = load_initial_ai_settings();
-        let initial_selected_cli_id = initial_ai_settings
-            .cli_agents
-            .iter()
-            .find(|a| a.enabled)
-            .map(|a| a.id.clone());
+        let initial_ai_target = initial_ai_settings.resolve_default_target();
         let initial_ai_sessions = load_ai_sessions();
 
         Self {
@@ -912,14 +910,14 @@ impl WirefinApp {
             ai_settings: initial_ai_settings,
             ai_prompt_input,
             ai_attachments: Vec::new(),
-            ai_use_cli: false,
+            ai_active_target: initial_ai_target,
+            ai_picker_filter: "all",
             ai_digest_expanded: false,
             ai_messages: Vec::new(),
             ai_sessions: initial_ai_sessions,
             active_ai_session_id: None,
             ai_history_open: false,
             ai_model_picker_open: false,
-            ai_selected_cli_id: initial_selected_cli_id,
             ai_pending: Arc::new(Mutex::new(None)),
             ai_in_flight: false,
             ai_prov_name_input,
@@ -936,8 +934,10 @@ impl WirefinApp {
             ai_prov_modal_open: false,
             ai_prov_modal_is_new: false,
             ai_prov_modal_id: String::new(),
-            ai_prov_modal_preset: ProviderPreset::Custom,
+            ai_prov_modal_preset: ProviderPreset::OpenAi,
             ai_prov_modal_protocol: ApiProtocol::OpenAiChatCompletions,
+            ai_prov_modal_verified: false,
+            ai_prov_preset_menu_open: false,
             ai_prov_modal_status: None,
             ai_prov_modal_tested_models: None,
             settings_status: None,
@@ -1444,6 +1444,7 @@ impl WirefinApp {
         self.sync_active_ai_session();
         self.ai_messages.clear();
         self.active_ai_session_id = None;
+        self.ai_active_target = self.ai_settings.resolve_default_target();
         self.ai_history_open = false;
         self.ai_model_picker_open = false;
         cx.notify();
@@ -1469,28 +1470,58 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn active_cli_agent(&self) -> Option<&CliAgentConfig> {
-        if let Some(ref sel_id) = self.ai_selected_cli_id
-            && let Some(found) = self
-                .ai_settings
-                .cli_agents
-                .iter()
-                .find(|a| a.id == *sel_id && a.enabled)
+    fn effective_ai_target(&self) -> Option<DefaultAiTarget> {
+        if let Some(ref target) = self.ai_active_target
+            && self.ai_settings.is_target_available(target)
         {
-            return Some(found);
+            return Some(target.clone());
         }
-        self.ai_settings.cli_agents.iter().find(|a| a.enabled)
+        self.ai_settings.resolve_default_target()
+    }
+
+    fn describe_ai_target(&self, target: &DefaultAiTarget) -> (&'static str, String) {
+        match target {
+            DefaultAiTarget::Api { provider_id, model } => {
+                let pname = self
+                    .ai_settings
+                    .providers
+                    .iter()
+                    .find(|p| &p.id == provider_id)
+                    .map(|p| p.display_name.as_str())
+                    .unwrap_or(provider_id.as_str());
+                ("API", format!("{model}  ·  {pname}"))
+            }
+            DefaultAiTarget::Cli { agent_id } => {
+                let cname = self
+                    .ai_settings
+                    .cli_agents
+                    .iter()
+                    .find(|a| &a.id == agent_id)
+                    .map(|a| a.display_name.as_str())
+                    .unwrap_or(agent_id.as_str());
+                ("CLI", cname.to_string())
+            }
+        }
     }
 
     fn rescan_local_cli_agents(&mut self, cx: &mut Context<Self>) {
         let count = sync_installed_cli_agents(&mut self.ai_settings.cli_agents);
-        if self.active_cli_agent().is_none() {
-            self.ai_selected_cli_id = self
+        if let Some(DefaultAiTarget::Cli { ref agent_id }) = self.ai_settings.default_target
+            && !self
                 .ai_settings
                 .cli_agents
                 .iter()
-                .find(|a| a.enabled)
-                .map(|a| a.id.clone());
+                .any(|a| a.id == *agent_id && a.enabled)
+        {
+            self.ai_settings.default_target = None;
+        }
+        if self.ai_active_target.is_none()
+            || self
+                .ai_active_target
+                .as_ref()
+                .is_some_and(|t| !self.ai_settings.is_target_available(t))
+        {
+            self.ai_active_target = self.ai_settings.resolve_default_target();
         }
         self.persist_ai_settings();
         self.settings_status = Some(crate::tr_fmt!(
@@ -1835,9 +1866,12 @@ impl WirefinApp {
             cx.notify();
             return;
         }
+        let active_target = self.effective_ai_target();
+        let is_cli_target = matches!(active_target, Some(DefaultAiTarget::Cli { .. }));
+
         self.ai_messages.push(AiChatMessage {
             role: AiChatRole::User,
-            meta: if self.ai_use_cli {
+            meta: if is_cli_target {
                 crate::i18n::tr("你 · CLI").to_string()
             } else {
                 crate::i18n::tr("你 · API").to_string()
@@ -1859,64 +1893,79 @@ impl WirefinApp {
         };
         let slot = Arc::clone(&self.ai_pending);
 
-        if self.ai_use_cli {
-            let Some(agent) = self.active_cli_agent().cloned() else {
+        match active_target {
+            Some(DefaultAiTarget::Cli { agent_id }) => {
+                let Some(agent) = self
+                    .ai_settings
+                    .cli_agents
+                    .iter()
+                    .find(|a| a.id == agent_id && a.enabled)
+                    .cloned()
+                else {
+                    self.ai_messages.push(AiChatMessage {
+                        role: AiChatRole::Error,
+                        meta: crate::i18n::tr("CLI 未就绪").to_string(),
+                        text: crate::i18n::tr("未检测到已启用的本机 AI CLI，请在设置中扫描或启用。")
+                            .to_string(),
+                    });
+                    self.sync_active_ai_session();
+                    cx.notify();
+                    return;
+                };
+                let meta = format!("{} · {}", agent.display_name, agent.effective_model_label());
+                self.ai_in_flight = true;
+                let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
+                std::thread::spawn(move || {
+                    let res = run_cli_agent(&agent, &full_prompt);
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some((meta, res));
+                    }
+                });
+            }
+            Some(DefaultAiTarget::Api { provider_id, model }) => {
+                let Some(provider) = self
+                    .ai_settings
+                    .providers
+                    .iter()
+                    .find(|p| p.id == provider_id && p.enabled)
+                    .cloned()
+                else {
+                    self.ai_messages.push(AiChatMessage {
+                        role: AiChatRole::Error,
+                        meta: crate::i18n::tr("模型未配置").to_string(),
+                        text: crate::i18n::tr(
+                            "当前所选服务商不可用，请点击「去配置」测试连通服务商或切换模型。",
+                        )
+                        .to_string(),
+                    });
+                    self.sync_active_ai_session();
+                    cx.notify();
+                    return;
+                };
+                let meta = format!("{} · {model}", provider.display_name);
+                let protocol = provider.protocol;
+                let req = build_http_request(&provider, &model, system_prompt, &user_prompt);
+                self.ai_in_flight = true;
+                std::thread::spawn(move || {
+                    let res = run_http_request(protocol, &req);
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some((meta, res));
+                    }
+                });
+            }
+            None => {
                 self.ai_messages.push(AiChatMessage {
                     role: AiChatRole::Error,
-                    meta: crate::i18n::tr("CLI 未就绪").to_string(),
-                    text: crate::i18n::tr("未检测到已启用的本机 AI CLI，请在设置中扫描或启用。").to_string(),
+                    meta: crate::i18n::tr("未配置可用模型或 CLI").to_string(),
+                    text: crate::i18n::tr(
+                        "请先在设置中添加并「测试连接」API 服务商，或在「Agent CLI」中启用本机 CLI。",
+                    )
+                    .to_string(),
                 });
                 self.sync_active_ai_session();
                 cx.notify();
                 return;
-            };
-            let meta = format!("{} · {}", agent.display_name, agent.effective_model_label());
-            self.ai_in_flight = true;
-            let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
-            std::thread::spawn(move || {
-                let res = run_cli_agent(&agent, &full_prompt);
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some((meta, res));
-                }
-            });
-        } else {
-            let target = if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
-                self.ai_settings
-                    .providers
-                    .iter()
-                    .find(|p| p.id == *pid && p.enabled)
-                    .map(|p| (p.clone(), model.clone()))
-            } else {
-                self.ai_settings
-                    .resolved_selected_provider_id()
-                    .and_then(|id| {
-                        self.ai_settings
-                            .providers
-                            .iter()
-                            .find(|p| p.id == id && p.enabled)
-                    })
-                    .or_else(|| self.ai_settings.providers.iter().find(|p| p.enabled))
-                    .and_then(|p| p.models.first().map(|m| (p.clone(), m.clone())))
-            };
-            let Some((provider, model)) = target else {
-                self.ai_messages.push(AiChatMessage {
-                    role: AiChatRole::Error,
-                    meta: crate::i18n::tr("模型未配置").to_string(),
-                    text: crate::i18n::tr("未找到可用 Provider/模型，请点下方「去配置」设置。").to_string(),
-                });
-                cx.notify();
-                return;
-            };
-            let meta = format!("{} · {model}", provider.display_name);
-            let protocol = provider.protocol;
-            let req = build_http_request(&provider, &model, system_prompt, &user_prompt);
-            self.ai_in_flight = true;
-            std::thread::spawn(move || {
-                let res = run_http_request(protocol, &req);
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some((meta, res));
-                }
-            });
+            }
         }
         cx.notify();
     }
@@ -2797,6 +2846,9 @@ impl WirefinApp {
         } else if self.ai_history_open || self.ai_model_picker_open {
             self.ai_history_open = false;
             self.ai_model_picker_open = false;
+            cx.notify();
+        } else if self.ai_prov_preset_menu_open {
+            self.ai_prov_preset_menu_open = false;
             cx.notify();
         } else if self.ai_prov_modal_open {
             self.ai_prov_modal_open = false;
@@ -7290,18 +7342,26 @@ impl WirefinApp {
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
 
-        let short_model = if self.ai_use_cli {
-            self.active_cli_agent()
-                .map(|a| a.display_name.clone())
-                .unwrap_or_else(|| crate::i18n::tr("未检测到 CLI").to_string())
-        } else if let Some((_, ref model)) = self.ai_settings.default_reply_model {
-            model.clone()
-        } else {
-            self.ai_settings
-                .resolved_selected_provider_id()
-                .and_then(|id| self.ai_settings.providers.iter().find(|p| p.id == id))
-                .and_then(|p| p.models.first().cloned())
-                .unwrap_or_else(|| crate::i18n::tr("未设模型").to_string())
+        let active_target = self.effective_ai_target();
+        let (target_kind_badge, short_model) = match active_target {
+            Some(DefaultAiTarget::Cli { ref agent_id }) => {
+                let name = self
+                    .ai_settings
+                    .cli_agents
+                    .iter()
+                    .find(|a| a.id == *agent_id)
+                    .map(|a| a.display_name.clone())
+                    .unwrap_or_else(|| crate::i18n::tr("未检测到 CLI").to_string());
+                ("CLI", name)
+            }
+            Some(DefaultAiTarget::Api {
+                ref provider_id,
+                ref model,
+            }) => {
+                let _ = provider_id;
+                ("API", model.clone())
+            }
+            None => ("AI", crate::i18n::tr("未选择模型/CLI").to_string()),
         };
 
         let current_prompt = self.ai_prompt_input.read(cx).value().to_string();
@@ -7596,7 +7656,10 @@ impl WirefinApp {
                                                 .hover(|s| s.bg(pal.surface))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.settings_tab = "ai";
-                                                    this.ai_settings_subtab = if this.ai_use_cli {
+                                                    this.ai_settings_subtab = if matches!(
+                                                        this.effective_ai_target(),
+                                                        Some(DefaultAiTarget::Cli { .. })
+                                                    ) {
                                                         "cli"
                                                     } else {
                                                         "providers"
@@ -8168,35 +8231,6 @@ impl WirefinApp {
                                             .gap(tokens::SPACE_1)
                                             .items_center()
                                             .child(
-                                                h_flex()
-                                                    .id("ai-mode-toggle")
-                                                    .h(tokens::CONTROL_H_XS)
-                                                    .px(tokens::SPACE_1_5)
-                                                    .gap(tokens::SPACE_0_5)
-                                                    .items_center()
-                                                    .rounded(tokens::RADIUS_SM)
-                                                    .border_1()
-                                                    .border_color(pal.border)
-                                                    .bg(pal.shell)
-                                                    .cursor_pointer()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.fg)
-                                                    .hover(|s| s.bg(pal.surface_hover))
-                                                    .on_click(cx.listener(
-                                                        |this, _, _window, cx| {
-                                                            this.ai_use_cli = !this.ai_use_cli;
-                                                            this.ai_model_picker_open = false;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child(if self.ai_use_cli { "CLI" } else { "API" })
-                                                    .child(wf_icon(
-                                                        IconName::ChevronDown,
-                                                        tokens::ICON_XS,
-                                                    )),
-                                            )
-                                            .child(
                                                 div()
                                                     .relative()
                                                     .min_w_0()
@@ -8204,27 +8238,26 @@ impl WirefinApp {
                                                         h_flex()
                                                             .id("ai-model-pill")
                                                             .h(tokens::CONTROL_H_XS)
-                                                            .max_w(px(148.))
+                                                            .max_w(px(210.))
                                                             .px(tokens::SPACE_1_5)
-                                                            .gap(tokens::SPACE_0_5)
+                                                            .gap(tokens::SPACE_1)
                                                             .items_center()
                                                             .rounded(tokens::RADIUS_SM)
+                                                            .border_1()
+                                                            .border_color(if self.ai_model_picker_open {
+                                                                pal.primary
+                                                            } else {
+                                                                pal.border
+                                                            })
                                                             .bg(if self.ai_model_picker_open {
                                                                 pal.surface_selected
                                                             } else {
-                                                                pal.transparent
+                                                                pal.shell
                                                             })
                                                             .cursor_pointer()
                                                             .text_size(tokens::FONT_CAPTION)
-                                                            .text_color(if self.ai_model_picker_open {
-                                                                pal.fg
-                                                            } else {
-                                                                pal.muted
-                                                            })
-                                                            .hover(|s| {
-                                                                s.bg(pal.surface_hover)
-                                                                    .text_color(pal.fg)
-                                                            })
+                                                            .text_color(pal.fg)
+                                                            .hover(|s| s.bg(pal.surface_hover))
                                                             .on_click(cx.listener(
                                                                 |this, _, _window, cx| {
                                                                     this.ai_model_picker_open =
@@ -8235,8 +8268,28 @@ impl WirefinApp {
                                                             ))
                                                             .child(
                                                                 div()
+                                                                    .flex_shrink_0()
+                                                                    .px(tokens::SPACE_1)
+                                                                    .rounded(tokens::RADIUS_XS)
+                                                                    .bg(if target_kind_badge == "CLI" {
+                                                                        pal.violet_bg
+                                                                    } else {
+                                                                        pal.blue_bg
+                                                                    })
+                                                                    .text_size(tokens::FONT_MICRO)
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(if target_kind_badge == "CLI" {
+                                                                        pal.violet
+                                                                    } else {
+                                                                        pal.blue
+                                                                    })
+                                                                    .child(target_kind_badge),
+                                                            )
+                                                            .child(
+                                                                div()
                                                                     .min_w_0()
                                                                     .truncate()
+                                                                    .font_weight(FontWeight::MEDIUM)
                                                                     .child(SharedString::from(
                                                                         short_model,
                                                                     )),
@@ -8247,16 +8300,196 @@ impl WirefinApp {
                                                             )),
                                                     )
                                                     .when(self.ai_model_picker_open, |el| {
+                                                        let filter_mode = self.ai_picker_filter;
+                                                        let show_api = filter_mode == "all" || filter_mode == "api";
+                                                        let show_cli = filter_mode == "all" || filter_mode == "cli";
+                                                        let cur_target = active_target.clone();
+
+                                                        let filter_bar = segmented_track(pal)
+                                                            .w_full()
+                                                            .child(
+                                                                segmented_item(
+                                                                    "ai-pick-flt-all",
+                                                                    self.t("ai.picker.all"),
+                                                                    filter_mode == "all",
+                                                                    pal,
+                                                                )
+                                                                .flex_1()
+                                                                .justify_center()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.ai_picker_filter = "all";
+                                                                        cx.notify();
+                                                                    }),
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                segmented_item(
+                                                                    "ai-pick-flt-api",
+                                                                    "API",
+                                                                    filter_mode == "api",
+                                                                    pal,
+                                                                )
+                                                                .flex_1()
+                                                                .justify_center()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.ai_picker_filter = "api";
+                                                                        cx.notify();
+                                                                    }),
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                segmented_item(
+                                                                    "ai-pick-flt-cli",
+                                                                    "CLI",
+                                                                    filter_mode == "cli",
+                                                                    pal,
+                                                                )
+                                                                .flex_1()
+                                                                .justify_center()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(|this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.ai_picker_filter = "cli";
+                                                                        cx.notify();
+                                                                    }),
+                                                                ),
+                                                            );
+
                                                         let mut picker_list = v_flex()
                                                             .id("ai-model-picker-scroll")
                                                             .w_full()
-                                                            .max_h(px(230.))
+                                                            .max_h(px(268.))
                                                             .overflow_y_scroll()
                                                             .gap(px(2.));
-                                                        if self.ai_use_cli {
-                                                            let active_cli_id = self
-                                                                .active_cli_agent()
-                                                                .map(|a| a.id.clone());
+
+                                                        let mut total_items = 0usize;
+                                                        let mut row_idx = 0usize;
+
+                                                        if show_api {
+                                                            let verified_provs: Vec<&ProviderConfig> = self
+                                                                .ai_settings
+                                                                .providers
+                                                                .iter()
+                                                                .filter(|p| {
+                                                                    p.enabled && p.verified && !p.models.is_empty()
+                                                                })
+                                                                .collect();
+                                                            for prov in verified_provs {
+                                                                picker_list = picker_list.child(
+                                                                    h_flex()
+                                                                        .px(tokens::MENU_ITEM_PX)
+                                                                        .pt(tokens::SPACE_1_5)
+                                                                        .pb(tokens::SPACE_0_5)
+                                                                        .gap(tokens::SPACE_1)
+                                                                        .items_center()
+                                                                        .child(status_dot(pal.green))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(tokens::FONT_MICRO)
+                                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                                .text_color(pal.faint)
+                                                                                .truncate()
+                                                                                .child(SharedString::from(format!(
+                                                                                    "{} · API",
+                                                                                    prov.display_name
+                                                                                ))),
+                                                                        ),
+                                                                );
+                                                                for model in &prov.models {
+                                                                    total_items += 1;
+                                                                    let idx = row_idx;
+                                                                    row_idx += 1;
+                                                                    let pid = prov.id.clone();
+                                                                    let mname = model.clone();
+                                                                    let candidate = DefaultAiTarget::Api {
+                                                                        provider_id: pid.clone(),
+                                                                        model: mname.clone(),
+                                                                    };
+                                                                    let is_sel = cur_target.as_ref() == Some(&candidate);
+                                                                    let is_global_def = self.ai_settings.is_default_api(&pid, &mname);
+                                                                    picker_list = picker_list.child(
+                                                                        h_flex()
+                                                                            .id(("ai-pick-mod", idx))
+                                                                            .h(tokens::MENU_ITEM_H)
+                                                                            .px(tokens::MENU_ITEM_PX)
+                                                                            .gap(tokens::SPACE_1_5)
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .rounded(tokens::RADIUS_MD)
+                                                                            .bg(if is_sel {
+                                                                                pal.surface_selected
+                                                                            } else {
+                                                                                pal.transparent
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(pal.primary)
+                                                                                    .text_color(pal.primary_fg)
+                                                                            })
+                                                                            .on_mouse_down(
+                                                                                MouseButton::Left,
+                                                                                cx.listener(
+                                                                                    move |this, _, _window, cx| {
+                                                                                        cx.stop_propagation();
+                                                                                        this.ai_active_target = Some(
+                                                                                            DefaultAiTarget::Api {
+                                                                                                provider_id: pid.clone(),
+                                                                                                model: mname.clone(),
+                                                                                            },
+                                                                                        );
+                                                                                        this.ai_model_picker_open = false;
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .flex_1()
+                                                                                    .min_w_0()
+                                                                                    .truncate()
+                                                                                    .font_family(mono.clone())
+                                                                                    .text_size(tokens::FONT_COMPACT)
+                                                                                    .font_weight(if is_sel {
+                                                                                        FontWeight::SEMIBOLD
+                                                                                    } else {
+                                                                                        FontWeight::NORMAL
+                                                                                    })
+                                                                                    .child(SharedString::from(model.clone())),
+                                                                            )
+                                                                            .child(
+                                                                                h_flex()
+                                                                                    .flex_shrink_0()
+                                                                                    .gap(tokens::SPACE_1)
+                                                                                    .items_center()
+                                                                                    .when(is_global_def, |e| {
+                                                                                        e.child(pill_badge(
+                                                                                            crate::i18n::tr("默认"),
+                                                                                            pal.green,
+                                                                                            pal.green_bg,
+                                                                                            pal.green_bd,
+                                                                                        ))
+                                                                                    })
+                                                                                    .when(is_sel, |e| {
+                                                                                        e.child(wf_icon_colored(
+                                                                                            IconName::Check,
+                                                                                            tokens::ICON_XS,
+                                                                                            pal.primary,
+                                                                                        ))
+                                                                                    }),
+                                                                            ),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+
+                                                        if show_cli {
                                                             let enabled_clis: Vec<_> = self
                                                                 .ai_settings
                                                                 .cli_agents
@@ -8264,34 +8497,37 @@ impl WirefinApp {
                                                                 .filter(|a| a.enabled)
                                                                 .cloned()
                                                                 .collect();
-                                                            if enabled_clis.is_empty() {
+                                                            if !enabled_clis.is_empty() {
                                                                 picker_list = picker_list.child(
-                                                                    div()
-                                                                        .px(tokens::SPACE_2)
-                                                                        .py(tokens::SPACE_3)
-                                                                        .text_center()
-                                                                        .text_size(
-                                                                            tokens::FONT_CAPTION,
-                                                                        )
-                                                                        .text_color(pal.muted)
-                                                                        .child(self.t(
-                                                                            "ai.picker.no_cli",
-                                                                        )),
+                                                                    h_flex()
+                                                                        .px(tokens::MENU_ITEM_PX)
+                                                                        .pt(tokens::SPACE_1_5)
+                                                                        .pb(tokens::SPACE_0_5)
+                                                                        .gap(tokens::SPACE_1)
+                                                                        .items_center()
+                                                                        .child(wf_icon_colored(
+                                                                            IconName::Terminal,
+                                                                            tokens::ICON_XS,
+                                                                            pal.faint,
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(tokens::FONT_MICRO)
+                                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                                .text_color(pal.faint)
+                                                                                .child(self.t("ai.picker.cli_group")),
+                                                                        ),
                                                                 );
-                                                            } else {
-                                                                for (ci, agent) in
-                                                                    enabled_clis.into_iter().enumerate()
-                                                                {
-                                                                    let is_sel = active_cli_id
-                                                                        .as_deref()
-                                                                        == Some(agent.id.as_str());
+                                                                for (ci, agent) in enabled_clis.into_iter().enumerate() {
+                                                                    total_items += 1;
                                                                     let cid = agent.id.clone();
-                                                                    let name =
-                                                                        agent.display_name.clone();
-                                                                    let exe_label =
-                                                                        std::path::Path::new(
-                                                                            &agent.executable,
-                                                                        )
+                                                                    let candidate = DefaultAiTarget::Cli {
+                                                                        agent_id: cid.clone(),
+                                                                    };
+                                                                    let is_sel = cur_target.as_ref() == Some(&candidate);
+                                                                    let is_global_def = self.ai_settings.is_default_cli(&cid);
+                                                                    let name = agent.display_name.clone();
+                                                                    let exe_label = std::path::Path::new(&agent.executable)
                                                                         .file_name()
                                                                         .and_then(|s| s.to_str())
                                                                         .unwrap_or(&agent.executable)
@@ -8304,9 +8540,7 @@ impl WirefinApp {
                                                                             .gap(tokens::SPACE_1_5)
                                                                             .items_center()
                                                                             .justify_between()
-                                                                            .rounded(
-                                                                                tokens::RADIUS_MD,
-                                                                            )
+                                                                            .rounded(tokens::RADIUS_MD)
                                                                             .bg(if is_sel {
                                                                                 pal.surface_selected
                                                                             } else {
@@ -8315,19 +8549,18 @@ impl WirefinApp {
                                                                             .cursor_pointer()
                                                                             .hover(|s| {
                                                                                 s.bg(pal.primary)
-                                                                                    .text_color(
-                                                                                        pal.primary_fg,
-                                                                                    )
+                                                                                    .text_color(pal.primary_fg)
                                                                             })
                                                                             .on_mouse_down(
                                                                                 MouseButton::Left,
                                                                                 cx.listener(
-                                                                                    move |this,
-                                                                                          _,
-                                                                                          _window,
-                                                                                          cx| {
+                                                                                    move |this, _, _window, cx| {
                                                                                         cx.stop_propagation();
-                                                                                        this.ai_selected_cli_id = Some(cid.clone());
+                                                                                        this.ai_active_target = Some(
+                                                                                            DefaultAiTarget::Cli {
+                                                                                                agent_id: cid.clone(),
+                                                                                            },
+                                                                                        );
                                                                                         this.ai_model_picker_open = false;
                                                                                         cx.notify();
                                                                                     },
@@ -8347,7 +8580,11 @@ impl WirefinApp {
                                                                                         div()
                                                                                             .truncate()
                                                                                             .text_size(tokens::FONT_COMPACT)
-                                                                                            .font_weight(if is_sel { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                                                                            .font_weight(if is_sel {
+                                                                                                FontWeight::SEMIBOLD
+                                                                                            } else {
+                                                                                                FontWeight::NORMAL
+                                                                                            })
                                                                                             .child(SharedString::from(name)),
                                                                                     ),
                                                                             )
@@ -8356,6 +8593,14 @@ impl WirefinApp {
                                                                                     .flex_shrink_0()
                                                                                     .gap(tokens::SPACE_1)
                                                                                     .items_center()
+                                                                                    .when(is_global_def, |e| {
+                                                                                        e.child(pill_badge(
+                                                                                            crate::i18n::tr("默认"),
+                                                                                            pal.green,
+                                                                                            pal.green_bg,
+                                                                                            pal.green_bd,
+                                                                                        ))
+                                                                                    })
                                                                                     .child(
                                                                                         div()
                                                                                             .font_family(mono.clone())
@@ -8374,144 +8619,18 @@ impl WirefinApp {
                                                                     );
                                                                 }
                                                             }
-                                                        } else {
-                                                            let mut total_models = 0usize;
-                                                            let mut row_idx = 0usize;
-                                                            for prov in self
-                                                                .ai_settings
-                                                                .providers
-                                                                .iter()
-                                                                .filter(|p| {
-                                                                    p.enabled && !p.models.is_empty()
-                                                                })
-                                                            {
-                                                                picker_list = picker_list.child(
-                                                                    div()
-                                                                        .px(tokens::MENU_ITEM_PX)
-                                                                        .pt(tokens::SPACE_1)
-                                                                        .pb(tokens::SPACE_0_5)
-                                                                        .text_size(
-                                                                            tokens::FONT_MICRO,
-                                                                        )
-                                                                        .font_weight(
-                                                                            FontWeight::SEMIBOLD,
-                                                                        )
-                                                                        .text_color(pal.faint)
-                                                                        .child(SharedString::from(
-                                                                            prov.display_name.clone(),
-                                                                        )),
-                                                                );
-                                                                for model in &prov.models {
-                                                                    total_models += 1;
-                                                                    let idx = row_idx;
-                                                                    row_idx += 1;
-                                                                    let pid = prov.id.clone();
-                                                                    let mname = model.clone();
-                                                                    let is_sel = self
-                                                                        .ai_settings
-                                                                        .default_reply_model
-                                                                        .as_ref()
-                                                                        == Some(&(
-                                                                            pid.clone(),
-                                                                            mname.clone(),
-                                                                        ));
-                                                                    picker_list = picker_list.child(
-                                                                        h_flex()
-                                                                            .id(("ai-pick-mod", idx))
-                                                                            .h(tokens::MENU_ITEM_H)
-                                                                            .px(tokens::MENU_ITEM_PX)
-                                                                            .gap(tokens::SPACE_1_5)
-                                                                            .items_center()
-                                                                            .justify_between()
-                                                                            .rounded(
-                                                                                tokens::RADIUS_MD,
-                                                                            )
-                                                                            .bg(if is_sel {
-                                                                                pal.surface_selected
-                                                                            } else {
-                                                                                pal.transparent
-                                                                            })
-                                                                            .cursor_pointer()
-                                                                            .hover(|s| {
-                                                                                s.bg(pal.primary)
-                                                                                    .text_color(
-                                                                                        pal.primary_fg,
-                                                                                    )
-                                                                            })
-                                                                            .on_mouse_down(
-                                                                                MouseButton::Left,
-                                                                                cx.listener(
-                                                                                    move |this,
-                                                                                          _,
-                                                                                          _window,
-                                                                                          cx| {
-                                                                                        cx.stop_propagation();
-                                                                                        this.ai_settings
-                                                                                            .default_reply_model =
-                                                                                            Some((
-                                                                                                pid.clone(),
-                                                                                                mname.clone(),
-                                                                                            ));
-                                                                                        this.ai_settings
-                                                                                            .selected_provider_id =
-                                                                                            Some(pid.clone());
-                                                                                        this.ai_model_picker_open = false;
-                                                                                        this.persist_ai_settings();
-                                                                                        cx.notify();
-                                                                                    },
-                                                                                ),
-                                                                            )
-                                                                            .child(
-                                                                                div()
-                                                                                    .flex_1()
-                                                                                    .min_w_0()
-                                                                                    .truncate()
-                                                                                    .font_family(
-                                                                                        mono.clone(),
-                                                                                    )
-                                                                                    .text_size(
-                                                                                        tokens::FONT_COMPACT,
-                                                                                    )
-                                                                                    .font_weight(
-                                                                                        if is_sel {
-                                                                                            FontWeight::SEMIBOLD
-                                                                                        } else {
-                                                                                            FontWeight::NORMAL
-                                                                                        },
-                                                                                    )
-                                                                                    .child(
-                                                                                        SharedString::from(
-                                                                                            model.clone(),
-                                                                                        ),
-                                                                                    ),
-                                                                            )
-                                                                            .when(is_sel, |e| {
-                                                                                e.child(
-                                                                                    wf_icon_colored(
-                                                                                        IconName::Check,
-                                                                                        tokens::ICON_XS,
-                                                                                        pal.primary,
-                                                                                    ),
-                                                                                )
-                                                                            }),
-                                                                    );
-                                                                }
-                                                            }
-                                                            if total_models == 0 {
-                                                                picker_list = picker_list.child(
-                                                                    div()
-                                                                        .px(tokens::SPACE_2)
-                                                                        .py(tokens::SPACE_3)
-                                                                        .text_center()
-                                                                        .text_size(
-                                                                            tokens::FONT_CAPTION,
-                                                                        )
-                                                                        .text_color(pal.muted)
-                                                                        .child(self.t(
-                                                                            "ai.picker.no_models",
-                                                                        )),
-                                                                );
-                                                            }
+                                                        }
+
+                                                        if total_items == 0 {
+                                                            picker_list = picker_list.child(
+                                                                div()
+                                                                    .px(tokens::SPACE_2)
+                                                                    .py(tokens::SPACE_3)
+                                                                    .text_center()
+                                                                    .text_size(tokens::FONT_CAPTION)
+                                                                    .text_color(pal.muted)
+                                                                    .child(self.t("ai.picker.no_targets")),
+                                                            );
                                                         }
 
                                                         el.child(
@@ -8523,7 +8642,7 @@ impl WirefinApp {
                                                                     .bottom_full()
                                                                     .left_0()
                                                                     .mb(tokens::MENU_OFFSET)
-                                                                    .w(px(252.))
+                                                                    .w(px(292.))
                                                                     .p(tokens::MENU_PADDING)
                                                                     .gap(tokens::SPACE_1)
                                                                     .rounded(tokens::RADIUS_POPOVER)
@@ -8531,6 +8650,7 @@ impl WirefinApp {
                                                                     .border_color(pal.border_strong)
                                                                     .bg(pal.surface)
                                                                     .shadow_md()
+                                                                    .child(filter_bar)
                                                                     .child(picker_list)
                                                                     .child(
                                                                         h_flex()
@@ -8555,12 +8675,19 @@ impl WirefinApp {
                                                                                     cx.stop_propagation();
                                                                                     this.ai_model_picker_open = false;
                                                                                     this.settings_tab = "ai";
-                                                                                    this.ai_settings_subtab = if this.ai_use_cli { "cli" } else { "providers" };
+                                                                                    this.ai_settings_subtab = if matches!(
+                                                                                        this.effective_ai_target(),
+                                                                                        Some(DefaultAiTarget::Cli { .. })
+                                                                                    ) {
+                                                                                        "cli"
+                                                                                    } else {
+                                                                                        "providers"
+                                                                                    };
                                                                                     this.open_settings(window, cx);
                                                                                 }),
                                                                             )
                                                                             .child(wf_icon(IconName::Settings, tokens::ICON_XS))
-                                                                            .child(self.t("ai.picker.manage_settings")),
+                                                                            .child(self.t("ai.picker.manage_all")),
                                                                     ),
                                                             )
                                                             .with_priority(25),
@@ -9019,6 +9146,8 @@ impl WirefinApp {
         self.ai_prov_modal_id = prov.id.clone();
         self.ai_prov_modal_preset = prov.preset;
         self.ai_prov_modal_protocol = prov.protocol;
+        self.ai_prov_modal_verified = prov.verified;
+        self.ai_prov_preset_menu_open = false;
         self.ai_prov_modal_status = None;
         self.ai_prov_modal_tested_models = None;
 
@@ -9056,17 +9185,12 @@ impl WirefinApp {
         let n = self.ai_custom_counter;
         self.ai_prov_modal_open = true;
         self.ai_prov_modal_is_new = true;
-        self.ai_prov_modal_id = format!("custom-{n}");
-        self.ai_prov_modal_preset = ProviderPreset::Custom;
-        self.ai_prov_modal_protocol = ApiProtocol::OpenAiChatCompletions;
+        self.ai_prov_modal_id = format!("prov-{n}");
+        self.ai_prov_modal_verified = false;
+        self.ai_prov_preset_menu_open = false;
         self.ai_prov_modal_status = None;
         self.ai_prov_modal_tested_models = None;
 
-        self.ai_prov_name_input
-            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
-        self.ai_endpoint_input.update(cx, |inp, cx| {
-            inp.set_value("https://api.openai.com/v1".to_string(), window, cx)
-        });
         self.ai_prov_models_url_input
             .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         self.ai_prov_proxy_input
@@ -9075,13 +9199,11 @@ impl WirefinApp {
             inp.set_masked(true, window, cx);
             inp.set_value(String::new(), window, cx);
         });
-        self.ai_env_input
-            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         self.ai_prov_timeout_input
             .update(cx, |inp, cx| inp.set_value("60".to_string(), window, cx));
         self.ai_prov_headers_input
             .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
-        cx.notify();
+        self.apply_provider_preset_to_modal(ProviderPreset::OpenAi, window, cx);
     }
 
     fn apply_provider_preset_to_modal(
@@ -9093,17 +9215,26 @@ impl WirefinApp {
         let sample = ProviderConfig::from_preset("tmp", preset, Vec::new());
         self.ai_prov_modal_preset = preset;
         self.ai_prov_modal_protocol = sample.protocol;
+        self.ai_prov_modal_verified = false;
+        self.ai_prov_modal_tested_models = None;
+        self.ai_prov_preset_menu_open = false;
         let name = if preset == ProviderPreset::Custom {
             String::new()
         } else {
             sample.display_name.clone()
         };
-        let base_url = sample.display_base_url();
+        let base_url = if preset == ProviderPreset::Custom {
+            String::new()
+        } else {
+            sample.display_base_url()
+        };
         let env_val = sample.api_key_env.clone().unwrap_or_default();
         self.ai_prov_name_input
             .update(cx, |inp, cx| inp.set_value(name, window, cx));
         self.ai_endpoint_input
             .update(cx, |inp, cx| inp.set_value(base_url, window, cx));
+        self.ai_prov_models_url_input
+            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         self.ai_env_input
             .update(cx, |inp, cx| inp.set_value(env_val, window, cx));
         self.ai_prov_modal_status = None;
@@ -9205,18 +9336,13 @@ impl WirefinApp {
             .iter()
             .find(|p| !self.ai_prov_modal_is_new && p.id == self.ai_prov_modal_id);
 
-        let mut models = existing.map(|p| p.models.clone()).unwrap_or_default();
-        if let Some(ref tested) = self.ai_prov_modal_tested_models {
-            if models.is_empty() {
-                models = tested.clone();
-            } else {
-                for m in tested {
-                    if !models.iter().any(|cur| cur == m) {
-                        models.push(m.clone());
-                    }
-                }
-            }
-        }
+        let models = if let Some(ref tested) = self.ai_prov_modal_tested_models {
+            tested.clone()
+        } else {
+            existing.map(|p| p.models.clone()).unwrap_or_default()
+        };
+        let verified = self.ai_prov_modal_verified
+            || existing.is_some_and(|p| p.verified && !models.is_empty());
 
         Ok(ProviderConfig {
             id: self.ai_prov_modal_id.clone(),
@@ -9231,17 +9357,46 @@ impl WirefinApp {
             extra_headers,
             timeout_secs,
             models,
+            verified,
             enabled: existing.map(|p| p.enabled).unwrap_or(true),
         })
     }
 
     fn save_provider_modal(&mut self, cx: &mut Context<Self>) {
         match self.build_provider_from_modal(cx) {
-            Ok(updated) => {
+            Ok(mut updated) => {
+                if self.ai_prov_modal_is_new {
+                    let slug = match updated.preset {
+                        ProviderPreset::OpenAi => "openai",
+                        ProviderPreset::DeepSeek => "deepseek",
+                        ProviderPreset::Anthropic => "anthropic",
+                        ProviderPreset::GoogleGemini => "gemini",
+                        ProviderPreset::OpenRouter => "openrouter",
+                        ProviderPreset::SiliconFlow => "siliconflow",
+                        ProviderPreset::QwenDashScope => "qwen",
+                        ProviderPreset::ZhipuGlm => "zhipu",
+                        ProviderPreset::Moonshot => "moonshot",
+                        ProviderPreset::Ollama => "ollama",
+                        ProviderPreset::Custom => "custom",
+                    };
+                    let mut seq = self.ai_custom_counter;
+                    let mut candidate = format!("{slug}-{seq}");
+                    while self.ai_settings.providers.iter().any(|p| p.id == candidate) {
+                        seq += 1;
+                        candidate = format!("{slug}-{seq}");
+                    }
+                    self.ai_custom_counter = seq + 1;
+                    updated.id = candidate;
+                }
                 let target_id = updated.id.clone();
                 let target_name = updated.display_name.clone();
+                let first_verified_model = if updated.enabled && updated.verified {
+                    updated.models.first().cloned()
+                } else {
+                    None
+                };
+
                 if self.ai_prov_modal_is_new {
-                    self.ai_custom_counter += 1;
                     self.ai_settings.providers.push(updated);
                 } else if let Some(slot) = self
                     .ai_settings
@@ -9252,8 +9407,17 @@ impl WirefinApp {
                     *slot = updated;
                 }
                 self.ai_settings.inspect_provider(&target_id);
+                if self.ai_settings.default_target.is_none()
+                    && let Some(model) = first_verified_model
+                {
+                    self.ai_settings.set_default_api(&target_id, &model);
+                    if self.ai_active_target.is_none() {
+                        self.ai_active_target = self.ai_settings.default_target.clone();
+                    }
+                }
                 self.persist_ai_settings();
                 self.ai_prov_modal_open = false;
+                self.ai_prov_preset_menu_open = false;
                 self.ai_prov_modal_status = None;
                 self.ai_prov_modal_tested_models = None;
                 self.settings_status = Some(crate::tr_fmt!(
@@ -9281,18 +9445,25 @@ impl WirefinApp {
         match fetch_provider_models_live(&draft) {
             Ok(models) => {
                 let count = models.len();
-                self.ai_prov_modal_status = Some((
-                    true,
-                    crate::tr_fmt!(
-                        "连接成功，获取到 {count} 个可用模型（点击「保存」生效）",
-                        "Connected: found {count} model(s) (click Save to apply)"
-                    ),
-                ));
+                self.ai_prov_modal_verified = true;
                 if !models.is_empty() {
                     self.ai_prov_modal_tested_models = Some(models);
                 }
+                let action_word = if self.ai_prov_modal_is_new {
+                    self.t("ai.prov.btn.add")
+                } else {
+                    self.t("common.save")
+                };
+                self.ai_prov_modal_status = Some((
+                    true,
+                    crate::tr_fmt!(
+                        "连接成功，获取到 {count} 个可用模型（点击「{action_word}」生效）",
+                        "Connected: found {count} model(s) (click {action_word} to apply)"
+                    ),
+                ));
             }
             Err(err) => {
+                self.ai_prov_modal_verified = false;
                 self.ai_prov_modal_status = Some((
                     false,
                     crate::tr_fmt!("连接测试失败：{err}", "Connection test failed: {err}"),
@@ -9348,40 +9519,189 @@ impl WirefinApp {
             .p(tokens::SPACE_4)
             .gap(tokens::SPACE_3);
 
-        // Quick Preset chips when creating a new provider
+        // Provider selector dropdown when creating a new provider (Motty-style)
         if self.ai_prov_modal_is_new {
-            let presets = [
-                ProviderPreset::OpenAi,
-                ProviderPreset::DeepSeek,
-                ProviderPreset::Anthropic,
-                ProviderPreset::GoogleGemini,
-                ProviderPreset::Ollama,
-                ProviderPreset::Custom,
-            ];
-            let mut preset_row = h_flex().flex_wrap().gap(tokens::SPACE_1_5);
-            for (idx, preset) in presets.into_iter().enumerate() {
-                let active = self.ai_prov_modal_preset == preset;
-                preset_row = preset_row.child(
-                    Button::new(("prov-preset-chip", idx))
-                        .small()
-                        .when(active, |b| b.primary())
-                        .when(!active, |b| b.outline())
-                        .label(preset.label())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_provider_preset_to_modal(preset, window, cx);
-                        })),
-                );
-            }
+            let preset_icon = |p: ProviderPreset| match p {
+                ProviderPreset::OpenAi
+                | ProviderPreset::DeepSeek
+                | ProviderPreset::Anthropic
+                | ProviderPreset::GoogleGemini => IconName::Sparkles,
+                ProviderPreset::Ollama => IconName::Terminal,
+                ProviderPreset::Custom => IconName::Settings,
+                _ => IconName::Globe,
+            };
+            let cur_preset = self.ai_prov_modal_preset;
+            let menu_open = self.ai_prov_preset_menu_open;
+
+            let dropdown_trigger = div()
+                .relative()
+                .w_full()
+                .child(
+                    h_flex()
+                        .id("prov-preset-dropdown-trigger")
+                        .w_full()
+                        .h(tokens::CONTROL_H_MD)
+                        .px(tokens::SPACE_3)
+                        .gap(tokens::SPACE_2)
+                        .items_center()
+                        .justify_between()
+                        .rounded(tokens::RADIUS_MD)
+                        .border_1()
+                        .border_color(if menu_open {
+                            pal.primary
+                        } else {
+                            pal.border_strong
+                        })
+                        .bg(pal.surface)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.ai_prov_preset_menu_open = !this.ai_prov_preset_menu_open;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .child(wf_icon_colored(
+                                    preset_icon(cur_preset),
+                                    tokens::ICON_SM,
+                                    pal.fg,
+                                ))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.fg)
+                                        .child(cur_preset.label()),
+                                ),
+                        )
+                        .child(wf_icon_colored(
+                            IconName::ChevronDown,
+                            tokens::ICON_XS,
+                            pal.muted,
+                        )),
+                )
+                .when(menu_open, |el| {
+                    let mut list = v_flex()
+                        .id("prov-preset-dropdown-scroll")
+                        .w_full()
+                        .max_h(px(276.))
+                        .overflow_y_scroll()
+                        .gap(px(2.));
+                    for (idx, preset) in ProviderPreset::ALL.into_iter().enumerate() {
+                        let is_sel = cur_preset == preset;
+                        let host_hint = if preset == ProviderPreset::Custom {
+                            String::new()
+                        } else {
+                            preset.default_endpoint().host
+                        };
+                        list = list.child(
+                            h_flex()
+                                .id(("prov-preset-opt", idx))
+                                .h(tokens::MENU_ITEM_H)
+                                .px(tokens::MENU_ITEM_PX)
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .justify_between()
+                                .rounded(tokens::RADIUS_MD)
+                                .bg(if is_sel {
+                                    pal.surface_selected
+                                } else {
+                                    pal.transparent
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(pal.primary).text_color(pal.primary_fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.apply_provider_preset_to_modal(preset, window, cx);
+                                    }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(tokens::SPACE_1_5)
+                                        .items_center()
+                                        .child(wf_icon(preset_icon(preset), tokens::ICON_XS))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .font_weight(if is_sel {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .child(preset.label()),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap(tokens::SPACE_1_5)
+                                        .items_center()
+                                        .when(!host_hint.is_empty(), |e| {
+                                            e.child(
+                                                div()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(pal.muted)
+                                                    .child(SharedString::from(host_hint)),
+                                            )
+                                        })
+                                        .when(is_sel, |e| {
+                                            e.child(wf_icon_colored(
+                                                IconName::Check,
+                                                tokens::ICON_XS,
+                                                pal.primary,
+                                            ))
+                                        }),
+                                ),
+                        );
+                    }
+
+                    el.child(
+                        deferred(
+                            v_flex()
+                                .id("prov-preset-dropdown-menu")
+                                .occlude()
+                                .absolute()
+                                .top_full()
+                                .left_0()
+                                .right_0()
+                                .mt(tokens::MENU_OFFSET)
+                                .p(tokens::MENU_PADDING)
+                                .rounded(tokens::RADIUS_POPOVER)
+                                .border_1()
+                                .border_color(pal.border_strong)
+                                .bg(pal.surface)
+                                .shadow_lg()
+                                .child(list),
+                        )
+                        .with_priority(60),
+                    )
+                });
+
             body = body.child(
                 v_flex()
                     .w_full()
                     .gap(tokens::SPACE_1_5)
                     .child(label_with_tip(
-                        self.t("ai.prov.field.preset"),
+                        self.t("ai.prov.field.provider"),
                         None,
                         "tip-prov-preset",
                     ))
-                    .child(preset_row),
+                    .child(dropdown_trigger),
             );
         }
 
@@ -9655,6 +9975,7 @@ impl WirefinApp {
                 cx.listener(|this, _, _window, cx| {
                     cx.stop_propagation();
                     this.ai_prov_modal_open = false;
+                    this.ai_prov_preset_menu_open = false;
                     this.ai_prov_modal_status = None;
                     cx.notify();
                 }),
@@ -9662,6 +9983,16 @@ impl WirefinApp {
             .child(
                 modal_card_auto("ai-prov-modal-card", ModalTier::Compact, pal)
                     .max_h_full()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _window, cx| {
+                            cx.stop_propagation();
+                            if this.ai_prov_preset_menu_open {
+                                this.ai_prov_preset_menu_open = false;
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(
                         modal_header_bar(pal)
                             .h_auto()
@@ -9713,6 +10044,7 @@ impl WirefinApp {
                                             .label(self.t("common.cancel"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.ai_prov_modal_open = false;
+                                                this.ai_prov_preset_menu_open = false;
                                                 this.ai_prov_modal_status = None;
                                                 cx.notify();
                                             })),
@@ -9721,7 +10053,11 @@ impl WirefinApp {
                                         Button::new("ai-prov-modal-save")
                                             .primary()
                                             .small()
-                                            .label(self.t("common.save"))
+                                            .label(if self.ai_prov_modal_is_new {
+                                                self.t("ai.prov.btn.add")
+                                            } else {
+                                                self.t("common.save")
+                                            })
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.save_provider_modal(cx);
                                             })),
@@ -9799,7 +10135,13 @@ impl WirefinApp {
         match self.settings_tab {
             "ai" => {
                 let is_prov = self.ai_settings_subtab == "providers";
-                // Motty-style page header + underline sub-tabs
+                let resolved_default = self.ai_settings.resolve_default_target();
+                let (def_kind_tag, def_display_label) = match resolved_default {
+                    Some(ref t) => self.describe_ai_target(t),
+                    None => ("", self.t("ai.default.none").to_string()),
+                };
+
+                // Page header + single global default card (shared across API & CLI lines) + sub-tabs
                 content = content
                     .child(
                         div()
@@ -9807,6 +10149,92 @@ impl WirefinApp {
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.fg)
                             .child(crate::i18n::tr("AI 模型配置")),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(muted)
+                                    .child(self.t("ai.default.section")),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_4()
+                                    .py(px(14.))
+                                    .gap_4()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(tokens::RADIUS_LG)
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(card_bg)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_BODY)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.fg)
+                                                    .child(self.t("ai.default.title")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .text_color(muted)
+                                                    .child(self.t("ai.default.desc")),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .max_w(px(280.))
+                                            .px_3()
+                                            .py(px(6.))
+                                            .gap(tokens::SPACE_1_5)
+                                            .items_center()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .border_1()
+                                            .border_color(border)
+                                            .bg(sidebar)
+                                            .when(!def_kind_tag.is_empty(), |el| {
+                                                el.child(pill_badge(
+                                                    def_kind_tag,
+                                                    if def_kind_tag == "CLI" {
+                                                        pal.violet
+                                                    } else {
+                                                        pal.blue
+                                                    },
+                                                    if def_kind_tag == "CLI" {
+                                                        pal.violet_bg
+                                                    } else {
+                                                        pal.blue_bg
+                                                    },
+                                                    if def_kind_tag == "CLI" {
+                                                        pal.violet_bd
+                                                    } else {
+                                                        pal.blue_bd
+                                                    },
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .text_color(pal.fg)
+                                                    .child(SharedString::from(def_display_label)),
+                                            ),
+                                    ),
+                            ),
                     )
                     .child(
                         h_flex()
@@ -9870,95 +10298,7 @@ impl WirefinApp {
                         .resolved_selected_provider_id()
                         .map(str::to_string);
 
-                    // Section 1: 默认回答模型 (Motty card)
-                    let default_model_label: String =
-                        if let Some((ref pid, ref model)) = self.ai_settings.default_reply_model {
-                            let pname = self
-                                .ai_settings
-                                .providers
-                                .iter()
-                                .find(|p| &p.id == pid)
-                                .map(|p| p.display_name.as_str())
-                                .unwrap_or(pid.as_str());
-                            format!("{model}  ·  {pname}")
-                        } else if let Some(p) =
-                            self.ai_settings.providers.iter().find(|p| p.enabled)
-                        {
-                            let m = p
-                                .models
-                                .first()
-                                .map(String::as_str)
-                                .unwrap_or(crate::i18n::tr("未配置模型"));
-                            format!("{m}  ·  {}", p.display_name)
-                        } else {
-                            crate::i18n::tr("未选择默认模型").to_string()
-                        };
-
-                    content = content.child(
-                        v_flex()
-                            .w_full()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(muted)
-                                    .child(crate::i18n::tr("默认回答模型")),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .px_4()
-                                    .py(px(14.))
-                                    .gap_4()
-                                    .items_center()
-                                    .justify_between()
-                                    .rounded(tokens::RADIUS_LG)
-                                    .border_1()
-                                    .border_color(border)
-                                    .bg(card_bg)
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(3.))
-                                            .child(
-                                                div()
-                                                    .text_size(tokens::FONT_BODY)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(pal.fg)
-                                                    .child(crate::i18n::tr("新对话默认使用的模型")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .text_color(muted)
-                                                    .child(crate::i18n::tr(
-                                                        "下方可同时启用多个服务商，点击模型右侧按钮可切换默认模型。",
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .max_w(px(260.))
-                                            .px_3()
-                                            .py(px(6.))
-                                            .rounded(tokens::RADIUS_MD)
-                                            .border_1()
-                                            .border_color(border)
-                                            .bg(sidebar)
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .text_color(pal.fg)
-                                            .truncate()
-                                            .child(SharedString::from(default_model_label)),
-                                    ),
-                            ),
-                    );
-
-                    // Section 2: 服务商 (Motty single-column stacked card with inline edit & toggle)
-                    let prov_count = self.ai_settings.providers.len();
+                    // Section 1: 服务商 (user-added providers only; no pre-seeded built-ins)
                     let mut providers_card = v_flex()
                         .w_full()
                         .rounded(tokens::RADIUS_LG)
@@ -9966,6 +10306,20 @@ impl WirefinApp {
                         .border_color(border)
                         .bg(card_bg)
                         .overflow_hidden();
+
+                    if self.ai_settings.providers.is_empty() {
+                        providers_card = providers_card.child(
+                            div()
+                                .w_full()
+                                .px_4()
+                                .py_4()
+                                .border_b_1()
+                                .border_color(border)
+                                .text_size(tokens::FONT_COMPACT)
+                                .text_color(muted)
+                                .child(self.t("ai.prov.empty")),
+                        );
+                    }
 
                     for (pi, prov) in self.ai_settings.providers.iter().enumerate() {
                         let pid = prov.id.clone();
@@ -10048,12 +10402,27 @@ impl WirefinApp {
                                                         pal.primary_bd,
                                                     ))
                                                 })
-                                                .child(if has_direct_key {
+                                                .child(if prov.verified {
                                                     pill_badge(
-                                                        self.t("ai.prov.badge.key_set"),
+                                                        self.t("ai.prov.badge.verified"),
                                                         pal.green,
                                                         pal.green_bg,
                                                         pal.green_bd,
+                                                    )
+                                                } else {
+                                                    pill_badge(
+                                                        self.t("ai.prov.badge.unverified"),
+                                                        pal.amber,
+                                                        pal.amber_bg,
+                                                        pal.amber_bd,
+                                                    )
+                                                })
+                                                .child(if has_direct_key {
+                                                    pill_badge(
+                                                        self.t("ai.prov.badge.key_set"),
+                                                        pal.blue,
+                                                        pal.blue_bg,
+                                                        pal.blue_bd,
                                                     )
                                                 } else if has_env_key {
                                                     pill_badge(
@@ -10111,27 +10480,35 @@ impl WirefinApp {
                                                     },
                                                 )),
                                         )
-                                        .when(prov_count > 1, |el| {
-                                            el.child(
-                                                Button::new(("prov-del", pi))
-                                                    .ghost()
-                                                    .small()
-                                                    .label(crate::i18n::tr("删除"))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.ai_settings
-                                                                .remove_provider(&pid_del);
-                                                            this.settings_status = Some(
-                                                                crate::i18n::tr("已删除服务商（已保存）")
-                                                                    .to_string(),
-                                                            );
-                                                            this.persist_ai_settings();
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                        })
+                                        .child(
+                                            Button::new(("prov-del", pi))
+                                                .ghost()
+                                                .small()
+                                                .label(crate::i18n::tr("删除"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.ai_settings
+                                                            .remove_provider(&pid_del);
+                                                        if this
+                                                            .ai_active_target
+                                                            .as_ref()
+                                                            .is_some_and(|t| {
+                                                                !this.ai_settings.is_target_available(t)
+                                                            })
+                                                        {
+                                                            this.ai_active_target =
+                                                                this.ai_settings.resolve_default_target();
+                                                        }
+                                                        this.settings_status = Some(
+                                                            crate::i18n::tr("已删除服务商（已保存）")
+                                                                .to_string(),
+                                                        );
+                                                        this.persist_ai_settings();
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
                                         // Pill toggle switch
                                         .child(
                                             div()
@@ -10178,14 +10555,33 @@ impl WirefinApp {
                                                         }
                                                         if now_enabled {
                                                             this.ai_settings.inspect_provider(&pid_toggle);
-                                                        } else if let Some(next_id) = this
-                                                            .ai_settings
-                                                            .providers
-                                                            .iter()
-                                                            .find(|x| x.enabled)
-                                                            .map(|x| x.id.clone())
+                                                        } else {
+                                                            if matches!(
+                                                                &this.ai_settings.default_target,
+                                                                Some(DefaultAiTarget::Api { provider_id, .. })
+                                                                    if provider_id == &pid_toggle
+                                                            ) {
+                                                                this.ai_settings.default_target = None;
+                                                            }
+                                                            if let Some(next_id) = this
+                                                                .ai_settings
+                                                                .providers
+                                                                .iter()
+                                                                .find(|x| x.enabled)
+                                                                .map(|x| x.id.clone())
+                                                            {
+                                                                this.ai_settings.inspect_provider(&next_id);
+                                                            }
+                                                        }
+                                                        if this
+                                                            .ai_active_target
+                                                            .as_ref()
+                                                            .is_some_and(|t| {
+                                                                !this.ai_settings.is_target_available(t)
+                                                            })
                                                         {
-                                                            this.ai_settings.inspect_provider(&next_id);
+                                                            this.ai_active_target =
+                                                                this.ai_settings.resolve_default_target();
                                                         }
                                                         this.persist_ai_settings();
                                                         cx.notify();
@@ -10344,6 +10740,7 @@ impl WirefinApp {
                                                             match fetch_provider_models_live(&target) {
                                                                 Ok(models) if !models.is_empty() => {
                                                                     let n = models.len();
+                                                                    let first_m = models.first().cloned();
                                                                     if let Some(p) = this
                                                                         .ai_settings
                                                                         .providers
@@ -10351,6 +10748,16 @@ impl WirefinApp {
                                                                         .find(|x| x.id == prov_id_refresh)
                                                                     {
                                                                         p.models = models;
+                                                                        p.verified = true;
+                                                                    }
+                                                                    if this.ai_settings.default_target.is_none()
+                                                                        && let Some(m) = first_m
+                                                                    {
+                                                                        this.ai_settings.set_default_api(&prov_id_refresh, m);
+                                                                        if this.ai_active_target.is_none() {
+                                                                            this.ai_active_target =
+                                                                                this.ai_settings.default_target.clone();
+                                                                        }
                                                                     }
                                                                     this.persist_ai_settings();
                                                                     this.settings_status = Some(
@@ -10399,8 +10806,7 @@ impl WirefinApp {
                             );
                         } else {
                             for (mi, model) in prov.models.iter().enumerate() {
-                                let is_default = self.ai_settings.default_reply_model.as_ref()
-                                    == Some(&(prov.id.clone(), model.clone()));
+                                let is_default = self.ai_settings.is_default_api(&prov.id, model);
                                 let pid_def = prov.id.clone();
                                 let m_def = model.clone();
                                 let pid_rm = prov.id.clone();
@@ -10462,14 +10868,16 @@ impl WirefinApp {
                                                         })
                                                         .on_click(cx.listener(
                                                             move |this, _, _window, cx| {
-                                                                this.ai_settings
-                                                                    .default_reply_model = Some((
+                                                                this.ai_settings.set_default_api(
                                                                     pid_def.clone(),
                                                                     m_def.clone(),
-                                                                ));
+                                                                );
+                                                                this.ai_active_target =
+                                                                    this.ai_settings.default_target.clone();
                                                                 this.settings_status = Some(
-                                                                    format!(
-                                                                        "默认模型已设为 {m_def}（已保存）"
+                                                                    crate::tr_fmt!(
+                                                                        "全局默认已设为 API · {m_def}（已保存）",
+                                                                        "Global default set to API · {m_def} (saved)"
                                                                     ),
                                                                 );
                                                                 this.persist_ai_settings();
@@ -10495,15 +10903,20 @@ impl WirefinApp {
                                                                 }
                                                                 if this
                                                                     .ai_settings
-                                                                    .default_reply_model
-                                                                    .as_ref()
-                                                                    == Some(&(
-                                                                        pid_rm.clone(),
-                                                                        m_rm.clone(),
-                                                                    ))
+                                                                    .is_default_api(&pid_rm, &m_rm)
                                                                 {
                                                                     this.ai_settings
-                                                                        .default_reply_model = None;
+                                                                        .default_target = None;
+                                                                }
+                                                                if this
+                                                                    .ai_active_target
+                                                                    .as_ref()
+                                                                    .is_some_and(|t| {
+                                                                        !this.ai_settings.is_target_available(t)
+                                                                    })
+                                                                {
+                                                                    this.ai_active_target =
+                                                                        this.ai_settings.resolve_default_target();
                                                                 }
                                                                 this.settings_status = Some(
                                                                     format!(
@@ -10664,9 +11077,12 @@ impl WirefinApp {
                         );
                     }
                     for (ai, agent) in self.ai_settings.cli_agents.iter().enumerate() {
+                        let aid_def = agent.id.clone();
+                        let aname_def = agent.display_name.clone();
                         let aid_toggle = agent.id.clone();
                         let aid_reset = agent.id.clone();
                         let enabled = agent.enabled;
+                        let is_global_def = self.ai_settings.is_default_cli(&agent.id);
                         let is_default_model =
                             agent.effective_model_label() == wirefin_ai::CLI_DEFAULT_MODEL_LABEL;
                         content = content.child(
@@ -10677,7 +11093,7 @@ impl WirefinApp {
                                 .gap_2()
                                 .rounded(tokens::RADIUS_MD)
                                 .border_1()
-                                .border_color(border)
+                                .border_color(if is_global_def { pal.primary_bd } else { border })
                                 .bg(card_bg)
                                 .child(
                                     v_flex()
@@ -10711,7 +11127,15 @@ impl WirefinApp {
                                                                 crate::i18n::tr("（禁用）")
                                                             }
                                                         ))),
-                                                ),
+                                                )
+                                                .when(is_global_def, |el| {
+                                                    el.child(pill_badge(
+                                                        crate::i18n::tr("默认"),
+                                                        pal.green,
+                                                        pal.green_bg,
+                                                        pal.green_bd,
+                                                    ))
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -10729,6 +11153,35 @@ impl WirefinApp {
                                         .flex_shrink_0()
                                         .gap_1()
                                         .items_center()
+                                        .when(enabled, |el| {
+                                            el.child(
+                                                Button::new(("cli-set-def", ai))
+                                                    .small()
+                                                    .when(is_global_def, |b| b.outline())
+                                                    .when(!is_global_def, |b| b.ghost())
+                                                    .label(if is_global_def {
+                                                        crate::i18n::tr("✓ 已默认")
+                                                    } else {
+                                                        crate::i18n::tr("设为默认")
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _window, cx| {
+                                                            this.ai_settings
+                                                                .set_default_cli(aid_def.clone());
+                                                            this.ai_active_target =
+                                                                this.ai_settings.default_target.clone();
+                                                            this.settings_status = Some(
+                                                                crate::tr_fmt!(
+                                                                    "全局默认已设为 CLI · {aname_def}（已保存）",
+                                                                    "Global default set to CLI · {aname_def} (saved)"
+                                                                ),
+                                                            );
+                                                            this.persist_ai_settings();
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .px(px(6.))
@@ -10775,6 +11228,7 @@ impl WirefinApp {
                                                 })
                                                 .on_click(cx.listener(
                                                     move |this, _, _window, cx| {
+                                                        let mut now_enabled = false;
                                                         if let Some(a) = this
                                                             .ai_settings
                                                             .cli_agents
@@ -10782,6 +11236,24 @@ impl WirefinApp {
                                                             .find(|x| x.id == aid_toggle)
                                                         {
                                                             a.enabled = !a.enabled;
+                                                            now_enabled = a.enabled;
+                                                        }
+                                                        if !now_enabled
+                                                            && this
+                                                                .ai_settings
+                                                                .is_default_cli(&aid_toggle)
+                                                        {
+                                                            this.ai_settings.default_target = None;
+                                                        }
+                                                        if this
+                                                            .ai_active_target
+                                                            .as_ref()
+                                                            .is_some_and(|t| {
+                                                                !this.ai_settings.is_target_available(t)
+                                                            })
+                                                        {
+                                                            this.ai_active_target =
+                                                                this.ai_settings.resolve_default_target();
                                                         }
                                                         this.persist_ai_settings();
                                                         cx.notify();
@@ -10849,7 +11321,10 @@ impl WirefinApp {
                                                 selected_model: None,
                                                 enabled: true,
                                             });
-                                            this.ai_selected_cli_id = Some(id);
+                                            if this.ai_active_target.is_none() {
+                                                this.ai_active_target =
+                                                    Some(DefaultAiTarget::Cli { agent_id: id });
+                                            }
                                             this.persist_ai_settings();
                                         }
                                         this.ai_custom_cli_input.update(cx, |inp, cx| {
@@ -14752,9 +15227,12 @@ fn load_capture_interfaces() -> Vec<InterfaceInfo> {
 fn load_initial_ai_settings() -> AiSettings {
     if let Some(path) = default_settings_path()
         && let Ok(mut settings) = load_settings(&path)
-        && !settings.providers.is_empty()
     {
+        let pruned = settings.prune_legacy_seed_providers();
         sync_installed_cli_agents(&mut settings.cli_agents);
+        if pruned {
+            let _ = save_settings(&path, &settings);
+        }
         return settings;
     }
     default_ai_settings()
@@ -14887,15 +15365,8 @@ fn fetch_provider_models_live(prov: &ProviderConfig) -> Result<Vec<String>, Stri
 }
 
 fn default_ai_settings() -> AiSettings {
-    let providers = vec![
-        ProviderConfig::from_preset("openai", ProviderPreset::OpenAi, Vec::new()),
-        ProviderConfig::from_preset("anthropic", ProviderPreset::Anthropic, Vec::new()),
-        ProviderConfig::from_preset("gemini", ProviderPreset::GoogleGemini, Vec::new()),
-        ProviderConfig::from_preset("deepseek", ProviderPreset::DeepSeek, Vec::new()),
-        ProviderConfig::from_preset("ollama", ProviderPreset::Ollama, Vec::new()),
-    ];
     let cli_agents = discover_installed_cli_agents();
-    AiSettings::new(providers, cli_agents)
+    AiSettings::new(Vec::new(), cli_agents)
 }
 
 fn extract_full_l7_text(pkt: &DecodedPacket, max_chars: usize) -> Option<String> {

@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{
-    AiSettings, ApiProtocol, CliAgentConfig, CliAgentKind, EndpointSpec, ProviderConfig,
-    ProviderPreset,
+    AiSettings, ApiProtocol, CliAgentConfig, CliAgentKind, DefaultAiTarget, EndpointSpec,
+    ProviderConfig, ProviderPreset,
 };
 use crate::json::{JsonVal, parse_json};
 
@@ -61,6 +61,10 @@ pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), String> {
 pub fn to_json(settings: &AiSettings) -> String {
     let mut out = String::from("{\n");
     out.push_str(&format!(
+        "  \"schema_version\": {},\n",
+        settings.schema_version.max(AiSettings::CURRENT_SCHEMA_VERSION)
+    ));
+    out.push_str(&format!(
         "  \"redaction_enabled\": {},\n",
         if settings.redaction_enabled {
             "true"
@@ -72,15 +76,24 @@ pub fn to_json(settings: &AiSettings) -> String {
         "  \"selected_provider_id\": {},\n",
         opt_str_json(settings.selected_provider_id.as_deref())
     ));
-    match settings.default_reply_model {
-        Some((ref pid, ref model)) => {
+    match settings.default_target {
+        Some(DefaultAiTarget::Api {
+            ref provider_id,
+            ref model,
+        }) => {
             out.push_str(&format!(
-                "  \"default_reply_model\": [{}, {}],\n",
-                json_str(pid),
+                "  \"default_target\": {{\"kind\": \"api\", \"provider_id\": {}, \"model\": {}}},\n",
+                json_str(provider_id),
                 json_str(model)
             ));
         }
-        None => out.push_str("  \"default_reply_model\": null,\n"),
+        Some(DefaultAiTarget::Cli { ref agent_id }) => {
+            out.push_str(&format!(
+                "  \"default_target\": {{\"kind\": \"cli\", \"agent_id\": {}}},\n",
+                json_str(agent_id)
+            ));
+        }
+        None => out.push_str("  \"default_target\": null,\n"),
     }
 
     out.push_str("  \"providers\": [\n");
@@ -151,6 +164,7 @@ pub fn to_json(settings: &AiSettings) -> String {
             "      \"api_key_env\": {},\n",
             opt_str_json(p.api_key_env.as_deref())
         ));
+        out.push_str(&format!("      \"verified\": {},\n", p.verified));
         out.push_str(&format!("      \"enabled\": {}\n", p.enabled));
         out.push_str(&format!("    }}{comma}\n"));
     }
@@ -199,15 +213,38 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
         .as_object()
         .ok_or_else(|| "root JSON value must be an object".to_string())?;
 
+    let schema_version = get_field(obj, "schema_version")
+        .and_then(JsonVal::as_i64)
+        .filter(|v| *v >= 1 && *v <= u32::MAX as i64)
+        .map(|v| v as u32)
+        .unwrap_or(1);
     let redaction_enabled = get_bool(obj, "redaction_enabled").unwrap_or(true);
     let selected_provider_id = get_opt_str(obj, "selected_provider_id");
-    let default_reply_model = match get_field(obj, "default_reply_model") {
-        Some(JsonVal::Arr(items)) if items.len() == 2 => match (items[0].as_str(), items[1].as_str())
-        {
-            (Some(pid), Some(m)) => Some((pid.to_string(), m.to_string())),
+    let default_target = match get_field(obj, "default_target").and_then(JsonVal::as_object) {
+        Some(t_obj) => match get_str(t_obj, "kind").as_deref() {
+            Some("api") => match (get_str(t_obj, "provider_id"), get_str(t_obj, "model")) {
+                (Some(provider_id), Some(model)) => Some(DefaultAiTarget::Api {
+                    provider_id,
+                    model,
+                }),
+                _ => None,
+            },
+            Some("cli") => get_str(t_obj, "agent_id")
+                .map(|agent_id| DefaultAiTarget::Cli { agent_id }),
             _ => None,
         },
-        _ => None,
+        None => match get_field(obj, "default_reply_model") {
+            Some(JsonVal::Arr(items)) if items.len() == 2 => {
+                match (items[0].as_str(), items[1].as_str()) {
+                    (Some(pid), Some(m)) => Some(DefaultAiTarget::Api {
+                        provider_id: pid.to_string(),
+                        model: m.to_string(),
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
     };
 
     let mut providers = Vec::new();
@@ -257,6 +294,8 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
                 .map(|n| n as u32);
             let models = get_str_vec(p, "models");
             let api_key_env = get_opt_str(p, "api_key_env");
+            // Legacy files without `verified` treat providers with already-populated models as verified.
+            let verified = get_bool(p, "verified").unwrap_or(!models.is_empty());
             let enabled = get_bool(p, "enabled").unwrap_or(true);
 
             providers.push(ProviderConfig {
@@ -277,6 +316,7 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
                 extra_headers,
                 timeout_secs,
                 models,
+                verified,
                 enabled,
             });
         }
@@ -312,10 +352,11 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
     }
 
     Ok(AiSettings {
+        schema_version,
         providers,
         cli_agents,
         selected_provider_id,
-        default_reply_model,
+        default_target,
         model_search: String::new(),
         model_filter: String::new(),
         redaction_enabled,
@@ -328,6 +369,11 @@ fn preset_key(p: ProviderPreset) -> &'static str {
         ProviderPreset::Anthropic => "anthropic",
         ProviderPreset::GoogleGemini => "google_gemini",
         ProviderPreset::DeepSeek => "deepseek",
+        ProviderPreset::OpenRouter => "openrouter",
+        ProviderPreset::SiliconFlow => "siliconflow",
+        ProviderPreset::QwenDashScope => "qwen_dashscope",
+        ProviderPreset::ZhipuGlm => "zhipu_glm",
+        ProviderPreset::Moonshot => "moonshot",
         ProviderPreset::Ollama => "ollama",
         ProviderPreset::Custom => "custom",
     }
@@ -339,6 +385,11 @@ fn parse_preset(s: &str) -> ProviderPreset {
         "anthropic" => ProviderPreset::Anthropic,
         "google_gemini" => ProviderPreset::GoogleGemini,
         "deepseek" => ProviderPreset::DeepSeek,
+        "openrouter" => ProviderPreset::OpenRouter,
+        "siliconflow" => ProviderPreset::SiliconFlow,
+        "qwen_dashscope" => ProviderPreset::QwenDashScope,
+        "zhipu_glm" => ProviderPreset::ZhipuGlm,
+        "moonshot" => ProviderPreset::Moonshot,
         "ollama" => ProviderPreset::Ollama,
         _ => ProviderPreset::Custom,
     }
