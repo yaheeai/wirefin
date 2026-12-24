@@ -7,6 +7,8 @@ pub mod platform;
 pub mod proc_macos;
 pub mod replay;
 pub mod source;
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use macos::{LibpcapSource, list_live_interfaces};
@@ -20,6 +22,8 @@ pub use source::{
     BatchAccumulator, CaptureConfig, CaptureStatus, DEFAULT_FLUSH_INTERVAL, DEFAULT_MAX_BATCH_SIZE,
     PacketSource,
 };
+#[cfg(target_os = "windows")]
+pub use windows::{LibpcapSource, is_npcap_available, list_live_interfaces};
 
 #[cfg(test)]
 mod tests {
@@ -99,7 +103,7 @@ mod tests {
         assert!(!default_interfaces().is_empty());
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn libpcap_lists_interfaces_or_reports_error_cleanly() {
         match list_live_interfaces() {

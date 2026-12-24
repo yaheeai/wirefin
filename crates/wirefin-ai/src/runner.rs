@@ -312,6 +312,16 @@ pub fn build_cli_command(agent: &CliAgentConfig, prompt: &str) -> CliInvocation 
 }
 
 /// Executes an enabled external CLI agent without invoking a shell and returns trimmed stdout.
+#[cfg(target_os = "windows")]
+fn suppress_windows_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn suppress_windows_console(_cmd: &mut Command) {}
+
 pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, String> {
     if !agent.enabled {
         return Err(format!("CLI Agent「{}」已禁用", agent.display_name));
@@ -324,6 +334,7 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
     }
     let inv = build_cli_command(agent, prompt);
     let mut cmd = Command::new(&inv.program);
+    suppress_windows_console(&mut cmd);
     cmd.args(&inv.args);
     if let Ok(joined_path) = env::join_paths(cli_search_dirs()) {
         cmd.env("PATH", joined_path);
@@ -365,6 +376,7 @@ where
     }
     let inv = build_cli_command(agent, prompt);
     let mut cmd = Command::new(&inv.program);
+    suppress_windows_console(&mut cmd);
     cmd.args(&inv.args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -502,7 +514,9 @@ where
     }
     let timeout_str = req.timeout_secs.clamp(5, 600).to_string();
 
-    let mut child = Command::new("curl")
+    let mut cmd = Command::new("curl");
+    suppress_windows_console(&mut cmd);
+    let mut child = cmd
         .args([
             "-sS",
             "-N",
@@ -974,7 +988,9 @@ pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<
         curl_cfg.push_str(&format!("proxy = {}\n", curl_config_quote(proxy.trim())));
     }
     let timeout_str = req.timeout_secs.clamp(5, 600).to_string();
-    let mut child = Command::new("curl")
+    let mut cmd = Command::new("curl");
+    suppress_windows_console(&mut cmd);
+    let mut child = cmd
         .args([
             "-sS",
             "--max-time",

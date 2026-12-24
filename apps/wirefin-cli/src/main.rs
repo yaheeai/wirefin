@@ -3,9 +3,9 @@ use std::io;
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::thread;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -15,7 +15,7 @@ use wirefin_analyzer::{
     write_pcapng,
 };
 use wirefin_capture::check_capture_permission;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, PacketSource};
 use wirefin_core::Severity;
 use wirefin_mcp::{
@@ -661,9 +661,9 @@ fn run_gen_fixture(output: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_interfaces() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     let ifaces = wirefin_capture::list_live_interfaces()?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     let ifaces = wirefin_capture::default_interfaces();
 
     for iface in ifaces {
@@ -679,14 +679,12 @@ fn run_capture(
     filter: &str,
     out: Option<&PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (iface, duration_secs, filter, out);
-        return Err(
-            "native live capture is currently implemented on macOS and Linux (libpcap) only".into(),
-        );
+        return Err("native live capture is not supported on this platform".into());
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         let cfg = CaptureConfig {
             iface: iface.to_string(),

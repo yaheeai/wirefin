@@ -93,8 +93,12 @@ pub fn check_capture_permission() -> PermissionState {
     }
     #[cfg(target_os = "windows")]
     {
-        PermissionState::NeedsNpcap {
-            install_hint: "Install Npcap (enable non-admin capture mode) to start live capture. Offline .pcapng inspection works without Npcap.".to_string(),
+        if crate::windows::is_npcap_available() {
+            PermissionState::Ready
+        } else {
+            PermissionState::NeedsNpcap {
+                install_hint: "未检测到 Npcap 驱动：请安装 Npcap（建议取消勾选「仅管理员」以允许普通用户实时抓包）；离线 .pcapng 分析不受影响".to_string(),
+            }
         }
     }
     #[cfg(target_os = "linux")]

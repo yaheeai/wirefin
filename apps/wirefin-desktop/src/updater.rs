@@ -416,6 +416,16 @@ fn strip_file_url(url: &str) -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn suppress_windows_console(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn suppress_windows_console(_cmd: &mut Command) {}
+
 pub fn check_for_update_blocking(
     current_version: &str,
     feed_url: &str,
@@ -434,7 +444,9 @@ pub fn check_for_update_blocking(
         })?
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let user_agent = format!("User-Agent: Wirefin/{}", normalize_version(current_version));
-        let output = Command::new("curl")
+        let mut cmd = Command::new("curl");
+        suppress_windows_console(&mut cmd);
+        let output = cmd
             .args([
                 "-fsSL",
                 "--connect-timeout",
@@ -500,7 +512,9 @@ fn sanitize_asset_filename(release: &UpdateReleaseInfo) -> String {
 }
 
 fn probe_content_length(url: &str) -> Option<u64> {
-    let output = Command::new("curl")
+    let mut cmd = Command::new("curl");
+    suppress_windows_console(&mut cmd);
+    let output = cmd
         .args(["-fsIL", "--connect-timeout", "10", "--max-time", "15", url])
         .output()
         .ok()?;
@@ -651,7 +665,9 @@ pub fn download_update_blocking(
         },
     );
 
-    let mut child = Command::new("curl")
+    let mut cmd = Command::new("curl");
+    suppress_windows_console(&mut cmd);
+    let mut child = cmd
         .args([
             "-fL",
             "--silent",

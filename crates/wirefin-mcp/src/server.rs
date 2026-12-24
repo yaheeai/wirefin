@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, LibpcapSource, PacketSource, list_live_interfaces};
 use wirefin_capture::{PermissionState, check_capture_permission, default_interfaces};
 use wirefin_core::{
@@ -1430,9 +1430,9 @@ impl McpServer {
         };
         let hint = perm.hint().map(str::to_string);
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         let interfaces = list_live_interfaces().unwrap_or_else(|_| default_interfaces());
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         let interfaces = default_interfaces();
 
         let iface_json: Vec<Value> = interfaces
@@ -1514,16 +1514,13 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (&iface, duration_sec, &bpf_filter, max_packets, &save_path);
-            return Err(
-                "Headless live capture is currently supported on macOS and Linux (libpcap) only."
-                    .to_string(),
-            );
+            return Err("Headless live capture is not supported on this platform.".to_string());
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             let mut source = LibpcapSource::new(CaptureConfig {
                 iface: iface.clone(),
@@ -1613,7 +1610,7 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = (
                 &iface,
@@ -1622,13 +1619,10 @@ impl McpServer {
                 max_duration_sec,
                 &save_path,
             );
-            return Err(
-                "Headless live capture is currently supported on macOS and Linux (libpcap) only."
-                    .to_string(),
-            );
+            return Err("Headless live capture is not supported on this platform.".to_string());
         }
 
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             let stop = Arc::new(AtomicBool::new(false));
             let packets = Arc::new(Mutex::new(Vec::<RawPacket>::new()));

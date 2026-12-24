@@ -34,7 +34,7 @@ use wirefin_ai::{
     run_http_request_stream, save_settings, strip_wirefin_tool_calls, sync_installed_cli_agents,
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use wirefin_capture::{CaptureConfig, DEFAULT_MAX_BATCH_SIZE, PacketSource};
 use wirefin_capture::{
     InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
@@ -3205,7 +3205,7 @@ impl WirefinApp {
                 return;
             }
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
             if let Ok(mut buf) = self.capture_packets.lock() {
                 buf.clear();
@@ -3252,20 +3252,18 @@ impl WirefinApp {
             self.toggled_layers.clear();
             self.filter.clear_all();
             self.selection = SelectionState::new();
+            let iface_disp = self.selected_iface_display();
             self.source_label = crate::tr_fmt!(
                 "实时抓包 · {} (等待报文…)",
                 "Live capture · {} (waiting…)",
-                self.selected_iface
+                iface_disp
             );
             self.capture_thread = Some(handle);
             self.capture_running = true;
             self.last_capture_flush = Instant::now();
             self.last_captured_len = 0;
-            self.update_status = crate::tr_fmt!(
-                "正在 {} 上实时抓包…",
-                "Capturing live on {}…",
-                self.selected_iface
-            );
+            self.update_status =
+                crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", iface_disp);
             // Periodic 400ms UI flush task (replaces 120fps animation-frame busy spin)
             cx.spawn(async move |this, cx| {
                 loop {
@@ -3291,7 +3289,7 @@ impl WirefinApp {
             })
             .detach();
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             self.update_status = crate::i18n::tr("当前平台暂未接入实时抓包后端").to_string();
         }
@@ -3335,10 +3333,11 @@ impl WirefinApp {
         self.invalidate_deep_flow_cache();
         self.refresh_expert_counts();
         self.last_captured_len = pkt_count;
+        let iface_disp = self.selected_iface_display();
         self.source_label = crate::tr_fmt!(
             "实时抓包 · {} ({pkt_count} pkts)",
             "Live capture · {} ({pkt_count} pkts)",
-            self.selected_iface
+            iface_disp
         );
         self.sync_live_mcp_snapshot();
         if let Some(fid) = prev_flow
@@ -3366,27 +3365,40 @@ impl WirefinApp {
         true
     }
 
+    fn selected_iface_display(&self) -> String {
+        if self.selected_iface.starts_with("\\Device\\")
+            && let Some(iface) = self
+                .capture_ifaces
+                .iter()
+                .find(|i| i.name == self.selected_iface)
+        {
+            let label = iface.label.trim();
+            if !label.is_empty() {
+                let mut chars = label.chars();
+                let short: String = chars.by_ref().take(28).collect();
+                return if chars.next().is_some() {
+                    format!("{short}…")
+                } else {
+                    short
+                };
+            }
+        }
+        self.selected_iface.clone()
+    }
+
     fn capture_status_text(&self) -> String {
         let prefix = self.t("status.capture_prefix");
+        let iface_disp = self.selected_iface_display();
         if self.capture_running {
             let count = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
             format!(
-                "{prefix}{} {} ({count} pkts)",
-                self.selected_iface,
+                "{prefix}{iface_disp} {} ({count} pkts)",
                 self.t("status.capture_running")
             )
         } else if self.capture_perm.is_ready() {
-            format!(
-                "{prefix}{} {}",
-                self.selected_iface,
-                self.t("status.capture_ready")
-            )
+            format!("{prefix}{iface_disp} {}", self.t("status.capture_ready"))
         } else {
-            format!(
-                "{prefix}{} {}",
-                self.selected_iface,
-                self.t("status.capture_perm")
-            )
+            format!("{prefix}{iface_disp} {}", self.t("status.capture_perm"))
         }
     }
 
@@ -16627,8 +16639,10 @@ impl WirefinApp {
                     )
                     .child(
                         h_flex()
+                            .w_full()
                             .px_4()
                             .py_2()
+                            .gap(tokens::SPACE_3)
                             .justify_between()
                             .items_center()
                             .border_b_1()
@@ -16636,32 +16650,53 @@ impl WirefinApp {
                             .bg(card_bg)
                             .child(
                                 h_flex()
+                                    .flex_1()
+                                    .min_w_0()
                                     .gap_2()
-                                    .items_center()
-                                    .child(status_dot(if self.capture_perm.is_ready() {
-                                        ok
-                                    } else {
-                                        pal.amber
-                                    }))
-                                    .child(div().text_size(tokens::FONT_COMPACT).text_color(muted).child(
-                                        if self.capture_perm.is_ready() {
-                                            crate::i18n::tr("抓包权限已就绪，点击下方网卡立即开始抓包").to_string()
-                                        } else if self.update_status.contains("ChmodBPF")
-                                            || self.update_status.contains(crate::i18n::tr("授权"))
-                                            || self.update_status.contains("BPF")
-                                        {
-                                            self.update_status.clone()
-                                        } else {
-                                            self.capture_perm
-                                                .hint()
-                                                .unwrap_or(crate::i18n::tr("未检测到 BPF 抓包权限，请先授权后再抓包"))
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .mt(px(5.))
+                                            .flex_shrink_0()
+                                            .child(status_dot(if self.capture_perm.is_ready() {
+                                                ok
+                                            } else {
+                                                pal.amber
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(muted)
+                                            .child(if self.capture_perm.is_ready() {
+                                                crate::i18n::tr(
+                                                    "抓包权限已就绪，点击下方网卡立即开始抓包",
+                                                )
                                                 .to_string()
-                                        },
-                                    )),
+                                            } else if self.update_status.contains("ChmodBPF")
+                                                || self
+                                                    .update_status
+                                                    .contains(crate::i18n::tr("授权"))
+                                                || self.update_status.contains("BPF")
+                                            {
+                                                self.update_status.clone()
+                                            } else {
+                                                self.capture_perm
+                                                    .hint()
+                                                    .unwrap_or(crate::i18n::tr(
+                                                        "未检测到 BPF 抓包权限，请先授权后再抓包",
+                                                    ))
+                                                    .to_string()
+                                            }),
+                                    ),
                             )
                             .child(
                                 h_flex()
+                                    .flex_shrink_0()
                                     .gap_1()
+                                    .items_center()
                                     .when(cfg!(target_os = "macos") && !self.capture_perm.is_ready(), |this| {
                                         this.child(
                                             Button::new("iface-grant-bpf")
@@ -16686,6 +16721,17 @@ impl WirefinApp {
                                                         }
                                                     }
                                                     cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .when(cfg!(target_os = "windows") && !self.capture_perm.is_ready(), |this| {
+                                        this.child(
+                                            Button::new("iface-download-npcap")
+                                                .primary()
+                                                .small()
+                                                .label(crate::i18n::tr("下载 Npcap"))
+                                                .on_click(cx.listener(|_this, _, _window, cx| {
+                                                    cx.open_url("https://npcap.com/#download");
                                                 })),
                                         )
                                     })
@@ -19508,7 +19554,7 @@ impl WirefinApp {
                                             .child(SharedString::from(format!(
                                                 "{}{})",
                                                 self.t("welcome.start_capture_prefix"),
-                                                self.selected_iface
+                                                self.selected_iface_display()
                                             ))),
                                     )
                                     .child(
@@ -19841,6 +19887,7 @@ fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
         return en0.name.clone();
     }
     if let Some(eth) = ifaces.iter().find(|i| {
+        let lower_label = i.label.to_ascii_lowercase();
         !i.is_loopback
             && !i.name.starts_with("utun")
             && !i.name.starts_with("awdl")
@@ -19848,6 +19895,8 @@ fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
             && !i.name.starts_with("bridge")
             && !i.name.starts_with("ap")
             && !i.name.starts_with("anpi")
+            && !lower_label.contains("miniport")
+            && !lower_label.contains("bluetooth")
     }) {
         return eth.name.clone();
     }
@@ -19858,7 +19907,7 @@ fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
 }
 
 fn load_capture_interfaces() -> Vec<InterfaceInfo> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
         if let Ok(ifaces) = wirefin_capture::list_live_interfaces()
             && !ifaces.is_empty()
@@ -19952,7 +20001,13 @@ fn fetch_provider_models_live(prov: &ProviderConfig) -> Result<Vec<String>, Stri
     }
     let timeout = prov.effective_timeout_secs().min(30).to_string();
 
-    let mut child = Command::new("curl")
+    let mut curl_cmd = Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        curl_cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = curl_cmd
         .args(["-sS", "--max-time", &timeout, "-K", "-", &url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
