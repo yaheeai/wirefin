@@ -92,7 +92,7 @@
   "settings.tab.shortcuts": "快捷键",
   "settings.tab.language": "语言",
   "settings.tab.export": "导出路径",
-  "settings.tab.update": "更新",
+  "settings.tab.update": "关于",
 
   "view.theme.heading": "外观主题",
   "view.theme.desc": "选择固定深浅色，或自动跟随桌面系统外观切换。",
@@ -139,7 +139,7 @@
   "update.modal.bg_hint": "关闭窗口后仍可在后台继续下载",
   "update.settings.feed_label": "更新源地址（JSON Manifest 或 GitHub/Gitea Releases API）",
   "update.settings.feed_placeholder": "https://api.github.com/repos/yaheeai/wirefin/releases/latest",
-  "update.settings.check_now": "检查更新",
+  "update.settings.check_now": "立即检查",
   "update.settings.open_dialog": "打开更新弹窗",
 
   "decrypt.modal.title": "解密密钥配置",

@@ -68,13 +68,15 @@ impl Default for DecryptionSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemePreference,
     pub language: LanguagePreference,
     #[serde(default)]
     pub update_feed_url: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub decryption: DecryptionSettings,
     #[serde(default)]
@@ -83,6 +85,21 @@ pub struct AppSettings {
     pub ai_floating: bool,
     #[serde(default)]
     pub ai_float_rect: FloatingRect,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreference::default(),
+            language: LanguagePreference::default(),
+            update_feed_url: String::new(),
+            auto_check_updates: true,
+            decryption: DecryptionSettings::default(),
+            workspace_layout: None,
+            ai_floating: false,
+            ai_float_rect: FloatingRect::default(),
+        }
+    }
 }
 
 impl AppSettings {
@@ -158,6 +175,7 @@ mod tests {
             theme: ThemePreference::Light,
             language: LanguagePreference::EnUs,
             update_feed_url: "https://example.com/wirefin/latest.json".to_string(),
+            auto_check_updates: false,
             decryption: DecryptionSettings {
                 tls_keylog_path: "/tmp/tls.log".to_string(),
                 tlcp_share_tls_keylog: false,
@@ -192,6 +210,7 @@ mod tests {
         assert_eq!(parsed.theme, ThemePreference::Dark);
         assert_eq!(parsed.language, LanguagePreference::ZhCn);
         assert!(parsed.update_feed_url.is_empty());
+        assert!(parsed.auto_check_updates);
         assert!(parsed.decryption.tlcp_share_tls_keylog);
         assert!(parsed.decryption.tlcp_sm2_keys.is_empty());
     }

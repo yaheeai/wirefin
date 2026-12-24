@@ -92,7 +92,7 @@
   "settings.tab.shortcuts": "Shortcuts",
   "settings.tab.language": "Language",
   "settings.tab.export": "Export Path",
-  "settings.tab.update": "Updates",
+  "settings.tab.update": "About",
 
   "view.theme.heading": "Appearance",
   "view.theme.desc": "Choose a fixed theme or automatically follow your desktop dark/light mode.",
@@ -139,7 +139,7 @@
   "update.modal.bg_hint": "Download continues in the background if closed",
   "update.settings.feed_label": "Update Feed URL (JSON Manifest or GitHub/Gitea Releases API)",
   "update.settings.feed_placeholder": "https://api.github.com/repos/yaheeai/wirefin/releases/latest",
-  "update.settings.check_now": "Check for Updates",
+  "update.settings.check_now": "Check Now",
   "update.settings.open_dialog": "Open Update Dialog",
 
   "decrypt.modal.title": "Decryption Keys",

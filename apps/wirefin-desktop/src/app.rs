@@ -59,7 +59,7 @@ use crate::app_menus::{
     OpenTcpTrend, OpenTlsKeylog, ROOT_CONTEXT, ResetLayout, ToggleAi, ToggleAiFloating,
     ToggleAllStages, ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
-use crate::brand::{brand_icon, brand_lockup, brand_wordmark};
+use crate::brand::{brand_icon, brand_lockup};
 use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
 use crate::expert_info::{
     ExpertSeverity, LatencyLevel, classify_latency, collect_expert_info, diagnose_packet,
@@ -110,6 +110,27 @@ use crate::view_model::{
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_GIT_SHA: &str = env!("WIREFIN_GIT_SHA");
+const BUILD_DATE: &str = env!("WIREFIN_BUILD_DATE");
+const BUILD_RUSTC_VERSION: &str = env!("WIREFIN_RUSTC_VERSION");
+const GITHUB_REPO_URL: &str = "https://github.com/yaheeai/wirefin";
+const GITHUB_RELEASES_URL: &str = "https://github.com/yaheeai/wirefin/releases";
+const GITHUB_ISSUES_URL: &str = "https://github.com/yaheeai/wirefin/issues";
+const GITHUB_LICENSE_URL: &str = "https://github.com/yaheeai/wirefin/blob/main/LICENSE";
+
+fn platform_display_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{os} · {arch}")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum AiChatRole {
@@ -960,6 +981,9 @@ impl WirefinApp {
 
                 let check_target = this
                     .update(cx, |app, _cx| {
+                        if !app.app_settings.auto_check_updates {
+                            return None;
+                        }
                         let busy_or_ready = matches!(
                             app.update_phase,
                             UpdatePhase::Checking
@@ -2081,6 +2105,27 @@ impl WirefinApp {
                 );
             }
         }
+        cx.notify();
+    }
+
+    fn reset_update_feed_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app_settings.update_feed_url.clear();
+        self.update_feed_input.update(cx, |inp, cx| {
+            inp.set_value(String::new(), window, cx);
+        });
+        let _ = self.app_settings.save();
+        self.update_status = crate::i18n::tr("已恢复默认 GitHub Releases 更新源").to_string();
+        cx.notify();
+    }
+
+    fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.auto_check_updates = !self.app_settings.auto_check_updates;
+        let _ = self.app_settings.save();
+        self.update_status = if self.app_settings.auto_check_updates {
+            crate::i18n::tr("已开启自动检查更新").to_string()
+        } else {
+            crate::i18n::tr("已关闭自动检查更新").to_string()
+        };
         cx.notify();
     }
 
@@ -4446,6 +4491,15 @@ impl WirefinApp {
                             pal,
                         )
                         .on_click(cx.listener(|this, _, _window, cx| this.toggle_ai(cx))),
+                    )
+                    .child(
+                        toolbar_icon_btn("tb-github-link", IconName::Github, false, pal)
+                            .tooltip(|window, cx| {
+                                Tooltip::new(crate::i18n::tr("GitHub 开源仓库")).build(window, cx)
+                            })
+                            .on_click(cx.listener(|_this, _, _window, cx| {
+                                cx.open_url(GITHUB_REPO_URL);
+                            })),
                     )
                     .child(
                         toolbar_icon_btn(
@@ -16163,11 +16217,9 @@ impl WirefinApp {
                         "已是最新版本 v{checked_version}",
                         "Up to date (v{checked_version})"
                     ),
-                    UpdatePhase::Available(rel) => crate::tr_fmt!(
-                        "发现新版本 v{}，可点击标题栏「更新」或打开弹窗下载",
-                        "Update v{} available — click Update in the toolbar or open dialog",
-                        rel.version
-                    ),
+                    UpdatePhase::Available(rel) => {
+                        crate::tr_fmt!("Wirefin v{} 可更新", "Wirefin v{} available", rel.version)
+                    }
                     UpdatePhase::Downloading {
                         release,
                         downloaded_bytes,
@@ -16205,65 +16257,226 @@ impl WirefinApp {
                 let has_actionable = self.update_phase.has_actionable_update();
                 let is_downloaded = matches!(self.update_phase, UpdatePhase::Downloaded { .. });
                 let is_busy = self.update_phase.is_busy();
+                let auto_check_on = self.app_settings.auto_check_updates;
+                let has_custom_feed = !self.app_settings.update_feed_url.trim().is_empty();
+                let platform_text = platform_display_label();
+                let build_text = format!("{BUILD_GIT_SHA} · {BUILD_DATE}");
+                let diag_copy_text = format!(
+                    "Wirefin v{APP_VERSION}\nPlatform: {platform_text}\nBuild: {build_text}\nRuntime: {BUILD_RUSTC_VERSION}\nRepository: {GITHUB_REPO_URL}"
+                );
+
+                let info_cell = |icon: IconName, label: &'static str, value: String| {
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .p(tokens::SPACE_3)
+                        .gap(tokens::SPACE_1)
+                        .rounded(tokens::RADIUS_MD)
+                        .bg(pal.shell)
+                        .border_1()
+                        .border_color(pal.border)
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .text_color(muted)
+                                .child(wf_icon(icon, tokens::ICON_XS))
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(muted)
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_BODY)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.fg)
+                                .truncate()
+                                .child(SharedString::from(value)),
+                        )
+                };
+
+                let link_card = |id: &'static str,
+                                 icon: IconName,
+                                 icon_fg: Hsla,
+                                 icon_bg: Hsla,
+                                 title: &'static str,
+                                 subtitle: &'static str,
+                                 url: &'static str,
+                                 cx: &mut Context<Self>| {
+                    h_flex()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .p(tokens::SPACE_3)
+                        .gap(tokens::SPACE_2)
+                        .items_center()
+                        .justify_between()
+                        .rounded(tokens::RADIUS_MD)
+                        .bg(pal.shell)
+                        .border_1()
+                        .border_color(pal.border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
+                        .on_click(cx.listener(move |_this, _, _window, cx| {
+                            cx.open_url(url);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(30.))
+                                        .h(px(30.))
+                                        .flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(tokens::RADIUS_MD)
+                                        .bg(icon_bg)
+                                        .text_color(icon_fg)
+                                        .child(wf_icon(icon, tokens::ICON_MD)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(tokens::SPACE_0_5)
+                                        .child(
+                                            div()
+                                                .text_size(tokens::FONT_BODY)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.fg)
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(tokens::FONT_CAPTION)
+                                                .text_color(muted)
+                                                .truncate()
+                                                .child(subtitle),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(pal.faint)
+                                .child(wf_icon(IconName::ExternalLink, tokens::ICON_XS)),
+                        )
+                };
 
                 content = content
                     .child(
                         div()
-                            .text_size(tokens::FONT_SUBHEAD)
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(tokens::FONT_TITLE)
+                            .font_weight(FontWeight::BOLD)
                             .text_color(pal.fg)
-                            .child(crate::i18n::tr("更新")),
+                            .child(crate::i18n::tr("关于")),
+                    )
+                    // 1. Hero Brand Card + Copy Environment Info
+                    .child(
+                        h_flex()
+                            .p(tokens::SPACE_4)
+                            .gap(tokens::SPACE_3)
+                            .justify_between()
+                            .items_center()
+                            .rounded(tokens::RADIUS_LG)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(tokens::SPACE_1_5)
+                                    .child(brand_lockup(
+                                        px(28.),
+                                        px(20.),
+                                        tokens::SPACE_2,
+                                        dark,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(muted)
+                                            .child(crate::i18n::tr(
+                                                "会话链优先的网络抓包、全协议深度拆包与 AI/MCP 排障工作台。",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                Button::new("about-copy-env-btn")
+                                    .outline()
+                                    .small()
+                                    .label(crate::i18n::tr("复制"))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        copy_text_to_clipboard(&diag_copy_text, cx);
+                                        this.update_status =
+                                            crate::i18n::tr("已复制版本与环境信息").to_string();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // 2. Version Info 2x2 Grid
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(crate::i18n::tr("版本信息")),
                     )
                     .child(
                         v_flex()
-                            .p(tokens::SPACE_4)
-                            .gap(tokens::SPACE_3)
+                            .p(tokens::SPACE_3)
+                            .gap(tokens::SPACE_2)
                             .rounded(tokens::RADIUS_LG)
                             .border_1()
                             .border_color(border)
                             .bg(card_bg)
                             .child(
                                 h_flex()
-                                    .gap(tokens::SPACE_3)
-                                    .items_center()
-                                    .child(brand_icon(px(44.)))
-                                    .child(
-                                        v_flex()
-                                            .gap(tokens::SPACE_1)
-                                            .child(
-                                                h_flex()
-                                                    .gap(tokens::SPACE_2)
-                                                    .items_center()
-                                                    .child(brand_wordmark(
-                                                        px(20.),
-                                                        cx.theme().mode.is_dark(),
-                                                    ))
-                                                    .child(pill_badge(
-                                                        format!("v{APP_VERSION}"),
-                                                        pal.primary,
-                                                        pal.primary_bg,
-                                                        pal.primary_bd,
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(tokens::FONT_COMPACT)
-                                                    .text_color(muted)
-                                                    .child(crate::i18n::tr(
-                                                        "会话链优先的网络抓包与排障工具（Apache-2.0）",
-                                                    )),
-                                            ),
-                                    ),
+                                    .gap(tokens::SPACE_2)
+                                    .child(info_cell(
+                                        IconName::Info,
+                                        crate::i18n::tr("版本"),
+                                        format!("v{APP_VERSION}"),
+                                    ))
+                                    .child(info_cell(
+                                        IconName::Monitor,
+                                        crate::i18n::tr("运行平台"),
+                                        platform_text,
+                                    )),
                             )
                             .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .text_color(muted)
-                                    .child(crate::i18n::tr(
-                                        "引擎：9 大 L7 协议 · TLS/TLCP 解密 · 双模式 MCP (16 工具)",
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .child(info_cell(
+                                        IconName::Wrench,
+                                        crate::i18n::tr("构建"),
+                                        build_text,
+                                    ))
+                                    .child(info_cell(
+                                        IconName::Terminal,
+                                        crate::i18n::tr("运行时"),
+                                        BUILD_RUSTC_VERSION.to_string(),
                                     )),
                             ),
+                    )
+                    // 3. Updates Section Card (Feed + Auto-Check + Check Now)
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(crate::i18n::tr("更新")),
                     )
                     .child(
                         v_flex()
@@ -16275,13 +16488,21 @@ impl WirefinApp {
                             .bg(card_bg)
                             .child(
                                 v_flex()
-                                    .gap(tokens::SPACE_1)
+                                    .gap(tokens::SPACE_1_5)
                                     .child(
                                         div()
-                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_size(tokens::FONT_BODY)
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
-                                            .child(self.t("update.settings.feed_label")),
+                                            .child(crate::i18n::tr("更新源")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(muted)
+                                            .child(crate::i18n::tr(
+                                                "默认使用官方 GitHub Releases，留空即恢复默认；也可填写自建镜像 JSON 地址。",
+                                            )),
                                     )
                                     .child(
                                         h_flex()
@@ -16293,6 +16514,21 @@ impl WirefinApp {
                                                     .min_w_0()
                                                     .child(wf_input(&self.update_feed_input)),
                                             )
+                                            .when(has_custom_feed, |el| {
+                                                el.child(
+                                                    Button::new("update-feed-reset-btn")
+                                                        .ghost()
+                                                        .small()
+                                                        .label(crate::i18n::tr("恢复默认"))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.reset_update_feed_url(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .child(
                                                 Button::new("update-feed-save-btn")
                                                     .outline()
@@ -16322,7 +16558,63 @@ impl WirefinApp {
                                                     .text_size(tokens::FONT_BODY)
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(pal.fg)
-                                                    .child(self.t("update.modal.title")),
+                                                    .child(crate::i18n::tr("自动检查")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .text_color(muted)
+                                                    .child(crate::i18n::tr(
+                                                        "默认开启。启动 2 秒后检查更新，之后每 4 小时静默检查一次。",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("update-auto-check-switch")
+                                            .w(px(36.))
+                                            .h(px(20.))
+                                            .p(px(2.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .bg(if auto_check_on {
+                                                pal.green
+                                            } else {
+                                                pal.border_strong
+                                            })
+                                            .when(auto_check_on, |el| el.justify_end())
+                                            .when(!auto_check_on, |el| el.justify_start())
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.toggle_auto_check_updates(cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(16.))
+                                                    .h(px(16.))
+                                                    .rounded_full()
+                                                    .bg(pal.primary_fg),
+                                            ),
+                                    ),
+                            )
+                            .child(div().h(px(1.)).w_full().bg(pal.border))
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap(tokens::SPACE_3)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(tokens::SPACE_0_5)
+                                            .child(
+                                                div()
+                                                    .text_size(tokens::FONT_BODY)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.fg)
+                                                    .child(crate::i18n::tr("检查更新")),
                                             )
                                             .child(
                                                 div()
@@ -16354,9 +16646,7 @@ impl WirefinApp {
                                                     Button::new("update-open-dialog-btn")
                                                         .primary()
                                                         .small()
-                                                        .label(
-                                                            self.t("update.settings.open_dialog"),
-                                                        )
+                                                        .label(self.t("update.btn_available"))
                                                         .on_click(cx.listener(
                                                             |this, _, _window, cx| {
                                                                 this.settings_open = false;
@@ -16384,6 +16674,71 @@ impl WirefinApp {
                                                 )
                                             }),
                                     ),
+                            ),
+                    )
+                    // 4. Open Source & Community Links (2x2 Grid)
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_COMPACT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(muted)
+                            .child(crate::i18n::tr("开源与社区")),
+                    )
+                    .child(
+                        v_flex()
+                            .p(tokens::SPACE_3)
+                            .gap(tokens::SPACE_2)
+                            .rounded(tokens::RADIUS_LG)
+                            .border_1()
+                            .border_color(border)
+                            .bg(card_bg)
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .child(link_card(
+                                        "about-link-github",
+                                        IconName::Github,
+                                        pal.fg,
+                                        pal.surface_hover,
+                                        crate::i18n::tr("GitHub 仓库"),
+                                        crate::i18n::tr("查看源码、文档或点亮 Star"),
+                                        GITHUB_REPO_URL,
+                                        cx,
+                                    ))
+                                    .child(link_card(
+                                        "about-link-releases",
+                                        IconName::Tag,
+                                        pal.primary,
+                                        pal.primary_bg,
+                                        crate::i18n::tr("版本发布"),
+                                        crate::i18n::tr("下载各平台安装包与查看变更日志"),
+                                        GITHUB_RELEASES_URL,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(tokens::SPACE_2)
+                                    .child(link_card(
+                                        "about-link-issues",
+                                        IconName::Bug,
+                                        pal.red,
+                                        pal.red_bg,
+                                        crate::i18n::tr("问题反馈"),
+                                        crate::i18n::tr("提交 Bug、新协议请求或改进建议"),
+                                        GITHUB_ISSUES_URL,
+                                        cx,
+                                    ))
+                                    .child(link_card(
+                                        "about-link-license",
+                                        IconName::Scale,
+                                        pal.green,
+                                        pal.green_bg,
+                                        crate::i18n::tr("开源协议"),
+                                        crate::i18n::tr("Apache-2.0 · 四川言合科技有限公司"),
+                                        GITHUB_LICENSE_URL,
+                                        cx,
+                                    )),
                             ),
                     );
             }
@@ -16478,43 +16833,83 @@ impl WirefinApp {
                                         self.settings_tab == "mcp",
                                         cx,
                                     ))
-                                    .child(
-                                        div().h(px(1.)).w_full().my(tokens::SPACE_2).bg(pal.border),
-                                    )
-                                    .child(nav_item(
-                                        "update",
-                                        IconName::RefreshCw,
-                                        self.t("settings.tab.update"),
-                                        self.settings_tab == "update",
-                                        cx,
-                                    ))
                                     .child(div().flex_1())
                                     .child(
+                                        div()
+                                            .h(px(1.))
+                                            .w_full()
+                                            .my(tokens::SPACE_1_5)
+                                            .bg(pal.border),
+                                    )
+                                    .child({
+                                        let about_active = self.settings_tab == "update";
+                                        let has_new = self.update_phase.has_actionable_update();
                                         h_flex()
+                                            .id("settings-nav-update")
+                                            .h(tokens::CONTROL_H_MD)
                                             .px(tokens::SPACE_2)
-                                            .pt(tokens::SPACE_2)
-                                            .border_t_1()
-                                            .border_color(pal.border)
-                                            .gap(tokens::SPACE_1_5)
+                                            .gap(tokens::SPACE_2)
                                             .items_center()
-                                            .child(brand_icon(px(16.)))
+                                            .justify_between()
+                                            .rounded(tokens::RADIUS_MD)
+                                            .cursor_pointer()
+                                            .bg(if about_active {
+                                                pal.primary_bg
+                                            } else {
+                                                pal.transparent
+                                            })
+                                            .hover(|s| {
+                                                if about_active {
+                                                    s
+                                                } else {
+                                                    s.bg(pal.surface_hover)
+                                                }
+                                            })
+                                            .on_click(cx.listener(|this, _, _window, cx| {
+                                                this.settings_tab = "update";
+                                                cx.notify();
+                                            }))
                                             .child(
-                                                div()
-                                                    .text_size(tokens::FONT_CAPTION)
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(pal.muted)
-                                                    .child("Wirefin"),
+                                                h_flex()
+                                                    .gap(tokens::SPACE_2)
+                                                    .items_center()
+                                                    .child(brand_icon(px(18.)))
+                                                    .child(
+                                                        div()
+                                                            .text_size(tokens::FONT_BODY)
+                                                            .font_weight(if about_active {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(if about_active {
+                                                                pal.primary
+                                                            } else {
+                                                                pal.fg
+                                                            })
+                                                            .child(self.t("settings.tab.update")),
+                                                    ),
                                             )
-                                            .child(
-                                                div()
-                                                    .font_family(mono)
-                                                    .text_size(tokens::FONT_MICRO)
-                                                    .text_color(pal.faint)
-                                                    .child(SharedString::from(format!(
-                                                        "v{APP_VERSION}"
-                                                    ))),
-                                            ),
-                                    ),
+                                            .when(has_new, |el| {
+                                                el.child(pill_badge(
+                                                    crate::i18n::tr("新版本"),
+                                                    pal.green,
+                                                    pal.green_bg,
+                                                    pal.green_bd,
+                                                ))
+                                            })
+                                            .when(!has_new, |el| {
+                                                el.child(
+                                                    div()
+                                                        .font_family(mono)
+                                                        .text_size(tokens::FONT_MICRO)
+                                                        .text_color(pal.faint)
+                                                        .child(SharedString::from(format!(
+                                                            "v{APP_VERSION}"
+                                                        ))),
+                                                )
+                                            })
+                                    }),
                             )
                             .child(content),
                     ),
