@@ -1066,7 +1066,7 @@ impl WirefinApp {
         });
         let ai_prompt_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(4, 8)
+                .auto_grow(2, 6)
                 .submit_on_enter(true)
                 .placeholder(i18n::t(initial_lang_for_ai, "ai.composer.placeholder"))
         });
@@ -13330,17 +13330,17 @@ impl WirefinApp {
                         ),
                 )
             })
-            // Single unified spacious multi-line Composer card (no box-inside-a-box border!)
+            // Compact unified multi-line Composer card (auto-grows 2..=6 lines)
             .child(
                 v_flex()
                     .px(tokens::SPACE_3)
-                    .pt(tokens::SPACE_2)
-                    .pb(tokens::SPACE_3)
+                    .pt(tokens::SPACE_1_5)
+                    .pb(tokens::SPACE_2)
                     .child(
                         v_flex()
                             .id("ai-composer-card")
-                            .p(tokens::SPACE_2)
-                            .gap(tokens::SPACE_2)
+                            .p(tokens::SPACE_1_5)
+                            .gap(tokens::SPACE_1)
                             .rounded(tokens::RADIUS_POPOVER)
                             .border_1()
                             .border_color(pal.border_strong)
@@ -13353,7 +13353,7 @@ impl WirefinApp {
                             .child(
                                 div()
                                     .w_full()
-                                    .min_h(px(88.))
+                                    .min_h(px(40.))
                                     .px(tokens::SPACE_0_5)
                                     .child(
                                         wf_textarea(&self.ai_prompt_input)
