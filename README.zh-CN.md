@@ -72,15 +72,15 @@
 
 前往 **[GitHub Releases](https://github.com/yaheeai/wirefin/releases)** 下载对应平台的安装包：
 
-- **macOS（Apple Silicon `aarch64-apple-darwin` 与 Intel `x86_64-apple-darwin`）**：解压 `wirefin-v*-<arch>-apple-darwin.tar.gz`，将 `Wirefin.app` 拖入 `/Applications`，并可按需将 `wirefin` CLI 放入 `/usr/local/bin`。
+- **macOS（Apple Silicon `arm64` 与 Intel `x86_64`）**：下载 `Wirefin-v*-macos-<arch>.dmg`，首次将 `Wirefin.app` 拖入 `/Applications` 即可（后续应用内更新点击「重启安装」会自动就地覆盖并重启，无需再次拖拽）；同时提供含独立 `wirefin` CLI 的便携 `.tar.gz`。
   > **macOS 首次启动提示（未公证开源版）**
   > 开源早期预编译包采用本地 ad-hoc 签名，尚未接入 Apple Notarization 公证。若系统提示「已损坏，无法打开」或无法验证开发者，在终端执行一次即可放行：
   > ```bash
   > xattr -cr /Applications/Wirefin.app
   > ```
   > 若需在 macOS 上免 `sudo` 实时抓包，按应用内引导配置 `ChmodBPF` 持久化权限即可。
-- **Windows（`x86_64-pc-windows-msvc`）**：解压 `wirefin-v*-x86_64-pc-windows-msvc.zip` 后运行 `wirefin-desktop.exe` 或 `wirefin.exe`。
-- **Linux（`x86_64-unknown-linux-gnu` 与 `aarch64-unknown-linux-gnu`）**：解压 `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz` 后运行 `./wirefin-desktop` 或 `./wirefin`。
+- **Windows（`x86_64`）**：运行 `Wirefin-v*-windows-x86_64-setup.exe` 一键安装（含开始菜单/桌面图标、自动将 `wirefin` CLI 写入 `PATH` 及 `.pcap`/`.pcapng` 关联），或解压绿色便携版 `wirefin-v*-x86_64-pc-windows-msvc.zip`。
+- **Linux（`amd64` 与 `arm64`）**：Debian / Ubuntu / 银河麒麟 / 统信 UOS 可直接安装 `wirefin-v*-linux-<arch>.deb`（`sudo apt install ./wirefin-*.deb`），其他发行版可使用便携版 `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz`。
 
 ### 方式二：从源码构建
 
@@ -228,4 +228,4 @@ fixtures/            内置确定性演示抓包样本（demo.pcapng）
 
 ## 开源许可
 
-本项目基于 **Apache License 2.0** 协议开源，详见 [LICENSE](LICENSE)。
+本项目基于 **Apache License 2.0** 协议开源，版权归属与品牌商标声明详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

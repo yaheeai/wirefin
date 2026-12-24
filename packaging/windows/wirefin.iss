@@ -1,0 +1,94 @@
+; Wirefin Windows Installer (Inno Setup 6)
+; Builds Wirefin-<tag>-windows-x86_64-setup.exe with desktop shortcut, CLI PATH,
+; .pcap/.pcapng file associations, and seamless in-app silent upgrade relaunch.
+
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
+#ifndef MyAppTag
+  #define MyAppTag "v0.1.0"
+#endif
+#ifndef MySourceDir
+  #define MySourceDir "..\..\target\x86_64-pc-windows-msvc\release"
+#endif
+#ifndef MyOutputDir
+  #define MyOutputDir "..\..\dist-installer"
+#endif
+
+[Setup]
+AppId={{8F6A9C2D-5E1B-4C7A-9B3E-2D4F6A8C1E05}
+AppName=Wirefin
+AppVersion={#MyAppVersion}
+AppVerName=Wirefin {#MyAppVersion}
+AppPublisher=Sichuan Yahee Technology Co., Ltd.
+AppPublisherURL=https://github.com/yaheeai/wirefin
+AppSupportURL=https://github.com/yaheeai/wirefin/issues
+AppUpdatesURL=https://github.com/yaheeai/wirefin/releases
+DefaultDirName={autopf}\Wirefin
+DefaultGroupName=Wirefin
+AllowNoIcons=yes
+LicenseFile=..\..\LICENSE
+OutputDir={#MyOutputDir}
+OutputBaseFilename=Wirefin-{#MyAppTag}-windows-x86_64-setup
+SetupIconFile=..\..\assets\brand\wirefin.ico
+UninstallDisplayIcon={app}\wirefin-desktop.exe
+Compression=lzma2/ultra64
+SolidCompression=yes
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+WizardStyle=modern
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ChangesEnvironment=yes
+ChangesAssociations=yes
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "addtopath"; Description: "Add wirefin CLI to PATH (recommended for terminal & MCP clients)"; GroupDescription: "System Integration"
+Name: "associatepcap"; Description: "Associate .pcap and .pcapng files with Wirefin"; GroupDescription: "System Integration"
+
+[Files]
+Source: "{#MySourceDir}\wirefin-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MySourceDir}\wirefin.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\Wirefin"; Filename: "{app}\wirefin-desktop.exe"
+Name: "{group}\{cm:UninstallProgram,Wirefin}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\Wirefin"; Filename: "{app}\wirefin-desktop.exe"; Tasks: desktopicon
+
+[Registry]
+; User PATH integration
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
+
+; .pcapng and .pcap file associations (HKCU works without admin privileges)
+Root: HKCU; Subkey: "Software\Classes\.pcapng"; ValueType: string; ValueName: ""; ValueData: "Wirefin.CaptureFile"; Flags: uninsdeletevalue; Tasks: associatepcap
+Root: HKCU; Subkey: "Software\Classes\.pcap"; ValueType: string; ValueName: ""; ValueData: "Wirefin.CaptureFile"; Flags: uninsdeletevalue; Tasks: associatepcap
+Root: HKCU; Subkey: "Software\Classes\Wirefin.CaptureFile"; ValueType: string; ValueName: ""; ValueData: "Wirefin Packet Capture"; Flags: uninsdeletekey; Tasks: associatepcap
+Root: HKCU; Subkey: "Software\Classes\Wirefin.CaptureFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\wirefin-desktop.exe,0"; Tasks: associatepcap
+Root: HKCU; Subkey: "Software\Classes\Wirefin.CaptureFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\wirefin-desktop.exe"" ""%1"""; Tasks: associatepcap
+
+[Run]
+; Interactive install: optional launch checkbox (checked by default)
+Filename: "{app}\wirefin-desktop.exe"; Description: "{cm:LaunchProgram,Wirefin}"; Flags: nowait postinstall skipifsilent
+; Silent in-app self-update (/SILENT): always relaunch updated Wirefin automatically
+Filename: "{app}\wirefin-desktop.exe"; Flags: nowait skipifnotsilent
+
+[Code]
+function NeedsAddPath(Param: string): boolean;
+var
+  OrigPath: string;
+begin
+  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OrigPath) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + UpperCase(Param) + ';', ';' + UpperCase(OrigPath) + ';') = 0;
+end;

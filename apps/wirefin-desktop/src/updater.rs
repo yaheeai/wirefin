@@ -779,27 +779,205 @@ pub fn download_update_blocking(
     Ok((final_path, verified))
 }
 
+/// If `exe` resides inside a macOS `.app` bundle (`.../Wirefin.app/Contents/MacOS/<bin>`),
+/// returns the path to the enclosing `.app` bundle directory.
+pub(crate) fn detect_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    let is_app = app_bundle
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if is_app {
+        Some(app_bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_inplace_update(package_path: &Path, exe: &Path, pid: u32) -> Result<(), String> {
+    let lower = package_path.to_string_lossy().to_ascii_lowercase();
+    let is_dmg = lower.ends_with(".dmg");
+    let is_tar_gz = lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
+
+    if let Some(app_bundle) = detect_macos_app_bundle(exe)
+        && (is_dmg || is_tar_gz)
+    {
+        let script = r#"
+PID="$1"
+PKG="$2"
+TARGET_APP="$3"
+MODE="$4"
+
+# Wait for the running app process to exit cleanly (up to 20s)
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+
+STAGE="$(mktemp -d /tmp/wirefin-update.XXXXXX)" || { open "$PKG"; exit 1; }
+MOUNT_DIR=""
+cleanup() {
+  if [ -n "$MOUNT_DIR" ]; then
+    hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+  fi
+  rm -rf "$STAGE" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+NEW_APP=""
+if [ "$MODE" = "dmg" ]; then
+  MOUNT_DIR="$STAGE/mnt"
+  mkdir -p "$MOUNT_DIR"
+  if hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$PKG" >/dev/null 2>&1; then
+    SRC_APP="$(find "$MOUNT_DIR" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+    if [ -n "$SRC_APP" ]; then
+      ditto "$SRC_APP" "$STAGE/Wirefin.app" && NEW_APP="$STAGE/Wirefin.app"
+    fi
+    hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+    MOUNT_DIR=""
+  fi
+else
+  if tar -xzf "$PKG" -C "$STAGE" >/dev/null 2>&1; then
+    NEW_APP="$(find "$STAGE" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+  fi
+fi
+
+if [ -z "$NEW_APP" ] || [ ! -d "$NEW_APP" ]; then
+  open "$PKG"
+  exit 1
+fi
+
+xattr -dr com.apple.quarantine "$NEW_APP" >/dev/null 2>&1 || true
+
+BACKUP="${TARGET_APP}.wirefin-backup"
+rm -rf "$BACKUP" >/dev/null 2>&1 || true
+
+if mv "$TARGET_APP" "$BACKUP" 2>/dev/null; then
+  if mv "$NEW_APP" "$TARGET_APP" 2>/dev/null; then
+    rm -rf "$BACKUP" >/dev/null 2>&1 || true
+    open "$TARGET_APP"
+    exit 0
+  else
+    mv "$BACKUP" "$TARGET_APP" 2>/dev/null || true
+  fi
+fi
+
+# Fallback (e.g. non-admin user updating root-owned /Applications/Wirefin.app)
+open "$PKG"
+exit 1
+"#;
+        Command::new("/bin/sh")
+            .args(["-c", script, "_"])
+            .arg(pid.to_string())
+            .arg(package_path)
+            .arg(&app_bundle)
+            .arg(if is_dmg { "dmg" } else { "tar" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to launch macOS in-place updater: {e}"))?;
+        return Ok(());
+    }
+
+    // Running as a standalone binary (not inside a .app bundle) with a .tar.gz archive:
+    if is_tar_gz {
+        let script = r#"
+PID="$1"
+PKG="$2"
+TARGET_EXE="$3"
+
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+
+STAGE="$(mktemp -d /tmp/wirefin-update.XXXXXX)" || exit 1
+trap 'rm -rf "$STAGE" >/dev/null 2>&1 || true' EXIT
+
+if tar -xzf "$PKG" -C "$STAGE" >/dev/null 2>&1; then
+  NEW_BIN="$(find "$STAGE" -maxdepth 4 -name 'wirefin-desktop' -type f | head -n 1)"
+  if [ -n "$NEW_BIN" ]; then
+    cp -f "$NEW_BIN" "$TARGET_EXE.new" && chmod +x "$TARGET_EXE.new" && mv -f "$TARGET_EXE.new" "$TARGET_EXE" && exec "$TARGET_EXE"
+  fi
+fi
+open "$PKG"
+"#;
+        Command::new("/bin/sh")
+            .args(["-c", script, "_"])
+            .arg(pid.to_string())
+            .arg(package_path)
+            .arg(exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to launch macOS archive updater: {e}"))?;
+        return Ok(());
+    }
+
+    if is_dmg || lower.ends_with(".pkg") || lower.ends_with(".zip") || lower.ends_with(".app") {
+        Command::new("open")
+            .arg(package_path)
+            .spawn()
+            .map_err(|e| format!("Failed to open update package: {e}"))?;
+        return Ok(());
+    }
+
+    // Direct standalone binary fallback
+    Command::new("/bin/sh")
+        .args([
+            "-c",
+            "sleep 0.6; mv -f \"$1\" \"$2\" && chmod +x \"$2\" && exec \"$2\"",
+            "_",
+        ])
+        .arg(package_path)
+        .arg(exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to schedule update replacement: {e}"))?;
+    Ok(())
+}
+
 pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
     let lower = package_path.to_string_lossy().to_ascii_lowercase();
 
     #[cfg(target_os = "macos")]
     {
-        if lower.ends_with(".dmg")
-            || lower.ends_with(".pkg")
-            || lower.ends_with(".zip")
-            || lower.ends_with(".app")
-        {
-            Command::new("open")
-                .arg(package_path)
-                .spawn()
-                .map_err(|e| format!("Failed to open update package: {e}"))?;
-            return Ok(());
-        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
+        return spawn_macos_inplace_update(package_path, &exe, std::process::id());
     }
 
     #[cfg(target_os = "windows")]
     {
-        if lower.ends_with(".msi") || lower.ends_with(".exe") || lower.ends_with(".zip") {
+        if lower.ends_with("-setup.exe") || lower.ends_with(".exe") {
+            Command::new(package_path)
+                .args([
+                    "/SILENT",
+                    "/SP-",
+                    "/CLOSEAPPLICATIONS",
+                    "/RESTARTAPPLICATIONS",
+                ])
+                .spawn()
+                .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
+            return Ok(());
+        }
+        if lower.ends_with(".msi") || lower.ends_with(".zip") {
             Command::new("cmd")
                 .args(["/C", "start", ""])
                 .arg(package_path)
@@ -825,7 +1003,7 @@ pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
@@ -1006,5 +1184,95 @@ mod tests {
                 Some("https://custom.example.org/latest.json")
             );
         }
+    }
+
+    #[test]
+    fn detects_macos_app_bundle_from_executable_path() {
+        assert_eq!(
+            detect_macos_app_bundle(Path::new(
+                "/Applications/Wirefin.app/Contents/MacOS/wirefin-desktop"
+            )),
+            Some(PathBuf::from("/Applications/Wirefin.app"))
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new(
+                "/Users/dev/wirefin/target/release/wirefin-desktop"
+            )),
+            None
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new(
+                "/Applications/NotBundle/Contents/MacOS/wirefin-desktop"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn github_release_picker_prefers_native_installers_over_archives() {
+        let json = r#"{
+            "tag_name": "v0.2.0",
+            "published_at": "2026-12-24T08:00:00Z",
+            "body": "Installer release",
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://example.com/SHA256SUMS.txt",
+                    "size": 512
+                },
+                {
+                    "name": "wirefin-v0.2.0-aarch64-apple-darwin.tar.gz",
+                    "browser_download_url": "https://example.com/wirefin-v0.2.0-aarch64-apple-darwin.tar.gz",
+                    "size": 14000000
+                },
+                {
+                    "name": "Wirefin-v0.2.0-macos-arm64.dmg",
+                    "browser_download_url": "https://example.com/Wirefin-v0.2.0-macos-arm64.dmg",
+                    "size": 14500000
+                },
+                {
+                    "name": "Wirefin-v0.2.0-macos-x86_64.dmg",
+                    "browser_download_url": "https://example.com/Wirefin-v0.2.0-macos-x86_64.dmg",
+                    "size": 15000000
+                },
+                {
+                    "name": "wirefin-v0.2.0-x86_64-pc-windows-msvc.zip",
+                    "browser_download_url": "https://example.com/wirefin-v0.2.0-x86_64-pc-windows-msvc.zip",
+                    "size": 13500000
+                },
+                {
+                    "name": "Wirefin-v0.2.0-windows-x86_64-setup.exe",
+                    "browser_download_url": "https://example.com/Wirefin-v0.2.0-windows-x86_64-setup.exe",
+                    "size": 13800000
+                },
+                {
+                    "name": "wirefin-v0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+                    "browser_download_url": "https://example.com/wirefin-v0.2.0-x86_64-unknown-linux-gnu.tar.gz",
+                    "size": 22000000
+                },
+                {
+                    "name": "wirefin-v0.2.0-linux-amd64.deb",
+                    "browser_download_url": "https://example.com/wirefin-v0.2.0-linux-amd64.deb",
+                    "size": 22100000
+                },
+                {
+                    "name": "wirefin-v0.2.0-linux-arm64.deb",
+                    "browser_download_url": "https://example.com/wirefin-v0.2.0-linux-arm64.deb",
+                    "size": 22200000
+                }
+            ]
+        }"#;
+        let parsed = parse_update_manifest(json).unwrap();
+        let name = parsed.asset_name.unwrap();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(name, "Wirefin-v0.2.0-macos-arm64.dmg");
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(name, "Wirefin-v0.2.0-macos-x86_64.dmg");
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert_eq!(name, "Wirefin-v0.2.0-windows-x86_64-setup.exe");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(name, "wirefin-v0.2.0-linux-amd64.deb");
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(name, "wirefin-v0.2.0-linux-arm64.deb");
     }
 }

@@ -6,6 +6,7 @@ set -euo pipefail
 TARGET_DIR=""
 OUT_DIR=""
 VERSION=""
+DMG_NAME=""
 SKIP_BUILD=0
 INSTALL_APPS=0
 MAKE_DMG=0
@@ -23,7 +24,8 @@ Options:
   --version <ver>     Override CFBundleShortVersionString (default: parsed from Cargo.toml)
   --skip-build        Use already-built release binaries without invoking cargo build
   --install           Copy Wirefin.app into /Applications/Wirefin.app
-  --dmg               Also create Wirefin-<version>-macos.dmg alongside Wirefin.app
+  --dmg               Also create a drag-and-drop .dmg alongside Wirefin.app
+  --dmg-name <file>   Override output DMG filename (default: Wirefin-<version>-macos.dmg)
   -h, --help          Show this help
 EOF
 }
@@ -36,6 +38,7 @@ while [[ $# -gt 0 ]]; do
     --skip-build) SKIP_BUILD=1; shift ;;
     --install) INSTALL_APPS=1; shift ;;
     --dmg) MAKE_DMG=1; shift ;;
+    --dmg-name) DMG_NAME="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
@@ -114,7 +117,8 @@ if [[ "$INSTALL_APPS" -eq 1 ]]; then
 fi
 
 if [[ "$MAKE_DMG" -eq 1 ]]; then
-  DMG_PATH="$OUT_DIR/Wirefin-${VERSION}-macos.dmg"
+  DMG_FILE="${DMG_NAME:-Wirefin-${VERSION}-macos.dmg}"
+  DMG_PATH="$OUT_DIR/$DMG_FILE"
   DMG_STAGE="$(mktemp -d)"
   cp -R "$APP_BUNDLE" "$DMG_STAGE/Wirefin.app"
   ln -s /Applications "$DMG_STAGE/Applications"

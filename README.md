@@ -72,15 +72,15 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 
 Download the latest archive for your platform from **[GitHub Releases](https://github.com/yaheeai/wirefin/releases)**:
 
-- **macOS (Apple Silicon `aarch64-apple-darwin` & Intel `x86_64-apple-darwin`)**: Extract `wirefin-v*-<arch>-apple-darwin.tar.gz`, drag `Wirefin.app` into `/Applications`, and optionally install the CLI (`wirefin`) into `/usr/local/bin`.
+- **macOS (Apple Silicon `arm64` & Intel `x86_64`)**: Download `Wirefin-v*-macos-<arch>.dmg` and drag `Wirefin.app` into `/Applications` (subsequent in-app updates automatically replace `Wirefin.app` in place and relaunch with no manual dragging). Portable `.tar.gz` archives with standalone `wirefin` CLI are also provided.
   > **macOS First-Launch Note (Unsigned Open-Source Build)**
   > Prebuilt open-source releases are currently ad-hoc signed without Apple notarization. If macOS Gatekeeper reports *"Wirefin is damaged and can't be opened"* or blocks launch, remove the quarantine attribute once:
   > ```bash
   > xattr -cr /Applications/Wirefin.app
   > ```
   > For live capture without `sudo` on macOS, install BPF permissions (`ChmodBPF` or `wirefin` in-app setup guide).
-- **Windows (`x86_64-pc-windows-msvc`)**: Extract `wirefin-v*-x86_64-pc-windows-msvc.zip` and run `wirefin-desktop.exe` or `wirefin.exe`.
-- **Linux (`x86_64-unknown-linux-gnu` & `aarch64-unknown-linux-gnu`)**: Extract `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz` and run `./wirefin-desktop` or `./wirefin`.
+- **Windows (`x86_64`)**: Run `Wirefin-v*-windows-x86_64-setup.exe` for one-click installation (Start Menu, desktop shortcut, automatic `PATH` for `wirefin` CLI, and `.pcap`/`.pcapng` file association), or extract the portable `wirefin-v*-x86_64-pc-windows-msvc.zip`.
+- **Linux (`amd64` & `arm64`)**: Install `wirefin-v*-linux-<arch>.deb` (`sudo apt install ./wirefin-*.deb`) on Debian/Ubuntu/Kylin/UOS, or extract the portable `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz`.
 
 ### Option 2: Build from Source
 
@@ -228,4 +228,4 @@ To report a security vulnerability (such as a parser crash or capture privilege 
 
 ## License
 
-Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) for details.
+Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for copyright and trademark terms.

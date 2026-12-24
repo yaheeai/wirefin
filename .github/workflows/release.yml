@@ -15,7 +15,7 @@ env:
 jobs:
   build-macos:
     name: Build (macOS arm64 + x86_64)
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -27,7 +27,7 @@ jobs:
         with:
           key: release-macos-dual
 
-      - name: Build & stage macOS archives (arm64 + x86_64)
+      - name: Build & package macOS DMG + portable archives (arm64 + x86_64)
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
@@ -37,12 +37,19 @@ jobs:
           fi
           for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
             echo "::group::Building ${TARGET}"
+            ARCH_LABEL="arm64"
+            if [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
+              ARCH_LABEL="x86_64"
+            fi
             cargo build --release --target "${TARGET}" -p wirefin-cli -p wirefin-desktop
             rm -rf dist && mkdir -p dist
             ./scripts/package-macos-app.sh --skip-build \
               --target-dir "target/${TARGET}/release" \
               --out-dir dist \
-              --version "$VER"
+              --version "$VER" \
+              --dmg \
+              --dmg-name "Wirefin-${TAG}-macos-${ARCH_LABEL}.dmg"
+            mv "dist/Wirefin-${TAG}-macos-${ARCH_LABEL}.dmg" .
             cp "target/${TARGET}/release/wirefin" dist/
             cp scripts/install-mcp.sh dist/
             tar -czf "wirefin-${TAG}-${TARGET}.tar.gz" -C dist .
@@ -52,7 +59,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wirefin-macos
-          path: wirefin-*-apple-darwin.tar.gz
+          path: |
+            Wirefin-*-macos-*.dmg
+            wirefin-*-apple-darwin.tar.gz
 
   build:
     name: Build (${{ matrix.target }})
@@ -62,10 +71,13 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            deb_arch: ""
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -75,7 +87,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config cmake \
+            pkg-config cmake dpkg \
             libpcap-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
@@ -94,40 +106,72 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --target ${{ matrix.target }} -p wirefin-cli -p wirefin-desktop
 
-      - name: Stage release archive (Windows)
+      - name: Package Windows setup.exe installer & portable zip
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
           $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart("v")
           if (-not $tag.StartsWith("v")) {
             $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
             $tag = "v$ver"
           }
+          # Portable ZIP
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/wirefin.exe" dist/
           Copy-Item "target/${{ matrix.target }}/release/wirefin-desktop.exe" dist/
+          Copy-Item LICENSE dist/
+          Copy-Item NOTICE dist/
           Compress-Archive -Path dist/* -DestinationPath "wirefin-$tag-${{ matrix.target }}.zip"
 
-      - name: Stage release archive (Linux)
+          # Inno Setup one-click installer (setup.exe)
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $candidate = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $candidate) { $iscc = $candidate }
+          }
+          if (-not $iscc) {
+            throw "Inno Setup compiler (ISCC.exe) not found on runner"
+          }
+          $srcDir = (Resolve-Path "target/${{ matrix.target }}/release").Path
+          $outDir = (Resolve-Path ".").Path
+          & $iscc "/DMyAppVersion=$ver" "/DMyAppTag=$tag" "/DMySourceDir=$srcDir" "/DMyOutputDir=$outDir" "packaging/windows/wirefin.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC exited with code $LASTEXITCODE"
+          }
+
+      - name: Package Linux .deb installer & portable tar.gz
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist
           TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
           if [[ "$TAG" != v* ]]; then
             VER="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
             TAG="v${VER:-0.1.0}"
           fi
+          chmod +x scripts/package-linux-deb.sh
+          ./scripts/package-linux-deb.sh \
+            --target-dir "target/${{ matrix.target }}/release" \
+            --out-file "wirefin-${TAG}-linux-${{ matrix.deb_arch }}.deb" \
+            --arch "${{ matrix.deb_arch }}" \
+            --version "$VER"
+
+          mkdir -p dist
           cp "target/${{ matrix.target }}/release/wirefin" dist/
           cp "target/${{ matrix.target }}/release/wirefin-desktop" dist/
           cp scripts/install-mcp.sh dist/
           cp packaging/linux/wirefin.desktop dist/
           cp assets/brand/wirefin-icon-ui-512.png dist/wirefin.png
+          cp LICENSE NOTICE dist/
           tar -czf "wirefin-${TAG}-${{ matrix.target }}.tar.gz" -C dist .
 
       - uses: actions/upload-artifact@v4
         with:
           name: wirefin-${{ matrix.target }}
-          path: wirefin-*-${{ matrix.target }}.*
+          path: |
+            Wirefin-*-windows-*-setup.exe
+            wirefin-*-linux-*.deb
+            wirefin-*-${{ matrix.target }}.*
 
   publish:
     name: Publish GitHub Release
@@ -143,7 +187,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
         run: |
-          sha256sum wirefin-* > SHA256SUMS.txt
+          sha256sum Wirefin-* wirefin-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
