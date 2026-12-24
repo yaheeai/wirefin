@@ -179,6 +179,10 @@ jobs:
     needs: [build-macos, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -190,7 +194,14 @@ jobs:
           sha256sum Wirefin-* wirefin-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Extract Release Notes
+        run: |
+          chmod +x scripts/extract-release-notes.sh
+          ./scripts/extract-release-notes.sh "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" > release_notes.md
+          cat release_notes.md
+
       - uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: release_notes.md
+          generate_release_notes: false
           files: artifacts/*

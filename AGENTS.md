@@ -10,6 +10,7 @@ description: Wirefin workspace rules covering Git auto-commit with bilingual sum
 - **Bilingual Commit Messages**：所有 commit 摘要与要点尽量使用**中英双语**格式，例如：
   - `feat(desktop): <English summary> / <中文摘要>`
   - `fix(capture): <English summary> / <中文摘要>`
+- **Release Notes Discipline**：每次打新版本 Tag（`vX.Y.Z`）之前，**必须先在根目录 `CHANGELOG.md` 补充对应的 `## [vX.Y.Z]` 中英双语更新日志**；GitHub Release 工作流会通过 `scripts/extract-release-notes.sh` 自动提取该章节作为 Release 正文，并同步展示在桌面端「检查更新」弹窗中。
 
 ## 2. Rust Toolchain & Build Verification / 工具链与编译验证
 
