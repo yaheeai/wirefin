@@ -377,7 +377,11 @@ mod tests {
     use super::*;
 
     fn make_fake_exec(dir: &Path, name: &str) -> PathBuf {
-        let p = dir.join(name);
+        #[cfg(windows)]
+        let file_name = format!("{name}.exe");
+        #[cfg(not(windows))]
+        let file_name = name.to_string();
+        let p = dir.join(file_name);
         fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
         #[cfg(unix)]
         {

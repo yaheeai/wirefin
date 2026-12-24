@@ -1204,7 +1204,12 @@ model = "o4-mini"
             Some(PathBuf::from("/home/alice")),
         )
         .unwrap();
-        assert_eq!(p, PathBuf::from("/tmp/custom-xdg/wirefin/mcp.json"));
+        assert_eq!(
+            p,
+            PathBuf::from("/tmp/custom-xdg")
+                .join("wirefin")
+                .join("mcp.json")
+        );
     }
 
     #[test]

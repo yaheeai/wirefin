@@ -557,13 +557,21 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(xdg, PathBuf::from("/tmp/xdg/wirefin/ai_settings.json"));
+        assert_eq!(
+            xdg,
+            PathBuf::from("/tmp/xdg")
+                .join("wirefin")
+                .join("ai_settings.json")
+        );
 
         let unix =
             default_settings_path_from(None, Some("/home/alice"), None, None, false).unwrap();
         assert_eq!(
             unix,
-            PathBuf::from("/home/alice/.config/wirefin/ai_settings.json")
+            PathBuf::from("/home/alice")
+                .join(".config")
+                .join("wirefin")
+                .join("ai_settings.json")
         );
     }
 }
