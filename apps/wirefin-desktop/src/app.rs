@@ -68,7 +68,7 @@ use crate::expert_info::{
     highest_packet_severity, latency_share_pct,
 };
 use crate::flow_dissect::{
-    FlowDeepAnalysis, PacketPayloadInspect, PacketTxRole, analyze_flow_deep,
+    FlowDeepAnalysis, PacketPayloadInspect, PacketTxRole, analyze_flow_deep, extract_sip_call_ids,
     find_correlated_dns_flow, find_correlated_sip_flows, find_flows_using_dns, is_pure_tcp_ack,
     packet_endpoints, summarize_flow_meta,
 };
@@ -998,7 +998,7 @@ impl WirefinApp {
         .detach();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr(
-                "搜索 Host/端口，或 ip.addr == / tcp.port == 443",
+                "搜索 Host/端口/Call-ID，或 tcp.port == 443 / sip",
             ))
         });
         cx.observe(&search_input, |this, inp, cx| {
@@ -4190,7 +4190,7 @@ impl WirefinApp {
         let lang = self.app_settings.language.resolve();
         self.search_input.update(cx, |inp, cx| {
             inp.set_placeholder(
-                crate::i18n::tr("搜索 Host/端口，或 ip.addr == / tcp.port == 443"),
+                crate::i18n::tr("搜索 Host/端口/Call-ID，或 tcp.port == 443 / sip"),
                 window,
                 cx,
             );
@@ -5346,6 +5346,10 @@ impl WirefinApp {
         let is_pinned = cur_flow_id.is_some_and(|fid| self.pinned_flows.contains(&fid));
         let is_tlcp = self.current_flow().is_some_and(Self::flow_is_tlcp);
         let has_flow_key = cur_flow_id.is_some_and(|fid| self.flow_sslkeylogs.contains_key(&fid));
+        let cur_sip_call_id = self
+            .current_flow()
+            .filter(|f| f.app_proto == AppProto::Sip)
+            .and_then(|f| extract_sip_call_ids(f).into_iter().next());
 
         let anchor = self.flow_ctx_pos.unwrap_or(point(px(180.), px(120.)));
         let est_w = px(256.);
@@ -5457,6 +5461,29 @@ impl WirefinApp {
                 cx,
             ))
             .child(self.menu_sep(cx))
+            .when_some(cur_sip_call_id, |menu, cid| {
+                menu.child(self.menu_item(
+                    "fm-filter-sip-call-id",
+                    self.t("flow_menu.filter_sip_call_id"),
+                    None,
+                    icon_style(IconName::Funnel),
+                    move |this, window, cx| {
+                        let expr = format!("sip.call_id == \"{cid}\"");
+                        this.filter.search_text = expr.clone();
+                        this.df_sug_dismissed = true;
+                        this.search_input.update(cx, |inp, cx| {
+                            inp.set_value(expr, window, cx);
+                        });
+                        this.reconcile_selection();
+                        this.update_status = crate::tr_fmt!(
+                            "已按 SIP Call-ID 筛选：{cid}",
+                            "Filtered by SIP Call-ID: {cid}"
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
             .child(self.menu_item(
                 "fm-only-host",
                 self.t("flow_menu.only_host"),
@@ -7291,34 +7318,44 @@ impl WirefinApp {
         let only_hosts: Vec<String> = self.filter.only_hosts.iter().cloned().collect();
 
         // Cross-flow DNS & SIP Call-ID correlation set for the currently selected flow
-        let (linked_dns_id, linked_flow_ids): (Option<FlowId>, BTreeSet<FlowId>) =
-            if let Some(cur) = self.current_flow() {
-                if cur.app_proto == AppProto::Dns {
-                    (
-                        None,
-                        find_flows_using_dns(&self.flows, cur).into_iter().collect(),
-                    )
-                } else if cur.app_proto == AppProto::Sip {
-                    (
-                        find_correlated_dns_flow(&self.flows, cur),
-                        find_correlated_sip_flows(&self.flows, cur)
-                            .into_iter()
-                            .collect(),
-                    )
-                } else {
-                    (find_correlated_dns_flow(&self.flows, cur), BTreeSet::new())
-                }
+        let (linked_dns_id, linked_dns_flow_ids, linked_sip_flow_ids): (
+            Option<FlowId>,
+            BTreeSet<FlowId>,
+            BTreeSet<FlowId>,
+        ) = if let Some(cur) = self.current_flow() {
+            if cur.app_proto == AppProto::Dns {
+                (
+                    None,
+                    find_flows_using_dns(&self.flows, cur).into_iter().collect(),
+                    BTreeSet::new(),
+                )
+            } else if cur.app_proto == AppProto::Sip {
+                (
+                    find_correlated_dns_flow(&self.flows, cur),
+                    BTreeSet::new(),
+                    find_correlated_sip_flows(&self.flows, cur)
+                        .into_iter()
+                        .collect(),
+                )
             } else {
-                (None, BTreeSet::new())
-            };
+                (
+                    find_correlated_dns_flow(&self.flows, cur),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                )
+            }
+        } else {
+            (None, BTreeSet::new(), BTreeSet::new())
+        };
 
         let render_single_flow_row = |flow: &FlowChain, indented: bool, cx: &mut Context<Self>| {
             let fid = flow.id;
             let selected = self.selection.selected_flow == Some(fid);
             let pinned = self.pinned_flows.contains(&fid);
             let is_dns_link = linked_dns_id == Some(fid);
-            let is_flow_link = linked_flow_ids.contains(&fid);
-            let is_linked = is_dns_link || is_flow_link;
+            let is_dns_flow_link = linked_dns_flow_ids.contains(&fid);
+            let is_sip_link = linked_sip_flow_ids.contains(&fid);
+            let is_linked = is_dns_link || is_dns_flow_link || is_sip_link;
             let meta = summarize_flow_meta(flow);
             let dot_color = match flow.severity {
                 Severity::Error => err_color,
@@ -7346,7 +7383,9 @@ impl WirefinApp {
             let http_err_status = meta.worst_http_status.filter(|&c| c >= 400);
             let link_badge = if is_dns_link {
                 Some(self.t("flows.dns_linked"))
-            } else if is_flow_link {
+            } else if is_sip_link {
+                Some(self.t("flows.sip_linked"))
+            } else if is_dns_flow_link {
                 Some(self.t("flows.flow_linked"))
             } else {
                 None
@@ -8710,16 +8749,18 @@ impl WirefinApp {
                         "—".to_string()
                     };
                     let (m_fg, m_bg, m_bd) = match op {
-                        "POST" | "INSERT" | "Produce" | "SET" | "HSET" | "CONNECT" => {
+                        "POST" | "INSERT" | "Produce" | "SET" | "HSET" | "CONNECT" | "INVITE"
+                        | "REGISTER" | "SUBSCRIBE" | "PUBLISH" => {
                             (pal.green, pal.green_bg, pal.green_bd)
                         }
-                        "PUT" | "PATCH" | "UPDATE" | "ALTER" | "PING" | "PONG" | "Handshake" => {
-                            (pal.amber, pal.amber_bg, pal.amber_bd)
-                        }
-                        "DELETE" | "DROP" | "CLOSE" | "ABORT" | "DEL" => {
+                        "PUT" | "PATCH" | "UPDATE" | "ALTER" | "PING" | "PONG" | "Handshake"
+                        | "OPTIONS" | "PRACK" | "REFER" => (pal.amber, pal.amber_bg, pal.amber_bd),
+                        "DELETE" | "DROP" | "CLOSE" | "ABORT" | "DEL" | "BYE" | "CANCEL" => {
                             (err_color, pal.red_bg, pal.red_bd)
                         }
-                        "gRPC" | "TEXT" | "BINARY" => (pal.violet, pal.violet_bg, pal.violet_bd),
+                        "gRPC" | "TEXT" | "BINARY" | "MESSAGE" | "INFO" | "NOTIFY" => {
+                            (pal.violet, pal.violet_bg, pal.violet_bd)
+                        }
                         _ => (pal.blue, pal.blue_bg, pal.blue_bd),
                     };
                     let st_label = if tx.status_text.is_empty() {
@@ -17518,6 +17559,7 @@ impl WirefinApp {
                                             ("HTTP/S", "tcp port 80 or tcp port 443"),
                                             (crate::i18n::tr("仅 TCP"), "tcp"),
                                             (crate::i18n::tr("仅 DNS"), "port 53"),
+                                            ("SIP", "port 5060 or port 5061"),
                                             (crate::i18n::tr("清空"), ""),
                                         ]
                                         .into_iter()
@@ -17629,7 +17671,7 @@ impl WirefinApp {
                             .text_size(tokens::FONT_COMPACT)
                             .text_color(pal.muted)
                             .child(crate::i18n::tr(
-                                "当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP 错误。",
+                                "当前筛选条件下没有 RST、断口、重传、高延迟或 TLS/DNS/HTTP/SIP 错误。",
                             )),
                     ),
             );
@@ -20807,7 +20849,12 @@ fn default_ai_settings() -> AiSettings {
 }
 
 fn extract_full_l7_text(pkt: &DecodedPacket, max_chars: usize) -> Option<String> {
-    let l7 = pkt.layers.iter().find(|l| l.level == LayerLevel::L7)?;
+    // Pick the widest L7 layer so composite stacks (e.g. `[L7 SDP, L7 SIP]`) render the full message.
+    let l7 = pkt
+        .layers
+        .iter()
+        .filter(|l| l.level == LayerLevel::L7)
+        .max_by_key(|l| l.byte_range.len())?;
     let start = l7.byte_range.start;
     let end = l7.byte_range.end.min(pkt.raw_bytes.len());
     if start >= end {

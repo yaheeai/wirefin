@@ -59,6 +59,7 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 | **HTTP/2** | Complete RFC 7541 HPACK header decompression, stream multiplexing, frame decoding & transaction correlation |
 | **gRPC / Protobuf** | Length-prefixed framing, gRPC status & message extraction, schema-less heuristic Protobuf field decoding |
 | **WebSocket** | Frame opcode decoding, masking/unmasking, fragmented message reassembly & UTF-8 / JSON preview |
+| **SIP / SDP** | Port-agnostic RFC 3261 & RFC 4566 (+ GB/T 28181) over UDP/TCP/TLS, `Call-ID` + `CSeq` pairing, SDP media/codec tree, cross-flow dialog correlation & error/retransmit diagnostics |
 | **Redis** | RESP2 & RESP3 command/response pairing, pipelining correlation, error detection & latency tracking |
 | **MySQL** | Client/server packet reassembly, SQL queries, prepared statements, result-set metadata & `ERR_Packet` diagnostics |
 | **PostgreSQL** | Simple Query & Extended Query (`Parse` / `Bind` / `Execute` / `Sync`) reconstruction, SQL extraction & `ErrorResponse` fields |

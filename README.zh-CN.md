@@ -59,6 +59,7 @@
 | **HTTP/2** | 完整 RFC 7541 HPACK 头部解压、多路复用流重组、帧级解析与事务关联 |
 | **gRPC / Protobuf** | 长度前缀分帧、gRPC 状态与错误提取、无 `.proto` 启发式 Protobuf 字段解码 |
 | **WebSocket** | 帧操作码解析、掩码解码、分片消息重组与 UTF-8 / JSON 预览 |
+| **SIP / SDP** | 端口无关的 RFC 3261 / RFC 4566（含国标 GB/T 28181）UDP/TCP/TLS 解码、`Call-ID` + `CSeq` 事务配对、SDP 媒体/编解码结构化视图、跨流会话关联与重传/错误告警 |
 | **Redis** | RESP2 / RESP3 命令与响应配对、Pipeline 关联、报错识别与耗时统计 |
 | **MySQL** | 客户端/服务端分包重组、SQL 提取、预处理语句、结果集元信息与 `ERR_Packet` 诊断 |
 | **PostgreSQL** | Simple Query 与 Extended Query（`Parse` / `Bind` / `Execute` / `Sync`）还原、SQL 提取与 `ErrorResponse` 字段解析 |

@@ -46,6 +46,12 @@ description: Wirefin workspace rules covering Git auto-commit with bilingual sum
 - **Unified Packet Diagnostics / 报文诊断同源与精简展示**：
   - 中栏 TIMEFLOW 延迟/异常色标、右栏 Packet Inspector 提示与专家信息统一复用 `apps/wirefin-desktop/src/expert_info.rs` 的 `diagnose_packet`（延迟阈值：`<100ms` 正常、`100–500ms` 琥珀警告、`≥500ms` 红色错误）。
   - 详情页顶部诊断条保持固定单行高度 `CONTROL_H_MD (30px)` 与 `.truncate()`，禁止重复下方「Frame 概览」已展示的 `Δt` 和耗时占比文案。
+- **Feature Surface Sync Checklist / 新功能关联面同步检查**：
+  - 每次新增协议或功能时，必须同步检查并更新所有关联交互与文案面，不得遗漏：
+    1. **搜索与过滤**：显示过滤框占位提示、过滤语法解析、交互式自动补全（`display_filter.rs`）、自由文本搜索（`wirefin-core/src/store.rs`）及 BPF 抓包预设按钮；
+    2. **菜单与快捷键**：顶层应用菜单（`app_menus.rs`）、流/报文右键菜单、设置页快捷键一览（`render_shortcuts_page`）；
+    3. **视图与弹窗**：协议徽章色（`ui_tokens.rs`）、事务方法色标、关联流标签、Follow Stream（文本/事务/空态文案）、专家信息空态与分类、载荷面板标题；
+    4. **全链路与文案**：中英文词典（`zh-CN.json` / `en-US.json` / `zh-to-en.json`）、AI 脱敏与系统提示词、MCP 工具描述与过滤、CLI 帮助文档。
 
 ## 4. ROI-Based Model Split: Neon & Helium / 按性价比分工规范（避免 Subagent 冷启动浪费）
 

@@ -165,7 +165,40 @@ impl FlowFilter {
         )
         .to_ascii_lowercase();
 
-        haystack.contains(&query)
+        if haystack.contains(&query) {
+            return true;
+        }
+
+        // For SIP flows, plain-text search also matches Call-ID, From/To URIs, and packet summaries
+        // so pasting a Call-ID directly into the search box finds every leg of the session.
+        if flow.app_proto == AppProto::Sip {
+            for stage in &flow.stages {
+                for pkt in &stage.packets {
+                    if pkt.summary.to_ascii_lowercase().contains(&query) {
+                        return true;
+                    }
+                    for layer in &pkt.layers {
+                        if layer.level == crate::model::LayerLevel::L7
+                            && layer.title.starts_with("SIP")
+                        {
+                            for field in &layer.fields {
+                                if (field.name.eq_ignore_ascii_case("Call-ID")
+                                    || field.name.eq_ignore_ascii_case("From")
+                                    || field.name.eq_ignore_ascii_case("To")
+                                    || field.name.eq_ignore_ascii_case("Method")
+                                    || field.name.eq_ignore_ascii_case("Status"))
+                                    && field.value.to_ascii_lowercase().contains(&query)
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        false
     }
 }
 

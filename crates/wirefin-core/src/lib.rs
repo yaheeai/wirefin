@@ -164,6 +164,51 @@ mod tests {
         filter.only_hosts.insert("cdn.example.com".to_string());
         assert!(!filter.matches(&f1));
         assert!(filter.matches(&f2));
+
+        // Plain-text search finds SIP flows by embedded Call-ID field
+        let mut sip_flow = sample_flow(3, "pbx.local", "freeswitch", AppProto::Sip, Severity::Ok);
+        sip_flow.title = "INVITE sip:1002@pbx.local".to_string();
+        sip_flow.stages.push(FlowStage {
+            id: StageId(1),
+            kind: StageKind::SipExchange { index: 1 },
+            title: "SIP #1 · INVITE".to_string(),
+            start_ns: 1_000,
+            end_ns: 2_000,
+            break_event: None,
+            packets: vec![DecodedPacket {
+                id: PacketId(30),
+                frame_no: 1,
+                timestamp_ns: 1_000,
+                link_type: LinkType::Ethernet,
+                rel_ns: 0,
+                delta_prev_ns: 0,
+                wire_len: 120,
+                direction: Direction::Outbound,
+                summary: "SIP INVITE sip:1002@pbx.local".to_string(),
+                pair_id: Some(1),
+                layers: vec![LayerNode {
+                    level: LayerLevel::L7,
+                    title: "SIP (Request)".to_string(),
+                    byte_range: ByteRange::new(0, 64),
+                    source: ByteSource::Frame,
+                    fields: vec![FieldSpan {
+                        name: "Call-ID".to_string(),
+                        value: "dialog-9988@pbx.local".to_string(),
+                        byte_range: ByteRange::new(10, 31),
+                        source: ByteSource::Frame,
+                    }],
+                }],
+                payload_preview: None,
+                curl: None,
+                raw_bytes: Arc::from([0u8; 64]),
+            }],
+        });
+        let sip_search = FlowFilter {
+            search_text: "dialog-9988".to_string(),
+            ..FlowFilter::default()
+        };
+        assert!(sip_search.matches(&sip_flow));
+        assert!(!sip_search.matches(&f1));
     }
 
     #[test]

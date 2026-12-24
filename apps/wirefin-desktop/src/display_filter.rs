@@ -1206,6 +1206,40 @@ pub fn suggest_completions(input: &str) -> Vec<FilterSuggestion> {
                     kind: "logic",
                 },
             ];
+        } else {
+            // Bare protocol typed without trailing space (e.g. "sip", "http", "tcp"):
+            // surface sub-fields ("sip.method", "sip.status", "sip.call_id") alongside combinators!
+            let needle = last.to_ascii_lowercase();
+            let mut sub_matches: Vec<FilterSuggestion> = FIELD_SPECS
+                .iter()
+                .filter(|f| f.name != needle && f.name.starts_with(&needle))
+                .map(|f| FilterSuggestion {
+                    insert_text: format!("{prefix_before_last}{} ", f.name),
+                    label: f.name.to_string(),
+                    desc: f.desc,
+                    kind: if matches!(f.kind, FieldKind::BareProto) {
+                        "proto"
+                    } else {
+                        "field"
+                    },
+                })
+                .collect();
+            if !sub_matches.is_empty() {
+                sub_matches.push(FilterSuggestion {
+                    insert_text: format!("{prefix_all}&& "),
+                    label: "&&".to_string(),
+                    desc: "并且 (AND)",
+                    kind: "logic",
+                });
+                sub_matches.push(FilterSuggestion {
+                    insert_text: format!("{prefix_all}|| "),
+                    label: "||".to_string(),
+                    desc: "或者 (OR)",
+                    kind: "logic",
+                });
+                sub_matches.truncate(10);
+                return sub_matches;
+            }
         }
     }
 
@@ -1388,6 +1422,12 @@ mod tests {
             parse_display_filter("sip.status >= 400 || sip.call_id contains abc123"),
             DisplayFilterStatus::Expr(_)
         ));
+
+        let s_sip_bare = suggest_completions("sip");
+        assert!(s_sip_bare.iter().any(|s| s.label == "sip.method"));
+        assert!(s_sip_bare.iter().any(|s| s.label == "sip.status"));
+        assert!(s_sip_bare.iter().any(|s| s.label == "sip.call_id"));
+        assert!(s_sip_bare.iter().any(|s| s.label == "&&"));
 
         let s_sip = suggest_completions("sip.");
         assert!(s_sip.iter().any(|s| s.label == "sip.method"));

@@ -568,8 +568,13 @@ impl FlowDeepAnalysis {
             });
         }
 
-        // Fallback: cleartext non-HTTP L7 payload inside a single frame (e.g. raw JSON/text TCP/UDP)
-        let l7 = pkt.layers.iter().find(|l| l.level == LayerLevel::L7)?;
+        // Fallback: cleartext non-HTTP L7 payload inside a single frame (e.g. raw JSON/text TCP/UDP).
+        // Pick the widest L7 layer so composite stacks like `[L7 SDP, L7 SIP]` cover the whole payload.
+        let l7 = pkt
+            .layers
+            .iter()
+            .filter(|l| l.level == LayerLevel::L7)
+            .max_by_key(|l| l.byte_range.len())?;
         let start = l7.byte_range.start;
         let end = l7.byte_range.end.min(pkt.raw_bytes.len());
         if start >= end {
