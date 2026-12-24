@@ -57,6 +57,7 @@ Source: "{#MySourceDir}\wirefin-desktop.exe"; DestDir: "{app}"; Flags: ignorever
 Source: "{#MySourceDir}\wirefin.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Wirefin"; Filename: "{app}\wirefin-desktop.exe"

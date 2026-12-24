@@ -24,7 +24,7 @@
 
 ---
 
-**Wirefin** 是使用 **100% 安全 Rust（`unsafe_code = "forbid"`）+ GPUI** 从零原生构建的跨平台桌面端与命令行网络分析工具。
+**Wirefin** 是使用 **Rust + GPUI** 从零原生构建的跨平台桌面端与命令行网络分析工具——核心协议解析、TCP 流重组、TLS/TLCP 解密、AI/MCP 引擎与桌面 UI 全仓强制 `#![forbid(unsafe_code)]`（仅在 `wirefin-capture` 中隔离少量对接操作系统 `libpcap`/`wpcap` 的底层 FFI）。
 
 它不以传统一维包表为中心，而是将海量网络包重组为**关联会话链**——沿着 **DNS → TCP → TLS/TLCP → L7 协议事务** 呈现双向时序与轻量括号关联线，直观标出延迟热点、重传、协议报错与连接断口；同时将同一套深度取证引擎通过 **双模式 MCP 服务** 暴露给外部 AI Agent，并内置可自主下钻排障的 AI 助手。
 
@@ -80,8 +80,9 @@
   > ```
   > 若需在 macOS 上免 `sudo` 实时抓包，按应用内引导配置 `ChmodBPF` 持久化权限即可。
 - **Windows（`x86_64`）**：运行 `Wirefin-v*-windows-x86_64-setup.exe` 一键安装（含开始菜单/桌面图标、自动将 `wirefin` CLI 写入 `PATH` 及 `.pcap`/`.pcapng` 关联），或解压绿色便携版 `wirefin-v*-x86_64-pc-windows-msvc.zip`。
-  > **Windows 实时抓包说明（Npcap 驱动）**
-  > 离线打开和分析 `.pcap` / `.pcapng` **无需安装任何驱动**。如需实时抓包，请单独安装一次 **[Npcap](https://npcap.com/#download)**（若电脑已装过 Wireshark 或 Nmap 则直接可用，无需重装）。Wirefin 会直接加载原生 `<System32>\Npcap\wpcap.dll`，默认一路下一步即可生效，无需勾选 WinPcap 兼容模式；若希望普通用户免管理员权限抓包，请确保**未勾选** *“Restrict Npcap driver's access to Administrators only”*。
+  > **Windows SmartScreen 提示与实时抓包说明（Npcap 驱动）**
+  > - **未签名安装包提示**：开源预编译包暂未购置 EV 代码签名证书，首次运行若 Windows Defender SmartScreen 弹出「Windows 已保护你的电脑」，可先用 `certutil -hashfile Wirefin-*-setup.exe SHA256` 对照 `SHA256SUMS.txt` 校验哈希，再点击 **「更多信息 → 仍要运行」**。
+  > - **Npcap 驱动**：离线打开和分析 `.pcap` / `.pcapng` **无需安装任何驱动**。如需实时抓包，请单独安装一次 **[Npcap](https://npcap.com/#download)**（若电脑已装过 Wireshark 或 Nmap 则直接可用，无需重装）。Wirefin 会直接加载原生 `<System32>\Npcap\wpcap.dll`，默认一路下一步即可生效，无需勾选 WinPcap 兼容模式；若希望普通用户免管理员权限抓包，请确保**未勾选** *“Restrict Npcap driver's access to Administrators only”*。
 - **Linux（`amd64` 与 `arm64`）**：Debian / Ubuntu / 银河麒麟 / 统信 UOS 可直接安装 `wirefin-v*-linux-<arch>.deb`（`sudo apt install ./wirefin-*.deb`），其他发行版可使用便携版 `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz`。
   > **Linux 普通用户免 `sudo` 实时抓包（`setcap`）**
   > 离线分析 `.pcap` / `.pcapng` 开箱即用。如需免 `sudo` 实时抓包，请确认系统已安装 `libpcap`（`.deb` 安装包会自动处理依赖），并一次性授予抓包能力：
@@ -230,10 +231,21 @@ fixtures/            内置确定性演示抓包样本（demo.pcapng）
 
 欢迎提交 PR 与 Issue——特别是新增 L7 协议解析器、Windows/Linux 抓包后端与脱敏回归样本。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CONTRIBUTING_PROTOCOLS.md](CONTRIBUTING_PROTOCOLS.md)。
 
+## 隐私、网络行为与本地数据
+
+- **零遥测承诺**：Wirefin 不包含任何统计埋点、遥测、崩溃自动上报或账号追踪。
+- **唯一默认外联（自动检查更新）**：桌面端默认在启动 2 秒后及每 4 小时请求一次 `https://api.github.com/repos/yaheeai/wirefin/releases/latest` 检查新版本（对端服务器可见你的请求 IP 与请求头）。可在 **设置 → 关于** 中关闭自动检查，或替换为企业内网更新源。
+- **AI 助手数据外发与脱敏边界**：主动使用内置 AI 助手时，经脱敏处理的会话摘要、协议字段与载荷片段会发送至你自行配置的 LLM 接口或本地 CLI Agent。默认脱敏规则会抹除常见 `Authorization` 请求头、Cookie、JWT、Token 与数据库凭据，但**启发式脱敏无法保证 100% 识别所有业务自定义敏感字段**；分析涉密或高敏感生产抓包时，建议关闭 AI 功能或仅对接本地私有模型（如 Ollama / 内网模型网关）。
+- **本地配置与凭据存储**：配置与 AI 提供商档案以 JSON 保存在本机用户目录（macOS：`~/Library/Application Support/wirefin/`，Windows：`%APPDATA%\wirefin\`，Linux：`~/.config/wirefin/`）。为避免 API Key 明文落盘，建议优先使用环境变量引用语法（如 `$OPENAI_API_KEY`）。
+
 ## 安全反馈
 
 如发现协议解析异常、内存/拒绝服务问题或权限相关安全隐患，请勿公开提交 Issue，请参阅 [SECURITY.md](SECURITY.md) 私下报告。
 
-## 开源许可
+## 合法授权使用声明
 
-本项目基于 **Apache License 2.0** 协议开源，版权归属与品牌商标声明详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+Wirefin 提供的底层网卡抓包与 TLS/TLCP 解密能力，**仅限用于本人所有或已取得明确合法授权的网络排障、研发测试、教学与安全研究**。使用者应严格遵守所在地区的法律法规与组织安全规范，开发者不对任何未经授权的网络监听行为承担责任。
+
+## 开源许可与第三方声明
+
+本项目基于 **Apache License 2.0** 协议开源。版权归属与品牌商标保留条款详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)，第三方开源依赖与许可证清单（含 GPUI、Lucide Icons 及 MPL-2.0 告知）详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

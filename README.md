@@ -24,7 +24,7 @@
 
 ---
 
-**Wirefin** is a native desktop and CLI network analyzer built from scratch in **100% safe Rust (`unsafe_code = "forbid"`) + GPUI**.
+**Wirefin** is a native desktop and CLI network analyzer built from scratch in **Rust + GPUI**, enforcing `#![forbid(unsafe_code)]` across all protocol parsers, TCP stream reassembly, TLS/TLCP decryption, MCP/AI engines, and desktop UI (with targeted FFI isolated strictly inside `wirefin-capture` for OS `libpcap`/`wpcap` bindings).
 
 Instead of dumping thousands of flat packets into an overwhelming table, Wirefin reconstructs traffic into **correlated flow chains** — tracing **DNS → TCP → TLS/TLCP → L7 transactions** along a bidirectional timeline with transaction bracket rails, latency hotspots, retransmissions, protocol errors, and connection break points — while exposing the exact same deep forensic engine to **AI coding agents via MCP** and an autonomous built-in AI assistant.
 
@@ -80,8 +80,9 @@ Download the latest archive for your platform from **[GitHub Releases](https://g
   > ```
   > For live capture without `sudo` on macOS, install BPF permissions (`ChmodBPF` or `wirefin` in-app setup guide).
 - **Windows (`x86_64`)**: Run `Wirefin-v*-windows-x86_64-setup.exe` for one-click installation (Start Menu, desktop shortcut, automatic `PATH` for `wirefin` CLI, and `.pcap`/`.pcapng` file association), or extract the portable `wirefin-v*-x86_64-pc-windows-msvc.zip`.
-  > **Windows Live Capture Requirement (Npcap)**
-  > Offline `.pcap` / `.pcapng` inspection requires **no driver**. For live packet capture, install **[Npcap](https://npcap.com/#download)** once (skip if Wireshark or Nmap is already installed). Wirefin loads native `<System32>\Npcap\wpcap.dll` directly—default installation works out of the box without WinPcap API-compatible mode; leave *"Restrict Npcap driver's access to Administrators only"* unchecked if you want non-admin live capture.
+  > **Windows SmartScreen & Live Capture Requirement (Npcap)**
+  > - **Unsigned Installer Notice**: Prebuilt open-source Windows binaries are currently unsigned. If Windows Defender SmartScreen shows *"Windows protected your PC"*, verify the file hash against `SHA256SUMS.txt` (`certutil -hashfile Wirefin-*-setup.exe SHA256`) and choose **More info → Run anyway**.
+  > - **Npcap Driver**: Offline `.pcap` / `.pcapng` inspection requires **no driver**. For live packet capture, install **[Npcap](https://npcap.com/#download)** once (skip if Wireshark or Nmap is already installed). Wirefin loads native `<System32>\Npcap\wpcap.dll` directly—default installation works out of the box without WinPcap API-compatible mode; leave *"Restrict Npcap driver's access to Administrators only"* unchecked if you want non-admin live capture.
 - **Linux (`amd64` & `arm64`)**: Install `wirefin-v*-linux-<arch>.deb` (`sudo apt install ./wirefin-*.deb`) on Debian/Ubuntu/Kylin/UOS, or extract the portable `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz`.
   > **Linux Non-Root Live Capture (`setcap`)**
   > Offline `.pcap` / `.pcapng` inspection works out of the box. For live capture without `sudo`, ensure `libpcap` is installed (handled automatically by the `.deb` package) and grant `CAP_NET_RAW` + `CAP_NET_ADMIN` once:
@@ -230,10 +231,21 @@ fixtures/            Deterministic sample capture (demo.pcapng)
 
 Contributions are welcome — especially new L7 protocol dissectors, Windows/Linux capture backends, and real-world anonymized `.pcapng` regression fixtures. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CONTRIBUTING_PROTOCOLS.md](CONTRIBUTING_PROTOCOLS.md) to get started.
 
+## Privacy, Network Activity & Local Data
+
+- **Zero Telemetry**: Wirefin collects **no** analytics, telemetry, crash reports, or user identifiers.
+- **Automatic Update Checks (Only Default Outbound Request)**: By default, the desktop app checks `https://api.github.com/repos/yaheeai/wirefin/releases/latest` 2 seconds after launch and every 4 hours thereafter (the update host can see your IP address and request headers). You can disable automatic checks or point to a private internal update feed under **Settings → About**.
+- **AI Assistant Data Boundary**: When you invoke the built-in AI assistant, redacted flow summaries, protocol fields, and payload excerpts are sent to the LLM API endpoint or local CLI agent you configured. Built-in heuristic redaction strips common `Authorization` headers, cookies, JWTs, API tokens, and database credentials, but **cannot guarantee 100% coverage of custom application secrets**—for strictly confidential production captures, keep AI disabled or route exclusively to a local/self-hosted model (e.g., Ollama or an internal gateway).
+- **Local Config & Credentials**: Settings and provider profiles are stored locally as JSON under your OS config directory (`~/Library/Application Support/wirefin/` on macOS, `%APPDATA%\wirefin\` on Windows, `~/.config/wirefin/` on Linux). To avoid storing API keys in plaintext on disk, reference environment variables (e.g., `$OPENAI_API_KEY`) instead of pasting raw keys.
+
 ## Security
 
 To report a security vulnerability (such as a parser crash or capture privilege issue), please see [SECURITY.md](SECURITY.md).
 
-## License
+## Authorized Use Notice
 
-Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for copyright and trademark terms.
+Wirefin provides raw packet capture and TLS/TLCP decryption capabilities intended **strictly for authorized network troubleshooting, software development, education, and security research on networks you own or have explicit permission to inspect**. Users are solely responsible for complying with all applicable laws and organizational policies.
+
+## License & Third-Party Notices
+
+Licensed under the **Apache License 2.0**. See [LICENSE](LICENSE), [NOTICE](NOTICE) (copyright and trademark terms), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (open-source dependency licenses including GPUI, Lucide Icons, and MPL-2.0 disclosures).

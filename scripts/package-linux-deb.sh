@@ -48,6 +48,7 @@ install -m 0644 "$REPO_ROOT/packaging/linux/wirefin.desktop" "$STAGE/usr/share/a
 install -m 0644 "$REPO_ROOT/assets/brand/wirefin-icon-ui-512.png" "$STAGE/usr/share/icons/hicolor/512x512/apps/wirefin.png"
 install -m 0644 "$REPO_ROOT/LICENSE" "$STAGE/usr/share/doc/wirefin/LICENSE"
 install -m 0644 "$REPO_ROOT/NOTICE" "$STAGE/usr/share/doc/wirefin/NOTICE"
+install -m 0644 "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/usr/share/doc/wirefin/THIRD_PARTY_NOTICES.md"
 
 INSTALLED_KB="$(du -sk "$STAGE/usr" | awk '{print $1}')"
 
