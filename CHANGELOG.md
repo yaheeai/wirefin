@@ -5,6 +5,21 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.5] - 2026-12-24
+
+### Features / 新增功能
+- **全面支持端口无关的 SIP / SDP 协议解析与会话关联（#2）**：
+  - **Port-Agnostic SIP (RFC 3261) & SDP (RFC 4566 + GB/T 28181)**：基于报文内容识别而非固定端口，原生支持 **UDP/5088**、UDP/5060 等任意端口、TCP 流重组（含 `Content-Length` 分帧与 RFC 5626 CRLF 心跳跳过）及 TLS / 国密 TLCP 解密明文二次解析。
+  - **完整协议与载荷解码**：解析全部标准 SIP 方法与 `1xx`–`6xx` 响应、头部折行与 RFC 3261 短头名（`v`/`f`/`t`/`i`/`m`/`c`/`l` 等），支持独立 `L7 SDP` 协议层（点击 `m=`/`a=rtpmap`/`y=` 直接联动高亮 Hex）与结构化 SDP JSON（多路音视频媒体、RFC 3551 静态负载、`rtpmap`/`fmtp`/ICE/方向，以及国标 GB/T 28181 `y=` SSRC、`f=` 格式、`Application/MANSCDP+xml` 与 `multipart/mixed`）。
+  - **事务配对、跨流关联与异常告警**：按 `Call-ID` + `CSeq` + `Via branch` 配对双向请求与临时/最终响应（`100 → 180 → 200`）并计算 RTT；支持 UDP SIP 重传与超时断口检测、区分正常 Digest 鉴权挑战（`401`/`407`）与 `4xx`/`408`/`5xx`/`6xx` 异常；桌面端流列表新增**跨流 `Call-ID` 会话联动高亮**与右键「按 Call-ID 筛选会话」。
+  - **搜索、过滤、AI 与 MCP/CLI 全链路同步**：显示过滤支持 `sip`、`sips`、`sdp`、`sip.method`、`sip.status`、`sip.call_id` 及自动补全（修复输入裸协议名遮蔽子字段的问题），支持直接粘贴 `Call-ID` 自由检索；新增 `SIP` 快捷筛选胶囊与 BPF 预设；AI 脱敏新增 SDP SRTP `a=crypto:... inline:<key>` 与内联 Digest `response` 掩码；全部 16 个 MCP 工具与 CLI 原生支持 UDP/TCP SIP 事务取证与跨流 `Call-ID` 关联。
+
+### Fixes & Security Hardening / 修复与安全加固
+- **跨平台安全与可靠性增强**：MCP 随机 Bearer Token 切换至操作系统级 CSPRNG（`getrandom`）；桌面端设置（`settings.json`）与 AI 会话文件改用原子临时文件 + 私密权限 `0o600` 落盘；修复 AI 服务商「测试连接」并发重入与过期结果覆写；完善 DSH 旧版无标记配置卸载与 MCP/CLI 实时抓包异常透传。
+- **Follow Stream 与 Windows CI 修复**：修复多层 L7（`SDP + SIP`）报文在追踪流文本模式下仅截取内层载荷的问题；修复 Windows CI 单元测试 `cli_detect` 模拟可执行文件未带 `.exe` 后缀的断言失败。
+
+---
+
 ## [v0.1.4] - 2026-12-24
 
 ### Desktop & OS Integration / 桌面端与系统集成修复
