@@ -15,7 +15,7 @@ env:
 jobs:
   build-macos:
     name: Build (macOS arm64 + x86_64)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
