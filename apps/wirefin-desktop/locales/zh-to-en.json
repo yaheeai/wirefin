@@ -329,6 +329,8 @@
   "乱序": "Out-of-Order",
   "RTP 丢包": "RTP Loss",
   "帧截断": "Truncated",
+  "证书与 JA3": "Cert & JA3",
+  "流内分析": "Flow Analysis",
   "4xx 错误": "4xx Error",
   "TLS 告警": "TLS Alert",
   "DNS 错误": "DNS Error",

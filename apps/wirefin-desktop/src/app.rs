@@ -864,6 +864,7 @@ pub(crate) struct WirefinApp {
     collapsed_stages: BTreeSet<StageId>,
     /// 单包抽屉中用户手动切换展开/折叠的层（按当前选中包的 LayerLevel 维度记录，避免内存随包数膨胀）。
     toggled_layers: BTreeSet<LayerLevel>,
+    expanded_layer_fields: BTreeSet<LayerLevel>,
     selection: SelectionState,
     ai_open: bool,
     ai_settings: AiSettings,
@@ -1347,6 +1348,7 @@ impl WirefinApp {
             pinned_flows: BTreeSet::new(),
             collapsed_stages: BTreeSet::new(),
             toggled_layers: BTreeSet::new(),
+            expanded_layer_fields: BTreeSet::new(),
             selection,
             ai_open: false,
             ai_settings: initial_ai_settings,
@@ -4183,6 +4185,13 @@ impl WirefinApp {
     fn toggle_layer(&mut self, level: LayerLevel, cx: &mut Context<Self>) {
         if !self.toggled_layers.remove(&level) {
             self.toggled_layers.insert(level);
+        }
+        cx.notify();
+    }
+
+    fn toggle_layer_fields(&mut self, level: LayerLevel, cx: &mut Context<Self>) {
+        if !self.expanded_layer_fields.remove(&level) {
+            self.expanded_layer_fields.insert(level);
         }
         cx.notify();
     }
@@ -11067,8 +11076,27 @@ impl WirefinApp {
                 );
 
             if open && !layer.fields.is_empty() {
+                let (primary_indices, secondary_indices) =
+                    partition_layer_fields(&layer, pkt.direction);
+                let has_secondary = !secondary_indices.is_empty();
+                let secondary_has_focus = secondary_indices.iter().any(|&fi| {
+                    let f = &layer.fields[fi];
+                    matches!(f.source, ByteSource::Frame) && focus_range == Some(f.byte_range)
+                });
+                let details_expanded = !has_secondary
+                    || secondary_has_focus
+                    || self.expanded_layer_fields.contains(&level);
+                let visible_indices: Vec<usize> = if details_expanded {
+                    (0..layer.fields.len()).collect()
+                } else {
+                    primary_indices
+                };
+                let visible_count = visible_indices.len();
+
                 let mut fields_box = v_flex().w_full();
-                for (fi, field) in layer.fields.iter().enumerate() {
+                for (vis_pos, fi) in visible_indices.into_iter().enumerate() {
+                    let field = &layer.fields[fi];
+                    let is_card_bottom = !has_secondary && vis_pos + 1 == visible_count;
                     let fr = field.byte_range;
                     let fsrc = field.source;
                     let flabel = format!("{} · {}: {}", level.label(), field.name, field.value);
@@ -11111,6 +11139,7 @@ impl WirefinApp {
                                 .gap(px(2.))
                                 .border_t_1()
                                 .border_color(border)
+                                .when(is_card_bottom, |el| el.rounded_b(tokens::RADIUS_SM))
                                 .bg(row_bg)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _window, cx| match fsrc {
@@ -11210,6 +11239,7 @@ impl WirefinApp {
                                 .gap_2()
                                 .border_t_1()
                                 .border_color(border)
+                                .when(is_card_bottom, |el| el.rounded_b(tokens::RADIUS_SM))
                                 .bg(row_bg)
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _window, cx| match fsrc {
@@ -11271,24 +11301,60 @@ impl WirefinApp {
                         );
                     }
                 }
-                // Cap tall protocol layers (> 10 fields) with an inner scrollbar so no single layer
-                // can push the rest of the OSI stack off screen.
-                if layer.fields.len() > 10 {
-                    card = card.child(
-                        div()
+                if has_secondary {
+                    let hidden_count = secondary_indices.len();
+                    let hidden_hint =
+                        summarize_hidden_layer_fields(&layer.fields, &secondary_indices);
+                    let toggle_label = if details_expanded {
+                        crate::tr_fmt!(
+                            "▾ 收起次要字段（{} 项）",
+                            "▾ Hide extra fields ({})",
+                            hidden_count
+                        )
+                    } else {
+                        crate::tr_fmt!("▸ 展开其余 {} 项", "▸ Show {} more fields", hidden_count)
+                    };
+                    fields_box = fields_box.child(
+                        h_flex()
+                            .id(("layer-fields-toggle", layer_uid))
                             .w_full()
-                            .h_auto()
-                            .max_h(px(280.))
-                            .overflow_y_scrollbar()
-                            .id(SharedString::from(format!(
-                                "layer-fields-scroll-{}-{layer_uid}",
-                                pkt.id.0
-                            )))
-                            .child(fields_box),
+                            .px_3()
+                            .py(tokens::SPACE_1)
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .justify_between()
+                            .border_t_1()
+                            .border_color(border)
+                            .rounded_b(tokens::RADIUS_SM)
+                            .bg(pal.surface)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.surface_hover))
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.toggle_layer_fields(level, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if details_expanded { muted } else { pal.blue })
+                                    .child(SharedString::from(toggle_label)),
+                            )
+                            .when(!details_expanded && !hidden_hint.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_right()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .text_color(pal.faint)
+                                        .child(SharedString::from(hidden_hint)),
+                                )
+                            }),
                     );
-                } else {
-                    card = card.child(fields_box);
                 }
+                card = card.child(fields_box);
             }
             let indent = (display_idx.min(4) as f32) * 10.0;
             tree = tree.child(
@@ -21150,6 +21216,208 @@ fn is_derived_analysis_field(name: &str) -> bool {
     )
 }
 
+const LAYER_COMPACT_FIELD_LIMIT: usize = 6;
+
+fn is_core_layer_field(level: LayerLevel, name: &str) -> bool {
+    match level {
+        LayerLevel::L1 => matches!(
+            name,
+            "Frame Number"
+                | "Protocols in Frame"
+                | "Wire Length"
+                | "Captured Length"
+                | "Interface"
+                | "Process"
+        ),
+        LayerLevel::L2 => matches!(
+            name,
+            "Source MAC"
+                | "Destination MAC"
+                | "EtherType"
+                | "VLAN ID"
+                | "Opcode"
+                | "Sender IP"
+                | "Target IP"
+        ),
+        LayerLevel::L3 => matches!(
+            name,
+            "Source IP"
+                | "Destination IP"
+                | "Protocol"
+                | "Next Header"
+                | "TTL"
+                | "Hop Limit"
+                | "Total Length"
+                | "Payload Length"
+                | "Flags"
+        ),
+        LayerLevel::L4 => matches!(
+            name,
+            "Source Port"
+                | "Destination Port"
+                | "Flags"
+                | "Sequence"
+                | "Ack"
+                | "Window"
+                | "Length"
+                | "Payload Length"
+                | "Type"
+                | "Code"
+        ),
+        LayerLevel::L7 => matches!(
+            name,
+            "Record Type"
+                | "TLS Version"
+                | "TLCP Version"
+                | "Handshake Type"
+                | "SNI"
+                | "ALPN"
+                | "Cipher Suite"
+                | "Alert Level"
+                | "Alert Description"
+                | "JA3 Fingerprint"
+                | "Certificate Subject"
+                | "Method"
+                | "Status"
+                | "Status Code"
+                | "Path"
+                | "URL"
+                | "Host"
+                | "Request-URI"
+                | "From"
+                | "To"
+                | "Call-ID"
+                | "CSeq"
+                | "Content-Type"
+                | "Type"
+                | "Response Code"
+                | "Query"
+                | "Answer"
+                | "SSRC"
+                | "Payload Type"
+                | "Codec"
+                | "Packet Loss"
+                | "Jitter"
+                | "SIP Call-ID"
+                | "Command"
+                | "SQL"
+                | "API Key"
+                | "Topic"
+                | "Request in Frame"
+                | "Response Time"
+        ),
+    }
+}
+
+/// Partitions a protocol layer's fields into `(primary_indices, secondary_indices)` for progressive
+/// disclosure: anomaly fields are always promoted to `primary_indices` alongside up to 6 core
+/// fields, while secondary fields are collapsed behind a single disclosure row (never folding a
+/// single lonely field).
+fn partition_layer_fields(layer: &LayerNode, direction: Direction) -> (Vec<usize>, Vec<usize>) {
+    let total = layer.fields.len();
+    if total <= LAYER_COMPACT_FIELD_LIMIT + 1 {
+        return ((0..total).collect(), Vec::new());
+    }
+
+    let mut is_primary = vec![false; total];
+    for (idx, f) in layer.fields.iter().enumerate() {
+        if classify_field_anomaly(&layer.title, &f.name, &f.value, direction).is_some() {
+            is_primary[idx] = true;
+        }
+    }
+
+    let mut non_anom_primary = 0usize;
+    for (idx, f) in layer.fields.iter().enumerate() {
+        if non_anom_primary >= LAYER_COMPACT_FIELD_LIMIT {
+            break;
+        }
+        if !is_primary[idx] && is_core_layer_field(layer.level, &f.name) {
+            is_primary[idx] = true;
+            non_anom_primary += 1;
+        }
+    }
+    for (idx, flag) in is_primary.iter_mut().enumerate() {
+        if non_anom_primary >= LAYER_COMPACT_FIELD_LIMIT {
+            break;
+        }
+        let _ = idx;
+        if !*flag {
+            *flag = true;
+            non_anom_primary += 1;
+        }
+    }
+
+    let primary: Vec<usize> = (0..total).filter(|&i| is_primary[i]).collect();
+    let secondary: Vec<usize> = (0..total).filter(|&i| !is_primary[i]).collect();
+    if secondary.len() <= 1 {
+        return ((0..total).collect(), Vec::new());
+    }
+    (primary, secondary)
+}
+
+/// Builds a compact group/field summary hint for the collapsed disclosure row inside a layer card.
+fn summarize_hidden_layer_fields(
+    fields: &[wirefin_core::FieldSpan],
+    secondary_indices: &[usize],
+) -> String {
+    let mut tcp_options = 0usize;
+    let mut sdp_attrs = 0usize;
+    let mut cert_or_ja3 = 0usize;
+    let mut derived = 0usize;
+    let mut dns_rrs = 0usize;
+
+    for &idx in secondary_indices {
+        let name = fields[idx].name.as_str();
+        if name.starts_with("Option ·") {
+            tcp_options += 1;
+        } else if name.starts_with("SDP ·") {
+            sdp_attrs += 1;
+        } else if name.starts_with("Certificate ") || name.starts_with("JA3 ") {
+            cert_or_ja3 += 1;
+        } else if is_derived_analysis_field(name) {
+            derived += 1;
+        } else if name.starts_with("Answer ·")
+            || name.starts_with("Authority ·")
+            || name.starts_with("Additional ·")
+            || name == "EDNS0"
+        {
+            dns_rrs += 1;
+        }
+    }
+
+    let mut groups: Vec<String> = Vec::new();
+    if tcp_options > 0 {
+        groups.push(crate::tr_fmt!("{} 项 Options", "{} Options", tcp_options));
+    }
+    if sdp_attrs > 0 {
+        groups.push(crate::tr_fmt!("{} 项 SDP", "{} SDP", sdp_attrs));
+    }
+    if cert_or_ja3 > 0 {
+        groups.push(crate::i18n::tr("证书与 JA3").to_string());
+    }
+    if dns_rrs > 0 {
+        groups.push(crate::tr_fmt!("{} 条 DNS 记录", "{} DNS RRs", dns_rrs));
+    }
+    if derived > 0 {
+        groups.push(crate::i18n::tr("流内分析").to_string());
+    }
+
+    if !groups.is_empty() {
+        return groups.into_iter().take(3).collect::<Vec<_>>().join(" · ");
+    }
+
+    let preview: Vec<&str> = secondary_indices
+        .iter()
+        .take(3)
+        .map(|&i| fields[i].name.as_str())
+        .collect();
+    if secondary_indices.len() > 3 {
+        format!("{}…", preview.join("、"))
+    } else {
+        preview.join("、")
+    }
+}
+
 fn classify_field_anomaly(
     layer_title: &str,
     field_name: &str,
@@ -21724,5 +21992,53 @@ mod tests {
         assert!(plain.contains("120.226.165.140:443"));
         assert!(plain.contains("DNS  |  12ms"));
         assert!(plain.contains("tcpdump -i en0 port 443"));
+    }
+
+    #[test]
+    fn partitions_tall_layer_fields_promoting_anomalies_and_summarizing_groups() {
+        let mk = |name: &str, value: &str| wirefin_core::FieldSpan {
+            name: name.to_string(),
+            value: value.to_string(),
+            byte_range: wirefin_core::ByteRange::new(0, 1),
+            source: ByteSource::Frame,
+        };
+        let layer = LayerNode {
+            level: LayerLevel::L4,
+            title: "TCP (64708 -> 5901) [SYN]".to_string(),
+            byte_range: wirefin_core::ByteRange::new(34, 78),
+            source: ByteSource::Frame,
+            fields: vec![
+                mk("Source Port", "64708"),
+                mk("Destination Port", "5901"),
+                mk("Sequence", "1705290744"),
+                mk("Ack", "0"),
+                mk("Header Length", "44 bytes"),
+                mk("Flags", "0x02 (SYN)"),
+                mk("Window", "65535"),
+                mk("Checksum", "0xa3e1"),
+                mk("Payload Length", "0 B"),
+                mk("Option · MSS", "1460 bytes"),
+                mk("Option · Window Scale", "shift=6 (×64)"),
+                mk("Option · Timestamps", "TSval=1847012891, TSecr=0"),
+                mk("Relative Seq", "0"),
+                mk("TCP Analysis", "Retransmission of #12"),
+            ],
+        };
+
+        let (primary, secondary) = partition_layer_fields(&layer, Direction::Retransmission);
+        let primary_names: Vec<&str> = primary
+            .iter()
+            .map(|&i| layer.fields[i].name.as_str())
+            .collect();
+        // Anomaly field `TCP Analysis` must always be promoted into primary even though it's last.
+        assert!(primary_names.contains(&"TCP Analysis"));
+        assert!(primary_names.contains(&"Source Port"));
+        assert!(primary_names.contains(&"Flags"));
+        assert_eq!(primary.len() + secondary.len(), layer.fields.len());
+        assert!(!secondary.is_empty());
+
+        let hint = summarize_hidden_layer_fields(&layer.fields, &secondary);
+        assert!(hint.contains("3 项 Options") || hint.contains("3 Options"));
+        assert!(hint.contains("流内分析") || hint.contains("Flow Analysis"));
     }
 }
