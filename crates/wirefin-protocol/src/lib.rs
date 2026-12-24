@@ -14,6 +14,7 @@ pub mod postgres;
 pub mod protobuf;
 pub mod reassembly;
 pub mod redis;
+pub mod rtp;
 pub mod sip;
 pub mod transaction;
 pub mod websocket;
@@ -57,6 +58,9 @@ pub use reassembly::{
     reassemble_tcp_flow, reassemble_udp_flow,
 };
 pub use redis::{dissect_redis_streams, looks_like_redis, looks_like_redis_packet};
+pub use rtp::{
+    RtpParsed, SdpMediaEndpoint, dissect_rtp_or_rtcp, is_valid_rtp_v2_header, resolve_rtp_codec,
+};
 pub use sip::{
     SdpMedia, SdpSession, SipDissector, dissect_sip_streams, looks_like_sip, looks_like_sip_packet,
     parse_sdp,
@@ -260,6 +264,8 @@ pub struct ParsedPacket {
     pub tcp_flags: Option<TcpFlags>,
     pub tcp_seq: Option<u32>,
     pub tcp_ack: Option<u32>,
+    pub tcp_wscale: Option<u8>,
+    pub tcp_mss: Option<u16>,
     pub l7_meta: L7Meta,
 }
 
@@ -281,6 +287,7 @@ pub fn parse_packet(
                 transport,
                 src_port: src.port,
                 dst_port: dst.port,
+                timestamp_ns: raw.timestamp_ns,
             };
             let out = dissect_builtin_l7(&ctx);
             let proto = out
@@ -325,6 +332,49 @@ pub fn parse_packet(
         (s, None, None, L7Meta::default())
     };
 
+    // Enrich L1 Frame layer with Frame Number, Protocols in Frame, Interface, and Process.
+    let proto_chain = build_protocols_in_frame(&lower.layers_bottom_up, raw.link_type);
+    if let Some(frame_layer) = lower
+        .layers_bottom_up
+        .iter_mut()
+        .find(|l| l.level == wirefin_core::LayerLevel::L1)
+    {
+        let full_range = frame_layer.byte_range;
+        frame_layer.fields.insert(
+            0,
+            wirefin_core::FieldSpan {
+                name: "Frame Number".to_string(),
+                value: frame_no.to_string(),
+                byte_range: full_range,
+                source: wirefin_core::ByteSource::Frame,
+            },
+        );
+        if !proto_chain.is_empty() {
+            frame_layer.fields.push(wirefin_core::FieldSpan {
+                name: "Protocols in Frame".to_string(),
+                value: proto_chain,
+                byte_range: full_range,
+                source: wirefin_core::ByteSource::Frame,
+            });
+        }
+        if let Some(ref iface) = raw.iface {
+            frame_layer.fields.push(wirefin_core::FieldSpan {
+                name: "Interface".to_string(),
+                value: iface.clone(),
+                byte_range: full_range,
+                source: wirefin_core::ByteSource::Frame,
+            });
+        }
+        if let Some(ref proc_info) = raw.process {
+            frame_layer.fields.push(wirefin_core::FieldSpan {
+                name: "Process".to_string(),
+                value: format!("{} (PID {})", proc_info.name, proc_info.pid),
+                byte_range: full_range,
+                source: wirefin_core::ByteSource::Frame,
+            });
+        }
+    }
+
     // Flip outer-to-inner dissection into strictly top-down `L7 -> L4 -> L3 -> L2 -> L1`.
     lower.layers_bottom_up.reverse();
 
@@ -361,8 +411,91 @@ pub fn parse_packet(
         tcp_flags: lower.tcp_flags,
         tcp_seq: lower.tcp_seq,
         tcp_ack: lower.tcp_ack,
+        tcp_wscale: lower.tcp_wscale,
+        tcp_mss: lower.tcp_mss,
         l7_meta,
     })
+}
+
+fn build_protocols_in_frame(
+    layers_bottom_up: &[wirefin_core::LayerNode],
+    link_type: wirefin_core::LinkType,
+) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    for layer in layers_bottom_up {
+        let t = layer.title.as_str();
+        match layer.level {
+            wirefin_core::LayerLevel::L1 => {}
+            wirefin_core::LayerLevel::L2 => {
+                match link_type {
+                    wirefin_core::LinkType::Ethernet => parts.push("eth"),
+                    wirefin_core::LinkType::NullLoopback | wirefin_core::LinkType::Loop => {
+                        parts.push("null")
+                    }
+                    wirefin_core::LinkType::LinuxSll | wirefin_core::LinkType::LinuxSll2 => {
+                        parts.push("sll")
+                    }
+                    wirefin_core::LinkType::RawIp => parts.push("raw"),
+                    wirefin_core::LinkType::Unknown(_) => parts.push("l2"),
+                }
+                if layer.fields.iter().any(|f| f.name.starts_with("VLAN ID")) {
+                    parts.push("vlan");
+                }
+            }
+            wirefin_core::LayerLevel::L3 => {
+                if t.starts_with("IPv4") {
+                    parts.push("ip");
+                } else if t.starts_with("IPv6") {
+                    parts.push("ipv6");
+                } else if t.starts_with("ARP") {
+                    parts.push("arp");
+                }
+            }
+            wirefin_core::LayerLevel::L4 => {
+                if t.starts_with("TCP") {
+                    parts.push("tcp");
+                } else if t.starts_with("UDP") {
+                    parts.push("udp");
+                } else if t.starts_with("ICMPv6") {
+                    parts.push("icmpv6");
+                } else if t.starts_with("ICMP") {
+                    parts.push("icmp");
+                }
+            }
+            wirefin_core::LayerLevel::L7 => {
+                if t.starts_with("DNS") {
+                    parts.push("dns");
+                } else if t.starts_with("TLS") || t.starts_with("TLCP") {
+                    parts.push("tls");
+                } else if t.starts_with("HTTP/2") {
+                    parts.push("http2");
+                } else if t.starts_with("gRPC") {
+                    parts.push("grpc");
+                } else if t.starts_with("HTTP") {
+                    parts.push("http");
+                } else if t.starts_with("SIP") {
+                    parts.push("sip");
+                } else if t.starts_with("SDP") {
+                    parts.push("sdp");
+                } else if t.starts_with("RTCP") {
+                    parts.push("rtcp");
+                } else if t.starts_with("TCP/RTP") || t.starts_with("RTP") {
+                    parts.push("rtp");
+                } else if t.starts_with("MySQL") {
+                    parts.push("mysql");
+                } else if t.starts_with("PostgreSQL") {
+                    parts.push("pgsql");
+                } else if t.starts_with("Redis") {
+                    parts.push("redis");
+                } else if t.starts_with("Oracle") {
+                    parts.push("tns");
+                } else if t.starts_with("Kafka") {
+                    parts.push("kafka");
+                }
+            }
+        }
+    }
+    parts.join(":")
 }
 
 #[cfg(test)]
@@ -589,5 +722,320 @@ mod tests {
         assert_eq!(parsed.app_proto, AppProto::Tls);
         assert_eq!(parsed.l7_meta.tls_sni.as_deref(), Some("api.example.com"));
         assert!(parsed.decoded.summary.contains("SNI=api.example.com"));
+
+        // Verify L1 Protocols in Frame, Frame Number, Interface
+        let l1 = parsed
+            .decoded
+            .layers
+            .iter()
+            .find(|l| l.level == LayerLevel::L1)
+            .unwrap();
+        assert!(
+            l1.fields
+                .iter()
+                .any(|f| f.name == "Frame Number" && f.value == "4")
+        );
+        assert!(
+            l1.fields
+                .iter()
+                .any(|f| f.name == "Protocols in Frame" && f.value == "eth:ip:tcp:tls")
+        );
+        assert!(
+            l1.fields
+                .iter()
+                .any(|f| f.name == "Interface" && f.value == "lo0")
+        );
+    }
+
+    #[test]
+    fn parses_dns_srv_naptr_cname_txt_and_edns0_opt_with_rcode() {
+        let mut dns = Vec::new();
+        dns.extend_from_slice(&0x5678u16.to_be_bytes());
+        dns.extend_from_slice(&0x8183u16.to_be_bytes()); // Response, RD, RA, NXDOMAIN (3)
+        dns.extend_from_slice(&1u16.to_be_bytes()); // qd
+        dns.extend_from_slice(&4u16.to_be_bytes()); // an
+        dns.extend_from_slice(&0u16.to_be_bytes()); // ns
+        dns.extend_from_slice(&1u16.to_be_bytes()); // ar (OPT)
+        // Question: _sip._udp.example.com SRV
+        dns.extend_from_slice(&[
+            4, b'_', b's', b'i', b'p', 4, b'_', b'u', b'd', b'p', 7, b'e', b'x', b'a', b'm', b'p',
+            b'l', b'e', 3, b'c', b'o', b'm', 0,
+        ]);
+        dns.extend_from_slice(&33u16.to_be_bytes());
+        dns.extend_from_slice(&1u16.to_be_bytes());
+        // Answer 1: CNAME -> sip.example.com
+        dns.extend_from_slice(&[0xc0, 0x0c]);
+        dns.extend_from_slice(&5u16.to_be_bytes());
+        dns.extend_from_slice(&1u16.to_be_bytes());
+        dns.extend_from_slice(&300u32.to_be_bytes());
+        let cname_target = [3, b's', b'i', b'p', 0xc0, 0x16];
+        dns.extend_from_slice(&(cname_target.len() as u16).to_be_bytes());
+        dns.extend_from_slice(&cname_target);
+        // Answer 2: TXT "v=spf1"
+        dns.extend_from_slice(&[0xc0, 0x0c]);
+        dns.extend_from_slice(&16u16.to_be_bytes());
+        dns.extend_from_slice(&1u16.to_be_bytes());
+        dns.extend_from_slice(&60u32.to_be_bytes());
+        dns.extend_from_slice(&7u16.to_be_bytes());
+        dns.extend_from_slice(&[6, b'v', b'=', b's', b'p', b'f', b'1']);
+        // Answer 3: SRV prio=10 weight=20 port=5060 target=sip.example.com
+        dns.extend_from_slice(&[0xc0, 0x0c]);
+        dns.extend_from_slice(&33u16.to_be_bytes());
+        dns.extend_from_slice(&1u16.to_be_bytes());
+        dns.extend_from_slice(&120u32.to_be_bytes());
+        let srv_rdlen = 6 + cname_target.len();
+        dns.extend_from_slice(&(srv_rdlen as u16).to_be_bytes());
+        dns.extend_from_slice(&10u16.to_be_bytes());
+        dns.extend_from_slice(&20u16.to_be_bytes());
+        dns.extend_from_slice(&5060u16.to_be_bytes());
+        dns.extend_from_slice(&cname_target);
+        // Answer 4: NAPTR order=100 pref=50 flags="S" service="SIP+D2U" regexp="" repl=sip.example.com
+        dns.extend_from_slice(&[0xc0, 0x0c]);
+        dns.extend_from_slice(&35u16.to_be_bytes());
+        dns.extend_from_slice(&1u16.to_be_bytes());
+        dns.extend_from_slice(&120u32.to_be_bytes());
+        let mut naptr = Vec::new();
+        naptr.extend_from_slice(&100u16.to_be_bytes());
+        naptr.extend_from_slice(&50u16.to_be_bytes());
+        naptr.extend_from_slice(&[1, b'S']);
+        naptr.extend_from_slice(&[7, b'S', b'I', b'P', b'+', b'D', b'2', b'U']);
+        naptr.push(0); // empty regexp
+        naptr.extend_from_slice(&cname_target);
+        dns.extend_from_slice(&(naptr.len() as u16).to_be_bytes());
+        dns.extend_from_slice(&naptr);
+        // Additional: EDNS0 OPT (41), UDP payload 4096, DO=1
+        dns.push(0);
+        dns.extend_from_slice(&41u16.to_be_bytes());
+        dns.extend_from_slice(&4096u16.to_be_bytes());
+        dns.extend_from_slice(&0x0000_8000_u32.to_be_bytes()); // DO=1
+        dns.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&53u16.to_be_bytes());
+        udp.extend_from_slice(&54322u16.to_be_bytes());
+        udp.extend_from_slice(&((8 + dns.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&0u16.to_be_bytes());
+        udp.extend_from_slice(&dns);
+
+        let raw = build_ipv4_frame(LinkType::Ethernet, 17, [8, 8, 8, 8], [192, 168, 1, 2], &udp);
+        let parsed = parse_packet(&raw, 5, 0, 0).expect("should parse DNS");
+        let l7 = parsed
+            .decoded
+            .layers
+            .iter()
+            .find(|l| l.level == LayerLevel::L7)
+            .unwrap();
+        assert!(
+            l7.fields
+                .iter()
+                .any(|f| f.name == "Response Code" && f.value == "3 (NXDOMAIN)")
+        );
+        assert!(l7.fields.iter().any(|f| f.name == "Flags"
+            && f.value.contains("RD")
+            && f.value.contains("RA")
+            && f.value.contains("NXDOMAIN")));
+        assert!(
+            l7.fields
+                .iter()
+                .any(|f| f.name.contains("CNAME") && f.value == "sip.example.com")
+        );
+        assert!(
+            l7.fields
+                .iter()
+                .any(|f| f.name.contains("TXT") && f.value == "v=spf1")
+        );
+        assert!(l7.fields.iter().any(|f| {
+            f.name.contains("SRV")
+                && f.value
+                    .contains("prio=10 weight=20 port=5060 target=sip.example.com")
+        }));
+        assert!(l7.fields.iter().any(|f| {
+            f.name.contains("NAPTR")
+                && f.value
+                    .contains("order=100 pref=50 flags=\"S\" service=\"SIP+D2U\"")
+        }));
+        assert!(
+            l7.fields
+                .iter()
+                .any(|f| f.name.contains("OPT (EDNS0)")
+                    && f.value.contains("UDP Payload=4096, DO=1"))
+        );
+    }
+
+    fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if val.len() < 128 {
+            out.push(val.len() as u8);
+        } else if val.len() < 256 {
+            out.push(0x81);
+            out.push(val.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((val.len() >> 8) as u8);
+            out.push((val.len() & 0xff) as u8);
+        }
+        out.extend_from_slice(val);
+        out
+    }
+
+    #[test]
+    fn parses_tls_ja3_excluding_grease_and_x509_server_cert_summary() {
+        // 1. ClientHello with GREASE cipher/ext/group
+        let mut exts = Vec::new();
+        exts.extend_from_slice(&0x0a0au16.to_be_bytes()); // GREASE ext
+        exts.extend_from_slice(&0u16.to_be_bytes());
+        exts.extend_from_slice(&0x000au16.to_be_bytes()); // supported_groups
+        exts.extend_from_slice(&6u16.to_be_bytes());
+        exts.extend_from_slice(&4u16.to_be_bytes());
+        exts.extend_from_slice(&0x2a2au16.to_be_bytes()); // GREASE group
+        exts.extend_from_slice(&0x001du16.to_be_bytes()); // x25519 (29)
+        exts.extend_from_slice(&0x000bu16.to_be_bytes()); // ec_point_formats
+        exts.extend_from_slice(&2u16.to_be_bytes());
+        exts.push(1);
+        exts.push(0);
+
+        let mut hs = vec![0x01, 0, 0, 0, 0x03, 0x03];
+        hs.extend_from_slice(&[0u8; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&4u16.to_be_bytes());
+        hs.extend_from_slice(&0x1a1au16.to_be_bytes()); // GREASE cipher
+        hs.extend_from_slice(&0x1301u16.to_be_bytes()); // 4865
+        hs.push(1);
+        hs.push(0);
+        hs.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hs.extend_from_slice(&exts);
+        let blen = hs.len() - 4;
+        hs[1..4].copy_from_slice(&[(blen >> 16) as u8, (blen >> 8) as u8, blen as u8]);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        let tcp = build_tcp(51000, 443, TcpFlags::PSH | TcpFlags::ACK, &rec);
+        let raw = build_ipv4_frame(LinkType::Ethernet, 6, [10, 0, 0, 1], [10, 0, 0, 2], &tcp);
+        let p = parse_packet(&raw, 1, 0, 0).unwrap();
+        let l7 = p
+            .decoded
+            .layers
+            .iter()
+            .find(|l| l.level == LayerLevel::L7)
+            .unwrap();
+        let ja3_full = &l7
+            .fields
+            .iter()
+            .find(|f| f.name == "JA3 Fullstring")
+            .unwrap()
+            .value;
+        assert_eq!(ja3_full, "771,4865,10-11,29,0");
+        let ja3_hash = &l7
+            .fields
+            .iter()
+            .find(|f| f.name == "JA3 Fingerprint")
+            .unwrap()
+            .value;
+        assert_eq!(ja3_hash.len(), 32);
+
+        // 2. TLS 1.2 ServerHello + Certificate (multi-handshake record) with expired cert
+        let cn_atv = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                der_tlv(0x0c, b"api.expired.test"),
+            ]
+            .concat(),
+        );
+        let name_seq = der_tlv(0x30, &der_tlv(0x31, &cn_atv));
+        let issuer_atv = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x06, &[0x55, 0x04, 0x03]),
+                der_tlv(0x0c, b"Test Root CA"),
+            ]
+            .concat(),
+        );
+        let issuer_seq = der_tlv(0x30, &der_tlv(0x31, &issuer_atv));
+        let validity = der_tlv(
+            0x30,
+            &[
+                der_tlv(0x17, b"220101000000Z"),
+                der_tlv(0x17, b"230101000000Z"),
+            ]
+            .concat(),
+        );
+        let san_seq = der_tlv(0x30, &der_tlv(0x82, b"*.expired.test"));
+        let san_ext = der_tlv(
+            0x30,
+            &[der_tlv(0x06, &[0x55, 0x1d, 0x11]), der_tlv(0x04, &san_seq)].concat(),
+        );
+        let exts_wrap = der_tlv(0xa3, &der_tlv(0x30, &san_ext));
+        let mut tbs_body = Vec::new();
+        tbs_body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x02, &[2]))); // v3
+        tbs_body.extend_from_slice(&der_tlv(0x02, &[1])); // serial
+        tbs_body.extend_from_slice(&der_tlv(0x30, &[])); // sig alg
+        tbs_body.extend_from_slice(&issuer_seq);
+        tbs_body.extend_from_slice(&validity);
+        tbs_body.extend_from_slice(&name_seq);
+        tbs_body.extend_from_slice(&der_tlv(0x30, &[])); // spki
+        tbs_body.extend_from_slice(&exts_wrap);
+        let cert_der = der_tlv(0x30, &der_tlv(0x30, &tbs_body));
+
+        let mut cert_hs_body = Vec::new();
+        let list_len = 3 + cert_der.len();
+        cert_hs_body.extend_from_slice(&[
+            (list_len >> 16) as u8,
+            (list_len >> 8) as u8,
+            list_len as u8,
+        ]);
+        cert_hs_body.extend_from_slice(&[
+            (cert_der.len() >> 16) as u8,
+            (cert_der.len() >> 8) as u8,
+            cert_der.len() as u8,
+        ]);
+        cert_hs_body.extend_from_slice(&cert_der);
+
+        let mut sh_and_cert = vec![0x02, 0, 0, 38, 0x03, 0x03];
+        sh_and_cert.extend_from_slice(&[0u8; 32]);
+        sh_and_cert.push(0); // sid len
+        sh_and_cert.extend_from_slice(&0xc02fu16.to_be_bytes());
+        sh_and_cert.push(0);
+        // Append Certificate handshake
+        sh_and_cert.push(0x0b);
+        sh_and_cert.extend_from_slice(&[
+            (cert_hs_body.len() >> 16) as u8,
+            (cert_hs_body.len() >> 8) as u8,
+            cert_hs_body.len() as u8,
+        ]);
+        sh_and_cert.extend_from_slice(&cert_hs_body);
+
+        let mut crec = vec![0x16, 0x03, 0x03];
+        crec.extend_from_slice(&(sh_and_cert.len() as u16).to_be_bytes());
+        crec.extend_from_slice(&sh_and_cert);
+        let ctcp = build_tcp(443, 51000, TcpFlags::PSH | TcpFlags::ACK, &crec);
+        let mut craw = build_ipv4_frame(LinkType::Ethernet, 6, [10, 0, 0, 2], [10, 0, 0, 1], &ctcp);
+        craw.timestamp_ns = 1_735_689_600_000_000_000; // 2025-01-01 (> 2023-01-01)
+        let cp = parse_packet(&craw, 2, 0, 0).unwrap();
+        let cl7 = cp
+            .decoded
+            .layers
+            .iter()
+            .find(|l| l.level == LayerLevel::L7)
+            .unwrap();
+        assert!(
+            cl7.fields
+                .iter()
+                .any(|f| f.name == "Certificate Subject" && f.value == "CN=api.expired.test")
+        );
+        assert!(
+            cl7.fields
+                .iter()
+                .any(|f| f.name == "Certificate Issuer" && f.value == "CN=Test Root CA")
+        );
+        assert!(
+            cl7.fields
+                .iter()
+                .any(|f| f.name == "Certificate SAN" && f.value == "*.expired.test")
+        );
+        assert!(
+            cl7.fields.iter().any(|f| f.name == "Certificate Validity"
+                && f.value == "2022-01-01 ~ 2023-01-01 (Expired)")
+        );
     }
 }

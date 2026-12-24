@@ -964,6 +964,88 @@ pub fn find_correlated_sip_flows(flows: &[FlowChain], target: &FlowChain) -> Vec
     out
 }
 
+/// Extracts linked SIP signaling flow ID and Call-IDs recorded on an RTP/RTCP media flow.
+pub fn extract_rtp_sip_links(flow: &FlowChain) -> (Option<FlowId>, Vec<String>) {
+    let mut sip_flow_id: Option<FlowId> = None;
+    let mut call_ids = Vec::new();
+    for st in &flow.stages {
+        for pkt in &st.packets {
+            for layer in &pkt.layers {
+                if layer.level != LayerLevel::L7 {
+                    continue;
+                }
+                for field in &layer.fields {
+                    if field.name == "SIP Signaling Flow"
+                        && sip_flow_id.is_none()
+                        && let Some(num) = field
+                            .value
+                            .trim()
+                            .strip_prefix('#')
+                            .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        sip_flow_id = Some(FlowId(num));
+                    } else if field.name == "SIP Call-ID" {
+                        let cid = field.value.trim();
+                        if !cid.is_empty() && !call_ids.iter().any(|c| c == cid) {
+                            call_ids.push(cid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (sip_flow_id, call_ids)
+}
+
+/// Finds all RTP/RTCP/GB28181-PS media flows negotiated by `sip_flow`.
+pub fn find_correlated_rtp_flows(flows: &[FlowChain], sip_flow: &FlowChain) -> Vec<FlowId> {
+    if sip_flow.app_proto != AppProto::Sip {
+        return Vec::new();
+    }
+    let sip_cids = extract_sip_call_ids(sip_flow);
+    let mut out = Vec::new();
+    for f in flows {
+        if f.id == sip_flow.id || f.app_proto != AppProto::Rtp {
+            continue;
+        }
+        let (linked_fid, rtp_cids) = extract_rtp_sip_links(f);
+        let id_match = linked_fid == Some(sip_flow.id);
+        let cid_match = rtp_cids
+            .iter()
+            .any(|cid| sip_cids.iter().any(|sc| sc == cid));
+        if id_match || cid_match {
+            out.push(f.id);
+        }
+    }
+    out
+}
+
+/// Finds the parent SIP signaling flow that negotiated `rtp_flow`.
+pub fn find_correlated_sip_for_rtp(flows: &[FlowChain], rtp_flow: &FlowChain) -> Option<FlowId> {
+    if rtp_flow.app_proto != AppProto::Rtp {
+        return None;
+    }
+    let (linked_fid, rtp_cids) = extract_rtp_sip_links(rtp_flow);
+    if let Some(fid) = linked_fid
+        && flows.iter().any(|f| f.id == fid)
+    {
+        return Some(fid);
+    }
+    if rtp_cids.is_empty() {
+        return None;
+    }
+    flows.iter().find_map(|f| {
+        if f.id == rtp_flow.id || f.app_proto != AppProto::Sip {
+            return None;
+        }
+        let scids = extract_sip_call_ids(f);
+        scids
+            .iter()
+            .any(|c| rtp_cids.iter().any(|rc| rc == c))
+            .then_some(f.id)
+    })
+}
+
 /// Extracts resolved IP addresses and queried domain names from a DNS flow.
 fn dns_flow_domains_and_ips(flow: &FlowChain) -> (Vec<String>, Vec<String>) {
     let mut domains = Vec::new();

@@ -935,4 +935,431 @@ mod tests {
             assert_ne!(f.app_proto, wirefin_core::AppProto::Sip);
         }
     }
+
+    fn eth_ipv4_tcp_full(
+        id: u64,
+        ts_ns: u64,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        options: &[u8],
+        payload: &[u8],
+    ) -> RawPacket {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0xaa; 6]);
+        frame.extend_from_slice(&[0xbb; 6]);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        let tcp_hdr_len = 20 + options.len();
+        let l4_len = tcp_hdr_len + payload.len();
+        frame.push(0x45);
+        frame.push(0x00);
+        frame.extend_from_slice(&((20 + l4_len) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 1, 0, 0, 64, 6, 0, 0]);
+        frame.extend_from_slice(&src_ip);
+        frame.extend_from_slice(&dst_ip);
+        frame.extend_from_slice(&sport.to_be_bytes());
+        frame.extend_from_slice(&dport.to_be_bytes());
+        frame.extend_from_slice(&seq.to_be_bytes());
+        frame.extend_from_slice(&ack.to_be_bytes());
+        frame.push(((tcp_hdr_len / 4) as u8) << 4);
+        frame.push(flags);
+        frame.extend_from_slice(&window.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(options);
+        frame.extend_from_slice(payload);
+        let len = frame.len() as u32;
+        RawPacket {
+            id: PacketId(id),
+            timestamp_ns: ts_ns,
+            link_type: LinkType::Ethernet,
+            wire_len: len,
+            data: Arc::from(frame),
+            process: None,
+            iface: Some("en0".to_string()),
+        }
+    }
+
+    #[test]
+    fn tcp_derived_analysis_and_l7_rtt_linkage() {
+        let c = [10, 0, 0, 2];
+        let s = [10, 0, 0, 10];
+        let t0 = 50_000_000_000u64;
+        let ws_opt = [3u8, 3, 7, 0]; // Window Scale shift=7 (×128) + EOL pad
+        let req = b"GET /ok HTTP/1.1\r\nHost: api.local\r\n\r\n";
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let pkts = vec![
+            eth_ipv4_tcp_full(
+                1,
+                t0,
+                c,
+                s,
+                52000,
+                80,
+                1000,
+                0,
+                TcpFlags::SYN,
+                512,
+                &ws_opt,
+                &[],
+            ),
+            eth_ipv4_tcp_full(
+                2,
+                t0 + 7_000_000,
+                s,
+                c,
+                80,
+                52000,
+                5000,
+                1001,
+                TcpFlags::SYN | TcpFlags::ACK,
+                512,
+                &ws_opt,
+                &[],
+            ),
+            eth_ipv4_tcp_full(
+                3,
+                t0 + 14_000_000,
+                c,
+                s,
+                52000,
+                80,
+                1001,
+                5001,
+                TcpFlags::ACK,
+                512,
+                &[],
+                &[],
+            ),
+            eth_ipv4_tcp_full(
+                4,
+                t0 + 15_000_000,
+                c,
+                s,
+                52000,
+                80,
+                1001,
+                5001,
+                TcpFlags::PSH | TcpFlags::ACK,
+                512,
+                &[],
+                req,
+            ),
+            // Retransmission of frame #4
+            eth_ipv4_tcp_full(
+                5,
+                t0 + 25_000_000,
+                c,
+                s,
+                52000,
+                80,
+                1001,
+                5001,
+                TcpFlags::PSH | TcpFlags::ACK,
+                512,
+                &[],
+                req,
+            ),
+            // Response ACKing frame #4/#5
+            eth_ipv4_tcp_full(
+                6,
+                t0 + 40_000_000,
+                s,
+                c,
+                80,
+                52000,
+                5001,
+                1001 + req.len() as u32,
+                TcpFlags::PSH | TcpFlags::ACK,
+                0,
+                &[],
+                resp,
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(flows.len(), 1);
+        let all_pkts: Vec<_> = flows[0]
+            .stages
+            .iter()
+            .flat_map(|s| s.packets.iter())
+            .collect();
+        // Frame 3: 3-way handshake ACK has iRTT=14.00ms, Relative Seq=1, Relative Ack=1, Calculated Window=65536
+        let f3_l4 = all_pkts[2]
+            .layers
+            .iter()
+            .find(|l| l.level == wirefin_core::LayerLevel::L4)
+            .unwrap();
+        assert!(
+            f3_l4
+                .fields
+                .iter()
+                .any(|f| f.name == "Initial RTT (iRTT)" && f.value == "14.00ms")
+        );
+        assert!(
+            f3_l4
+                .fields
+                .iter()
+                .any(|f| f.name == "Relative Seq" && f.value == "1")
+        );
+        assert!(
+            f3_l4
+                .fields
+                .iter()
+                .any(|f| f.name == "Relative Ack" && f.value == "1")
+        );
+        assert!(
+            f3_l4
+                .fields
+                .iter()
+                .any(|f| f.name == "Calculated Window" && f.value == "65536 (raw 512 × 128)")
+        );
+
+        // Frame 4: Bytes in Flight
+        let f4_l4 = all_pkts[3]
+            .layers
+            .iter()
+            .find(|l| l.level == wirefin_core::LayerLevel::L4)
+            .unwrap();
+        assert!(
+            f4_l4
+                .fields
+                .iter()
+                .any(|f| f.name == "Bytes in Flight" && f.value == format!("{} B", req.len()))
+        );
+
+        // Frame 5: Retransmission of Frame #4
+        let f5_l4 = all_pkts[4]
+            .layers
+            .iter()
+            .find(|l| l.level == wirefin_core::LayerLevel::L4)
+            .unwrap();
+        assert!(f5_l4.fields.iter().any(|f| f.name == "TCP Analysis" && f.value.contains("Retransmission of Frame #4")));
+
+        // Frame 6: Zero Window + ACKs Frame + L7 Request in Frame #4 + Response Time 25.00ms
+        let f6_l4 = all_pkts[5]
+            .layers
+            .iter()
+            .find(|l| l.level == wirefin_core::LayerLevel::L4)
+            .unwrap();
+        assert!(
+            f6_l4
+                .fields
+                .iter()
+                .any(|f| f.name == "Calculated Window" && f.value == "0 (Zero Window)")
+        );
+        assert!(
+            f6_l4
+                .fields
+                .iter()
+                .any(|f| f.name == "TCP Analysis" && f.value.contains("ACKs Frame #"))
+        );
+        let f6_l7 = all_pkts[5]
+            .layers
+            .iter()
+            .find(|l| l.level == wirefin_core::LayerLevel::L7)
+            .unwrap();
+        assert!(
+            f6_l7
+                .fields
+                .iter()
+                .any(|f| f.name == "Request in Frame" && f.value == "#4")
+        );
+        assert!(
+            f6_l7
+                .fields
+                .iter()
+                .any(|f| f.name == "Response Time" && f.value == "25.00ms")
+        );
+    }
+
+    #[test]
+    fn correlates_gb28181_sip_sdp_to_tcp_rtp_avp_ps_and_udp_rtp_loss_stats() {
+        let cam = [10, 0, 0, 50];
+        let nvr = [10, 0, 0, 10];
+        let t0 = 60_000_000_000u64;
+
+        // 1) GB/T 28181 SIP INVITE over UDP/5088 announcing TCP/RTP/AVP port 30000, PT 96 PS/90000, y=0183000018
+        let sdp = concat!(
+            "v=0\r\n",
+            "o=34020000001320000001 0 0 IN IP4 10.0.0.10\r\n",
+            "s=Play\r\n",
+            "c=IN IP4 10.0.0.10\r\n",
+            "t=0 0\r\n",
+            "m=video 30000 TCP/RTP/AVP 96\r\n",
+            "a=rtpmap:96 PS/90000\r\n",
+            "a=recvonly\r\n",
+            "y=0183000018\r\n"
+        );
+        let invite = format!(
+            "INVITE sip:34020000001320000001@10.0.0.50:5088 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.10:5088;branch=z9hG4bK-gb1\r\nCall-ID: gb-media-1\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        );
+
+        let build_tcp_rtp_ps = |seq: u16, rtp_ts: u32| -> Vec<u8> {
+            let mut rtp = vec![0x80, 96 | 0x80]; // V=2, PT=96, M=1
+            rtp.extend_from_slice(&seq.to_be_bytes());
+            rtp.extend_from_slice(&rtp_ts.to_be_bytes());
+            rtp.extend_from_slice(&183_000_018u32.to_be_bytes()); // matches y=0183000018
+            rtp.extend_from_slice(&[0x00, 0x00, 0x01, 0xba, 0x44, 0x00, 0x04, 0x00]); // MPEG-PS Pack Header
+            let mut framed = Vec::with_capacity(2 + rtp.len());
+            framed.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&rtp);
+            framed
+        };
+
+        // 2) Standalone UDP RTP+RTCP flow with packet loss (seq 1, 2, 5 -> 2 lost out of 5 = 40%)
+        let build_udp_rtp = |seq: u16, rtp_ts: u32| -> Vec<u8> {
+            let mut rtp = vec![0x80, 0]; // V=2, PT=0 (PCMU/8000)
+            rtp.extend_from_slice(&seq.to_be_bytes());
+            rtp.extend_from_slice(&rtp_ts.to_be_bytes());
+            rtp.extend_from_slice(&0xdead_beefu32.to_be_bytes());
+            rtp.extend_from_slice(&[0xff; 16]);
+            rtp
+        };
+        let mut rtcp_rr = vec![0x81, 201, 0, 7]; // V=2, RC=1, PT=201 (RR), len=7 (32 bytes)
+        rtcp_rr.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        rtcp_rr.extend_from_slice(&0xdead_beefu32.to_be_bytes());
+        rtcp_rr.push(64); // 25% fraction lost
+        rtcp_rr.extend_from_slice(&[0, 0, 2]); // cumulative lost = 2
+        rtcp_rr.extend_from_slice(&[0; 4]); // ext highest seq
+        rtcp_rr.extend_from_slice(&42u32.to_be_bytes()); // jitter = 42
+        rtcp_rr.extend_from_slice(&[0; 8]); // LSR + DLSR
+
+        let pkts = vec![
+            eth_ipv4_udp(1, t0, nvr, cam, 5088, 5088, invite.as_bytes()),
+            eth_ipv4_tcp(
+                2,
+                t0 + 10_000_000,
+                cam,
+                nvr,
+                45000,
+                30000,
+                1,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &build_tcp_rtp_ps(100, 90000),
+            ),
+            eth_ipv4_tcp(
+                3,
+                t0 + 50_000_000,
+                cam,
+                nvr,
+                45000,
+                30000,
+                23,
+                TcpFlags::PSH | TcpFlags::ACK,
+                &build_tcp_rtp_ps(101, 93600),
+            ),
+            // Standalone UDP RTP with loss
+            eth_ipv4_udp(
+                4,
+                t0 + 100_000_000,
+                [10, 0, 0, 20],
+                [10, 0, 0, 21],
+                40000,
+                40002,
+                &build_udp_rtp(1, 160),
+            ),
+            eth_ipv4_udp(
+                5,
+                t0 + 120_000_000,
+                [10, 0, 0, 20],
+                [10, 0, 0, 21],
+                40000,
+                40002,
+                &build_udp_rtp(2, 320),
+            ),
+            eth_ipv4_udp(
+                6,
+                t0 + 180_000_000,
+                [10, 0, 0, 20],
+                [10, 0, 0, 21],
+                40000,
+                40002,
+                &build_udp_rtp(5, 800),
+            ),
+            eth_ipv4_udp(
+                7,
+                t0 + 200_000_000,
+                [10, 0, 0, 21],
+                [10, 0, 0, 20],
+                40002,
+                40000,
+                &rtcp_rr,
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(flows.len(), 3);
+
+        // Verify TCP/RTP/AVP GB/T 28181 flow was auto-correlated
+        let gb_flow = flows
+            .iter()
+            .find(|f| f.key.proto == wirefin_core::TransportProto::Tcp)
+            .unwrap();
+        assert_eq!(gb_flow.app_proto, wirefin_core::AppProto::Rtp);
+        assert!(gb_flow.title.contains("RTP video PS/90000"));
+        assert!(gb_flow.title.contains("0183000018"));
+        let p0 = &gb_flow.stages[0].packets[0];
+        assert_eq!(p0.layers[0].level, wirefin_core::LayerLevel::L7);
+        assert!(p0.layers[0].title.starts_with("TCP/RTP"));
+        assert!(
+            p0.layers[0]
+                .fields
+                .iter()
+                .any(|f| f.name == "Media Payload" && f.value == "MPEG-PS Pack")
+        );
+        assert!(
+            p0.layers[0]
+                .fields
+                .iter()
+                .any(|f| f.name == "SIP Call-ID" && f.value == "gb-media-1")
+        );
+        assert!(
+            p0.layers[0]
+                .fields
+                .iter()
+                .any(|f| f.name == "SIP Signaling Flow")
+        );
+        assert!(
+            p0.layers[0]
+                .fields
+                .iter()
+                .any(|f| f.name == "SSRC" && f.value.contains("GB28181 0183000018"))
+        );
+
+        // Verify standalone UDP RTP+RTCP flow detected with loss > 5% error escalation
+        let udp_rtp = flows
+            .iter()
+            .find(|f| f.key.client.port == 40000 || f.key.server.port == 40000)
+            .unwrap();
+        assert_eq!(udp_rtp.app_proto, wirefin_core::AppProto::Rtp);
+        assert_eq!(udp_rtp.severity, Severity::Error);
+        assert_eq!(udp_rtp.flag_text.as_deref(), Some("RTP LOSS"));
+        let rtp_pkt = &udp_rtp.stages[0].packets[0];
+        assert!(
+            rtp_pkt.layers[0]
+                .fields
+                .iter()
+                .any(|f| f.name == "RTP Stream Stats" && f.value.contains("2 lost"))
+        );
+        let rtcp_pkt = &udp_rtp.stages[0].packets[3];
+        assert!(rtcp_pkt.layers[0].title.starts_with("RTCP (RR)"));
+        assert!(
+            rtcp_pkt.layers[0]
+                .fields
+                .iter()
+                .any(|f| f.name == "Cumulative Lost" && f.value == "2")
+        );
+        assert!(
+            rtcp_pkt.layers[0]
+                .fields
+                .iter()
+                .any(|f| f.name == "Interarrival Jitter" && f.value == "42")
+        );
+    }
 }

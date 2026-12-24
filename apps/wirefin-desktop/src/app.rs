@@ -12,6 +12,7 @@ use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 #[cfg(not(target_os = "macos"))]
 use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{SelectionFormat, TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -69,8 +70,9 @@ use crate::expert_info::{
 };
 use crate::flow_dissect::{
     FlowDeepAnalysis, PacketPayloadInspect, PacketTxRole, analyze_flow_deep, extract_sip_call_ids,
-    find_correlated_dns_flow, find_correlated_sip_flows, find_flows_using_dns, is_pure_tcp_ack,
-    packet_endpoints, summarize_flow_meta,
+    find_correlated_dns_flow, find_correlated_rtp_flows, find_correlated_sip_flows,
+    find_correlated_sip_for_rtp, find_flows_using_dns, is_pure_tcp_ack, packet_endpoints,
+    summarize_flow_meta,
 };
 use crate::i18n::{self, LanguagePreference, UiLang};
 use crate::layout_tree::{
@@ -938,6 +940,8 @@ pub(crate) struct WirefinApp {
     follow_stream_open: bool,
     follow_stream_mode: &'static str,
     packet_payload_tab: &'static str,
+    packet_payload_expanded: bool,
+    packet_payload_collapsed: bool,
     packet_hex_source: &'static str,
     flow_group_mode: &'static str,
     collapsed_flow_groups: BTreeSet<String>,
@@ -1415,6 +1419,8 @@ impl WirefinApp {
             follow_stream_open: false,
             follow_stream_mode: "text",
             packet_payload_tab: "pretty",
+            packet_payload_expanded: false,
+            packet_payload_collapsed: false,
             packet_hex_source: "frame",
             flow_group_mode: "flat",
             collapsed_flow_groups: BTreeSet::new(),
@@ -7373,17 +7379,27 @@ impl WirefinApp {
         let excluded_hosts: Vec<String> = self.filter.excluded_hosts.iter().cloned().collect();
         let only_hosts: Vec<String> = self.filter.only_hosts.iter().cloned().collect();
 
-        // Cross-flow DNS & SIP Call-ID correlation set for the currently selected flow
-        let (linked_dns_id, linked_dns_flow_ids, linked_sip_flow_ids): (
+        // Cross-flow DNS, SIP Call-ID & SDP -> RTP Media correlation set for the currently selected flow
+        let (
+            linked_dns_id,
+            linked_dns_flow_ids,
+            linked_sip_flow_ids,
+            linked_rtp_flow_ids,
+            linked_sip_signal_id,
+        ): (
             Option<FlowId>,
             BTreeSet<FlowId>,
             BTreeSet<FlowId>,
+            BTreeSet<FlowId>,
+            Option<FlowId>,
         ) = if let Some(cur) = self.current_flow() {
             if cur.app_proto == AppProto::Dns {
                 (
                     None,
                     find_flows_using_dns(&self.flows, cur).into_iter().collect(),
                     BTreeSet::new(),
+                    BTreeSet::new(),
+                    None,
                 )
             } else if cur.app_proto == AppProto::Sip {
                 (
@@ -7392,16 +7408,36 @@ impl WirefinApp {
                     find_correlated_sip_flows(&self.flows, cur)
                         .into_iter()
                         .collect(),
+                    find_correlated_rtp_flows(&self.flows, cur)
+                        .into_iter()
+                        .collect(),
+                    None,
+                )
+            } else if cur.app_proto == AppProto::Rtp {
+                (
+                    find_correlated_dns_flow(&self.flows, cur),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                    find_correlated_sip_for_rtp(&self.flows, cur),
                 )
             } else {
                 (
                     find_correlated_dns_flow(&self.flows, cur),
                     BTreeSet::new(),
                     BTreeSet::new(),
+                    BTreeSet::new(),
+                    None,
                 )
             }
         } else {
-            (None, BTreeSet::new(), BTreeSet::new())
+            (
+                None,
+                BTreeSet::new(),
+                BTreeSet::new(),
+                BTreeSet::new(),
+                None,
+            )
         };
 
         let render_single_flow_row = |flow: &FlowChain, indented: bool, cx: &mut Context<Self>| {
@@ -7411,7 +7447,10 @@ impl WirefinApp {
             let is_dns_link = linked_dns_id == Some(fid);
             let is_dns_flow_link = linked_dns_flow_ids.contains(&fid);
             let is_sip_link = linked_sip_flow_ids.contains(&fid);
-            let is_linked = is_dns_link || is_dns_flow_link || is_sip_link;
+            let is_rtp_link = linked_rtp_flow_ids.contains(&fid);
+            let is_sip_signal_link = linked_sip_signal_id == Some(fid);
+            let is_linked =
+                is_dns_link || is_dns_flow_link || is_sip_link || is_rtp_link || is_sip_signal_link;
             let meta = summarize_flow_meta(flow);
             let dot_color = match flow.severity {
                 Severity::Error => err_color,
@@ -7439,6 +7478,10 @@ impl WirefinApp {
             let http_err_status = meta.worst_http_status.filter(|&c| c >= 400);
             let link_badge = if is_dns_link {
                 Some(self.t("flows.dns_linked"))
+            } else if is_rtp_link {
+                Some(self.t("flows.rtp_linked"))
+            } else if is_sip_signal_link {
+                Some(self.t("flows.sip_signal_linked"))
             } else if is_sip_link {
                 Some(self.t("flows.sip_linked"))
             } else if is_dns_flow_link {
@@ -8163,6 +8206,26 @@ impl WirefinApp {
                                                     None
                                                 } else {
                                                     Some(AppProto::Sip)
+                                                };
+                                        },
+                                        cx,
+                                    ))
+                                },
+                            )
+                            .when(
+                                self.flows.iter().any(|f| f.app_proto == AppProto::Rtp)
+                                    || self.filter.proto_filter == Some(AppProto::Rtp),
+                                |row| {
+                                    row.child(self.filter_pill(
+                                        "f-rtp",
+                                        "RTP",
+                                        self.filter.proto_filter == Some(AppProto::Rtp),
+                                        |f| {
+                                            f.proto_filter =
+                                                if f.proto_filter == Some(AppProto::Rtp) {
+                                                    None
+                                                } else {
+                                                    Some(AppProto::Rtp)
                                                 };
                                         },
                                         cx,
@@ -10748,6 +10811,100 @@ impl WirefinApp {
             combined_layers.push((orig_idx, layer, false));
         }
 
+        // Compact Protocol Stack density toolbar (`仅 L7` / `L7–L4` / `全部`) + Protocols-in-Frame summary
+        let proto_stack_hint = pkt
+            .layers
+            .iter()
+            .find(|l| l.level == LayerLevel::L1)
+            .and_then(|l| l.fields.iter().find(|f| f.name == "Protocols in Frame"))
+            .map(|f| f.value.clone());
+        let layer_count = combined_layers.len();
+        let cur_depth = self.selection.layer_expand_depth;
+        tree = tree.child(
+            h_flex()
+                .w_full()
+                .pt(tokens::SPACE_1)
+                .pb(tokens::SPACE_0_5)
+                .px(tokens::SPACE_0_5)
+                .justify_between()
+                .items_center()
+                .gap(tokens::SPACE_2)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(tokens::SPACE_1_5)
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(tokens::FONT_CAPTION)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(SharedString::from(format!(
+                                    "{} · {}",
+                                    self.t("inspector.layers.title"),
+                                    layer_count
+                                ))),
+                        )
+                        .when_some(proto_stack_hint, |el, stack_str| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_MICRO)
+                                    .text_color(pal.faint)
+                                    .child(SharedString::from(stack_str)),
+                            )
+                        }),
+                )
+                .child(
+                    segmented_track(pal)
+                        .flex_shrink_0()
+                        .child(
+                            segmented_item(
+                                "depth-l7",
+                                self.t("inspector.depth.l7"),
+                                cur_depth <= 1,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| {
+                                    this.set_layer_depth(1, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            segmented_item(
+                                "depth-std",
+                                self.t("inspector.depth.std"),
+                                cur_depth == 2,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| {
+                                    this.set_layer_depth(2, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            segmented_item(
+                                "depth-all",
+                                self.t("inspector.depth.all"),
+                                cur_depth >= 5,
+                                pal,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, _window, cx| {
+                                    this.set_layer_depth(6, cx);
+                                },
+                            )),
+                        ),
+                ),
+        );
+
         for (display_idx, (layer_uid, layer, is_extra)) in combined_layers.into_iter().enumerate() {
             let level = layer.level;
             let layer_source = layer.source;
@@ -10877,19 +11034,42 @@ impl WirefinApp {
                                 }),
                         )
                         .child(
-                            div()
+                            h_flex()
                                 .flex_shrink_0()
-                                .font_family(mono.clone())
-                                .text_size(tokens::FONT_COMPACT)
-                                .text_color(muted)
-                                .child(SharedString::from(format!(
-                                    "{}..{}",
-                                    l_range.start, l_range.end
-                                ))),
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .when(!layer.fields.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .px(tokens::SPACE_1)
+                                            .rounded(tokens::RADIUS_XS)
+                                            .bg(pal.surface)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_MICRO)
+                                            .text_color(pal.faint)
+                                            .child(SharedString::from(format!(
+                                                "{}",
+                                                layer.fields.len()
+                                            ))),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(muted)
+                                        .child(SharedString::from(format!(
+                                            "{}..{}",
+                                            l_range.start, l_range.end
+                                        ))),
+                                ),
                         ),
                 );
 
             if open && !layer.fields.is_empty() {
+                let mut fields_box = v_flex().w_full();
                 for (fi, field) in layer.fields.iter().enumerate() {
                     let fr = field.byte_range;
                     let fsrc = field.source;
@@ -10901,6 +11081,7 @@ impl WirefinApp {
                         &field.value,
                         pkt.direction,
                     );
+                    let is_derived = is_derived_analysis_field(&field.name);
                     let row_bg = if f_focused {
                         active_bg
                     } else if let Some((is_err, _)) = field_anom {
@@ -10913,11 +11094,18 @@ impl WirefinApp {
                     } else {
                         pal.fg
                     };
+                    let key_color = if field_anom.is_some() {
+                        val_color
+                    } else if is_derived {
+                        pal.blue
+                    } else {
+                        muted
+                    };
 
                     let is_long_field = field.value.len() > 40 || field.value.contains('\n');
                     if is_long_field {
                         let copy_val = field.value.clone();
-                        card = card.child(
+                        fields_box = fields_box.child(
                             v_flex()
                                 .id(("field-row", layer_uid * 1000 + fi))
                                 .px_3()
@@ -10953,11 +11141,7 @@ impl WirefinApp {
                                                 .child(
                                                     div()
                                                         .text_size(tokens::FONT_COMPACT)
-                                                        .text_color(if field_anom.is_some() {
-                                                            val_color
-                                                        } else {
-                                                            muted
-                                                        })
+                                                        .text_color(key_color)
                                                         .child(SharedString::from(
                                                             field.name.clone(),
                                                         )),
@@ -11018,7 +11202,7 @@ impl WirefinApp {
                                 ),
                         );
                     } else {
-                        card = card.child(
+                        fields_box = fields_box.child(
                             h_flex()
                                 .id(("field-row", layer_uid * 1000 + fi))
                                 .px_3()
@@ -11051,11 +11235,7 @@ impl WirefinApp {
                                         .child(
                                             div()
                                                 .text_size(tokens::FONT_COMPACT)
-                                                .text_color(if field_anom.is_some() {
-                                                    val_color
-                                                } else {
-                                                    muted
-                                                })
+                                                .text_color(key_color)
                                                 .child(SharedString::from(field.name.clone())),
                                         )
                                         .when_some(field_anom, |el, (is_err, tag)| {
@@ -11092,6 +11272,20 @@ impl WirefinApp {
                                 ),
                         );
                     }
+                }
+                // Cap tall protocol layers (> 10 fields) with an inner scrollbar so no single layer
+                // can push the rest of the OSI stack off screen.
+                if layer.fields.len() > 10 {
+                    card = card.child(
+                        div()
+                            .id(("layer-fields-scroll", layer_uid))
+                            .w_full()
+                            .max_h(px(280.))
+                            .overflow_y_scrollbar()
+                            .child(fields_box),
+                    );
+                } else {
+                    card = card.child(fields_box);
                 }
             }
             let indent = (display_idx.min(4) as f32) * 10.0;
@@ -12066,6 +12260,10 @@ impl WirefinApp {
             },
         }
 
+        let payload_collapsed = self.packet_payload_collapsed;
+        let payload_expanded = self.packet_payload_expanded;
+        let payload_max_h = if payload_expanded { px(460.) } else { px(220.) };
+
         v_flex()
             .w_full()
             .rounded(tokens::RADIUS_MD)
@@ -12078,9 +12276,12 @@ impl WirefinApp {
                     .px_3()
                     .py(tokens::SPACE_1_5)
                     .gap(tokens::SPACE_1)
-                    .rounded_t(tokens::RADIUS_SM)
-                    .border_b_1()
-                    .border_color(pal.border)
+                    .when(!payload_collapsed, |el| {
+                        el.rounded_t(tokens::RADIUS_SM)
+                            .border_b_1()
+                            .border_color(pal.border)
+                    })
+                    .when(payload_collapsed, |el| el.rounded(tokens::RADIUS_SM))
                     .bg(hdr_bg)
                     .child(
                         h_flex()
@@ -12089,55 +12290,119 @@ impl WirefinApp {
                             .items_center()
                             .gap(tokens::SPACE_2)
                             .child(
-                                div()
+                                h_flex()
+                                    .id(("pkt-payload-collapse", pid_usize))
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .font_family(mono)
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(title_col)
-                                    .child(SharedString::from(inspect.title.clone())),
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.packet_payload_collapsed =
+                                            !this.packet_payload_collapsed;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(pal.muted)
+                                            .child(if payload_collapsed { "▸" } else { "▾" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono)
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(title_col)
+                                            .child(SharedString::from(inspect.title.clone())),
+                                    ),
                             )
-                            .when_some(copy_text, |el, val| {
-                                el.child(
-                                    Clipboard::new(("pkt-payload-copy", pid_usize))
-                                        .value(SharedString::from(val))
-                                        .label(copy_label),
-                                )
-                            }),
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .when(!payload_collapsed, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("pkt-payload-height", pid_usize))
+                                                .px(tokens::SPACE_1_5)
+                                                .py(tokens::SPACE_0_5)
+                                                .rounded(tokens::RADIUS_SM)
+                                                .border_1()
+                                                .border_color(pal.border)
+                                                .bg(pal.surface)
+                                                .cursor_pointer()
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(pal.muted)
+                                                .hover(|s| {
+                                                    s.bg(pal.surface_hover).text_color(pal.fg)
+                                                })
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.packet_payload_expanded =
+                                                        !this.packet_payload_expanded;
+                                                    cx.notify();
+                                                }))
+                                                .child(if payload_expanded {
+                                                    self.t("payload.collapse_height")
+                                                } else {
+                                                    self.t("payload.expand_height")
+                                                }),
+                                        )
+                                    })
+                                    .when_some(copy_text, |el, val| {
+                                        el.child(
+                                            Clipboard::new(("pkt-payload-copy", pid_usize))
+                                                .value(SharedString::from(val))
+                                                .label(copy_label),
+                                        )
+                                    }),
+                            ),
                     )
                     .when(!inspect.badges.is_empty(), |el| el.child(badges_row)),
             )
-            .when_some(tx_pair_bar, |el, bar| el.child(bar))
-            .when_some(tab_bar, |el, bar| el.child(bar))
-            .when_some(inspect.note.clone(), |el, note| {
-                el.child(
-                    h_flex()
-                        .w_full()
-                        .px_3()
-                        .py(tokens::SPACE_1)
-                        .gap(tokens::SPACE_1_5)
-                        .items_center()
-                        .border_b_1()
-                        .border_color(pal.amber_bd)
-                        .bg(pal.amber_bg)
-                        .child(wf_icon_colored(
-                            IconName::TriangleAlert,
-                            tokens::ICON_XS,
-                            pal.amber,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(tokens::FONT_CAPTION)
-                                .text_color(pal.amber)
-                                .child(SharedString::from(note)),
-                        ),
-                )
+            .when(!payload_collapsed, |card| {
+                card.when_some(tx_pair_bar, |el, bar| el.child(bar))
+                    .when_some(tab_bar, |el, bar| el.child(bar))
+                    .when_some(inspect.note.clone(), |el, note| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py(tokens::SPACE_1)
+                                .gap(tokens::SPACE_1_5)
+                                .items_center()
+                                .border_b_1()
+                                .border_color(pal.amber_bd)
+                                .bg(pal.amber_bg)
+                                .child(wf_icon_colored(
+                                    IconName::TriangleAlert,
+                                    tokens::ICON_XS,
+                                    pal.amber,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.amber)
+                                        .child(SharedString::from(note)),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("pkt-payload-scroll", pid_usize))
+                            .w_full()
+                            .max_h(payload_max_h)
+                            .overflow_y_scrollbar()
+                            .child(content),
+                    )
             })
-            .child(content)
     }
 
     #[allow(dead_code)]
@@ -20774,6 +21039,29 @@ impl Render for WirefinApp {
     }
 }
 
+/// Identifies Wirefin/Wireshark-style derived/computed diagnostic fields (vs raw wire bytes)
+/// so the Packet Inspector can tint their labels cleanly for rapid scanning.
+fn is_derived_analysis_field(name: &str) -> bool {
+    matches!(
+        name,
+        "Relative Seq"
+            | "Relative Ack"
+            | "Next Seq"
+            | "Calculated Window"
+            | "Bytes in Flight"
+            | "Initial RTT (iRTT)"
+            | "TCP Analysis"
+            | "Request in Frame"
+            | "Response Time"
+            | "JA3 Fingerprint"
+            | "JA3 Fullstring"
+            | "RTP Stream Stats"
+            | "SIP Signaling Flow"
+            | "SIP Call-ID"
+            | "Protocols in Frame"
+    )
+}
+
 fn classify_field_anomaly(
     layer_title: &str,
     field_name: &str,
@@ -20789,6 +21077,9 @@ fn classify_field_anomaly(
     }
     if name_l.contains("status") {
         let code = field_value.trim();
+        if code.starts_with('6') {
+            return Some((true, crate::i18n::tr("6xx 错误")));
+        }
         if code.starts_with('5') {
             return Some((true, crate::i18n::tr("5xx 错误")));
         }
@@ -20798,6 +21089,9 @@ fn classify_field_anomaly(
     }
     if name_l.contains("alert") || (layer_l.contains("tls") && val_l.contains("alert")) {
         return Some((true, crate::i18n::tr("TLS 告警")));
+    }
+    if name_l == "certificate validity" && val_l.contains("expired") {
+        return Some((true, crate::i18n::tr("证书过期")));
     }
     if (name_l.contains("rcode") || name_l.contains("response code"))
         && !val_l.contains("noerror")
@@ -20810,8 +21104,20 @@ fn classify_field_anomaly(
     {
         return Some((true, crate::i18n::tr("校验错误")));
     }
-    if name_l.contains("window") && val_l.trim() == "0" {
+    if name_l == "fragment offset" && val_l.contains("fragmented") {
+        return Some((false, crate::i18n::tr("IP 分片")));
+    }
+    if name_l == "truncated" {
+        return Some((false, crate::i18n::tr("帧截断")));
+    }
+    if name_l == "rtp stream stats" && val_l.contains("lost") && !val_l.contains("0 lost") {
+        return Some((false, crate::i18n::tr("RTP 丢包")));
+    }
+    if name_l.contains("window") && (val_l.trim() == "0" || val_l.contains("zero window")) {
         return Some((false, crate::i18n::tr("零窗口")));
+    }
+    if val_l.contains("out-of-order") {
+        return Some((false, crate::i18n::tr("乱序")));
     }
     if val_l.contains("retrans") {
         return Some((false, crate::i18n::tr("重传")));

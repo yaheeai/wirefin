@@ -36,6 +36,9 @@ pub enum FilterExpr {
     SipStatus(CmpOp, u16),
     SipMethod(EqOp, String),
     SipCallId(String),
+    RtpSsrc(String),
+    TlsJa3(String),
+    IpFragmented(bool),
     TcpReset(bool),
     TcpSyn(bool),
     TcpFin(bool),
@@ -53,6 +56,10 @@ pub enum ProtoFilter {
     Dns,
     Sip,
     Sdp,
+    Rtp,
+    Rtcp,
+    Arp,
+    Icmp,
     WebSocket,
     Grpc,
     Redis,
@@ -138,6 +145,18 @@ impl FilterExpr {
                 ProtoFilter::Dns => matches!(flow.app_proto, AppProto::Dns),
                 ProtoFilter::Sip => matches!(flow.app_proto, AppProto::Sip),
                 ProtoFilter::Sdp => flow_has_sdp(flow),
+                ProtoFilter::Rtp => matches!(flow.app_proto, AppProto::Rtp),
+                ProtoFilter::Rtcp => flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
+                    pkt.layers
+                        .iter()
+                        .any(|l| l.level == LayerLevel::L7 && l.title.starts_with("RTCP"))
+                }),
+                ProtoFilter::Arp => flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
+                    pkt.layers
+                        .iter()
+                        .any(|l| l.level == LayerLevel::L3 && l.title.starts_with("ARP"))
+                }),
+                ProtoFilter::Icmp => flow.key.proto == TransportProto::Icmp,
                 ProtoFilter::WebSocket => matches!(flow.app_proto, AppProto::WebSocket),
                 ProtoFilter::Grpc => matches!(flow.app_proto, AppProto::Grpc),
                 ProtoFilter::Redis => matches!(flow.app_proto, AppProto::Redis),
@@ -252,13 +271,58 @@ impl FilterExpr {
                     .any(|pkt| {
                         pkt.layers.iter().any(|l| {
                             l.level == LayerLevel::L7
-                                && l.title.starts_with("SIP")
+                                && (l.title.starts_with("SIP")
+                                    || l.title.starts_with("RTP")
+                                    || l.title.starts_with("TCP/RTP")
+                                    || l.title.starts_with("RTCP"))
                                 && l.fields.iter().any(|f| {
-                                    f.name.eq_ignore_ascii_case("Call-ID")
+                                    (f.name.eq_ignore_ascii_case("Call-ID")
+                                        || f.name.eq_ignore_ascii_case("SIP Call-ID"))
                                         && f.value.to_ascii_lowercase().contains(needle)
                                 })
                         })
                     })
+            }
+            Self::RtpSsrc(needle) => flow
+                .stages
+                .iter()
+                .flat_map(|s| s.packets.iter())
+                .any(|pkt| {
+                    pkt.layers.iter().any(|l| {
+                        l.level == LayerLevel::L7
+                            && l.fields.iter().any(|f| {
+                                (f.name.eq_ignore_ascii_case("SSRC") || f.name.contains("SSRC"))
+                                    && f.value.to_ascii_lowercase().contains(needle)
+                            })
+                    })
+                }),
+            Self::TlsJa3(needle) => flow
+                .stages
+                .iter()
+                .flat_map(|s| s.packets.iter())
+                .any(|pkt| {
+                    pkt.layers.iter().any(|l| {
+                        l.level == LayerLevel::L7
+                            && l.fields.iter().any(|f| {
+                                f.name == "JA3 Fingerprint"
+                                    && f.value.to_ascii_lowercase().contains(needle)
+                            })
+                    })
+                }),
+            Self::IpFragmented(want) => {
+                let is_frag = flow
+                    .stages
+                    .iter()
+                    .flat_map(|s| s.packets.iter())
+                    .any(|pkt| {
+                        pkt.layers.iter().any(|l| {
+                            l.level == LayerLevel::L3
+                                && l.fields.iter().any(|f| {
+                                    f.name == "Fragment Offset" && f.value.contains("Fragmented")
+                                })
+                        })
+                    });
+                is_frag == *want
             }
             Self::TcpReset(want) => {
                 let has_rst = flow
@@ -433,6 +497,11 @@ fn looks_like_filter(input: &str) -> bool {
             | "sip"
             | "sips"
             | "sdp"
+            | "rtp"
+            | "rtcp"
+            | "arp"
+            | "icmp"
+            | "icmpv6"
             | "ws"
             | "websocket"
             | "grpc"
@@ -457,8 +526,8 @@ fn looks_like_filter(input: &str) -> bool {
         return true;
     }
     let prefixes = [
-        "ip.", "tcp.", "udp.", "frame.", "http.", "dns.", "tls.", "sip.", "sdp.", "port ", "port>",
-        "port<", "port=", "host ", "sni ", "service ", "proc ", "process ", "!",
+        "ip.", "tcp.", "udp.", "frame.", "http.", "dns.", "tls.", "sip.", "sdp.", "rtp.", "rtcp.",
+        "port ", "port>", "port<", "port=", "host ", "sni ", "service ", "proc ", "process ", "!",
     ];
     prefixes.iter().any(|p| lower.starts_with(p))
 }
@@ -566,6 +635,11 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         "dns" => return Ok(FilterExpr::Proto(ProtoFilter::Dns)),
         "sip" | "sips" => return Ok(FilterExpr::Proto(ProtoFilter::Sip)),
         "sdp" => return Ok(FilterExpr::Proto(ProtoFilter::Sdp)),
+        "rtp" => return Ok(FilterExpr::Proto(ProtoFilter::Rtp)),
+        "rtcp" => return Ok(FilterExpr::Proto(ProtoFilter::Rtcp)),
+        "arp" => return Ok(FilterExpr::Proto(ProtoFilter::Arp)),
+        "icmp" | "icmpv6" => return Ok(FilterExpr::Proto(ProtoFilter::Icmp)),
+        "ip.frag" | "ip.flags.mf" => return Ok(FilterExpr::IpFragmented(true)),
         "ws" | "websocket" => return Ok(FilterExpr::Proto(ProtoFilter::WebSocket)),
         "grpc" => return Ok(FilterExpr::Proto(ProtoFilter::Grpc)),
         "redis" => return Ok(FilterExpr::Proto(ProtoFilter::Redis)),
@@ -596,6 +670,8 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
             }
             "proc" | "process" => Ok(FilterExpr::TextContains(TextField::Process, val)),
             "sip.call_id" | "sip.call-id" => Ok(FilterExpr::SipCallId(val)),
+            "rtp.ssrc" => Ok(FilterExpr::RtpSsrc(val)),
+            "tls.ja3" => Ok(FilterExpr::TlsJa3(val)),
             _ => Err(format!("不支持的字段：{field}")),
         };
     }
@@ -679,6 +755,23 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
             CmpOp::Eq => Ok(FilterExpr::SipCallId(val.to_ascii_lowercase())),
             _ => Err(format!("{field} 仅支持 == 或 contains")),
         },
+        "rtp.ssrc" => match op {
+            CmpOp::Eq => Ok(FilterExpr::RtpSsrc(val.to_ascii_lowercase())),
+            _ => Err(format!("{field} 仅支持 == 或 contains")),
+        },
+        "tls.ja3" => match op {
+            CmpOp::Eq => Ok(FilterExpr::TlsJa3(val.to_ascii_lowercase())),
+            _ => Err(format!("{field} 仅支持 == 或 contains")),
+        },
+        "ip.frag" | "ip.flags.mf" => {
+            let b = parse_flag_bool(val)?;
+            let want = match op {
+                CmpOp::Eq => b,
+                CmpOp::Ne => !b,
+                _ => return Err(format!("{field} 仅支持 == / !=")),
+            };
+            Ok(FilterExpr::IpFragmented(want))
+        }
         "tcp.flags.reset" | "tcp.flags.rst" => {
             let b = parse_flag_bool(val)?;
             let want = match op {
@@ -749,6 +842,8 @@ enum FieldKind {
     SipStatus,
     SipMethod,
     SipCallId,
+    RtpSsrc,
+    TlsJa3,
     FrameLen,
     TextHost,
     TextProc,
@@ -855,6 +950,24 @@ const FIELD_SPECS: &[FieldSpec] = &[
         starter: false,
     },
     FieldSpec {
+        name: "rtp.ssrc",
+        desc: "RTP 媒体流 SSRC",
+        kind: FieldKind::RtpSsrc,
+        starter: false,
+    },
+    FieldSpec {
+        name: "tls.ja3",
+        desc: "TLS 客户端 JA3 指纹",
+        kind: FieldKind::TlsJa3,
+        starter: false,
+    },
+    FieldSpec {
+        name: "ip.frag",
+        desc: "IPv4 分片报文",
+        kind: FieldKind::BareFlag,
+        starter: false,
+    },
+    FieldSpec {
         name: "host",
         desc: "域名 / SNI 包含",
         kind: FieldKind::TextHost,
@@ -945,6 +1058,24 @@ const FIELD_SPECS: &[FieldSpec] = &[
         starter: false,
     },
     FieldSpec {
+        name: "rtp",
+        desc: "仅 RTP/PS 媒体流",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "rtcp",
+        desc: "仅 RTCP 媒体控制流",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "icmp",
+        desc: "仅 ICMP 诊断报文",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
         name: "tcp",
         desc: "仅 TCP 流量",
         kind: FieldKind::BareProto,
@@ -998,7 +1129,9 @@ fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
             (">", "大于"),
             ("<", "小于"),
         ],
-        FieldKind::SipCallId => &[("contains", "包含子串"), ("==", "等于")],
+        FieldKind::SipCallId | FieldKind::RtpSsrc | FieldKind::TlsJa3 => {
+            &[("contains", "包含子串"), ("==", "等于")]
+        }
         FieldKind::TextHost | FieldKind::TextProc => &[("contains", "包含子串")],
         FieldKind::BareProto | FieldKind::BareFlag => &[],
     }
@@ -1049,6 +1182,8 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
             ("ACK", "确认应答"),
         ],
         FieldKind::SipCallId => &[("\"call-\"", "按 Call-ID 串联会话")],
+        FieldKind::RtpSsrc => &[("\"0x\"", "十六进制或国标十进制 SSRC")],
+        FieldKind::TlsJa3 => &[("\"771\"", "32 位 MD5 JA3 指纹")],
         FieldKind::FrameLen => &[("1000", ">1KB 大包"), ("1400", "接近 MTU"), ("64", "小包")],
         FieldKind::Ip => &[
             ("127.0.0.1", "本机回环"),

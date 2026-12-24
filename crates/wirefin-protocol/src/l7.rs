@@ -13,6 +13,7 @@ pub struct DissectContext<'a> {
     pub transport: TransportProto,
     pub src_port: u16,
     pub dst_port: u16,
+    pub timestamp_ns: u64,
 }
 
 impl<'a> DissectContext<'a> {
@@ -46,6 +47,7 @@ pub struct L7Meta {
     pub sip_cseq_method: Option<String>,
     pub sip_via_branch: Option<String>,
     pub sip_has_sdp: bool,
+    pub sip_sdp_media: Vec<crate::rtp::SdpMediaEndpoint>,
 }
 
 /// Output produced by an L7 dissector.
@@ -117,9 +119,35 @@ impl ProtocolDissector for DnsDissector {
         let txid = u16::from_be_bytes([dns[0], dns[1]]);
         let flags = u16::from_be_bytes([dns[2], dns[3]]);
         let is_resp = (flags & 0x8000) != 0;
+        let aa = (flags & 0x0400) != 0;
+        let tc = (flags & 0x0200) != 0;
+        let rd = (flags & 0x0100) != 0;
+        let ra = (flags & 0x0080) != 0;
+        let ad = (flags & 0x0020) != 0;
         let rcode = (flags & 0x000f) as u8;
+        let rcode_name = dns_rcode_name(rcode);
         let qdcount = u16::from_be_bytes([dns[4], dns[5]]);
         let ancount = u16::from_be_bytes([dns[6], dns[7]]);
+        let nscount = u16::from_be_bytes([dns[8], dns[9]]);
+        let arcount = u16::from_be_bytes([dns[10], dns[11]]);
+
+        let mut flag_bits = Vec::new();
+        flag_bits.push(if is_resp { "Response" } else { "Query" });
+        if aa {
+            flag_bits.push("AA");
+        }
+        if tc {
+            flag_bits.push("TC");
+        }
+        if rd {
+            flag_bits.push("RD");
+        }
+        if ra {
+            flag_bits.push("RA");
+        }
+        if ad {
+            flag_bits.push("AD");
+        }
 
         let mut fields = vec![
             FieldSpan {
@@ -131,89 +159,237 @@ impl ProtocolDissector for DnsDissector {
             FieldSpan {
                 name: "Flags".to_string(),
                 value: format!(
-                    "0x{flags:04x} ({}, RCODE={rcode})",
-                    if is_resp { "Response" } else { "Query" }
+                    "0x{flags:04x} ({}, RCODE={rcode} {rcode_name})",
+                    flag_bits.join(", ")
                 ),
                 byte_range: ByteRange::new(base + 2, base + 4),
                 source: ByteSource::Frame,
             },
-            FieldSpan {
-                name: "Questions".to_string(),
-                value: qdcount.to_string(),
-                byte_range: ByteRange::new(base + 4, base + 6),
-                source: ByteSource::Frame,
-            },
-            FieldSpan {
-                name: "Answers".to_string(),
-                value: ancount.to_string(),
-                byte_range: ByteRange::new(base + 6, base + 8),
-                source: ByteSource::Frame,
-            },
         ];
+        if is_resp {
+            fields.push(FieldSpan {
+                name: "Response Code".to_string(),
+                value: format!("{rcode} ({rcode_name})"),
+                byte_range: ByteRange::new(base + 3, base + 4),
+                source: ByteSource::Frame,
+            });
+        }
+        fields.push(FieldSpan {
+            name: "Questions".to_string(),
+            value: qdcount.to_string(),
+            byte_range: ByteRange::new(base + 4, base + 6),
+            source: ByteSource::Frame,
+        });
+        fields.push(FieldSpan {
+            name: "Answers".to_string(),
+            value: ancount.to_string(),
+            byte_range: ByteRange::new(base + 6, base + 8),
+            source: ByteSource::Frame,
+        });
+        if nscount > 0 {
+            fields.push(FieldSpan {
+                name: "Authority RRs".to_string(),
+                value: nscount.to_string(),
+                byte_range: ByteRange::new(base + 8, base + 10),
+                source: ByteSource::Frame,
+            });
+        }
+        if arcount > 0 {
+            fields.push(FieldSpan {
+                name: "Additional RRs".to_string(),
+                value: arcount.to_string(),
+                byte_range: ByteRange::new(base + 10, base + 12),
+                source: ByteSource::Frame,
+            });
+        }
 
         let mut cursor = 12usize;
         let mut qname = None;
-        if qdcount > 0
-            && let Some((name, next)) = read_dns_name(dns, cursor)
-        {
-            fields.push(FieldSpan {
-                name: "Query Name".to_string(),
-                value: name.clone(),
-                byte_range: ByteRange::new(base + cursor, base + next.min(dns.len())),
-                source: ByteSource::Frame,
-            });
-            qname = Some(name);
+        for qi in 0..qdcount.min(16) {
+            let Some((name, next)) = read_dns_name(dns, cursor) else {
+                break;
+            };
+            if qi == 0 {
+                let qtype = if next + 2 <= dns.len() {
+                    u16::from_be_bytes([dns[next], dns[next + 1]])
+                } else {
+                    0
+                };
+                fields.push(FieldSpan {
+                    name: "Query Name".to_string(),
+                    value: name.clone(),
+                    byte_range: ByteRange::new(base + cursor, base + next.min(dns.len())),
+                    source: ByteSource::Frame,
+                });
+                if qtype != 0 {
+                    fields.push(FieldSpan {
+                        name: "Query Type".to_string(),
+                        value: format_dns_type(qtype),
+                        byte_range: ByteRange::new(base + next, base + (next + 2).min(dns.len())),
+                        source: ByteSource::Frame,
+                    });
+                }
+                qname = Some(name);
+            }
             cursor = (next + 4).min(dns.len());
         }
 
         let mut answers = Vec::new();
-        for _ in 0..ancount {
-            let Some((_aname, after_name)) = read_dns_name(dns, cursor) else {
-                break;
-            };
-            if after_name + 10 > dns.len() {
-                break;
-            }
-            let rtype = u16::from_be_bytes([dns[after_name], dns[after_name + 1]]);
-            let ttl = u32::from_be_bytes([
-                dns[after_name + 4],
-                dns[after_name + 5],
-                dns[after_name + 6],
-                dns[after_name + 7],
-            ]);
-            let rdlen = u16::from_be_bytes([dns[after_name + 8], dns[after_name + 9]]) as usize;
-            let rdata_start = after_name + 10;
-            let rdata_end = rdata_start + rdlen;
-            if rdata_end > dns.len() {
-                break;
-            }
-            let answer_str = match (rtype, rdlen) {
-                (1, 4) => Some(
-                    Ipv4Addr::new(
-                        dns[rdata_start],
-                        dns[rdata_start + 1],
-                        dns[rdata_start + 2],
-                        dns[rdata_start + 3],
-                    )
-                    .to_string(),
-                ),
-                (28, 16) => {
-                    let mut b = [0u8; 16];
-                    b.copy_from_slice(&dns[rdata_start..rdata_end]);
-                    Some(Ipv6Addr::from(b).to_string())
+        let sections = [
+            ("Answer", ancount),
+            ("Authority", nscount),
+            ("Additional", arcount),
+        ];
+        for (sec_name, count) in sections {
+            for _ in 0..count.min(64) {
+                let Some((rname, after_name)) = read_dns_name(dns, cursor) else {
+                    break;
+                };
+                if after_name + 10 > dns.len() {
+                    break;
                 }
-                _ => None,
-            };
-            if let Some(ip) = answer_str {
-                fields.push(FieldSpan {
-                    name: format!("Answer (TTL {ttl}s)"),
-                    value: ip.clone(),
-                    byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
-                    source: ByteSource::Frame,
-                });
-                answers.push(ip);
+                let rtype = u16::from_be_bytes([dns[after_name], dns[after_name + 1]]);
+                let rclass = u16::from_be_bytes([dns[after_name + 2], dns[after_name + 3]]);
+                let ttl = u32::from_be_bytes([
+                    dns[after_name + 4],
+                    dns[after_name + 5],
+                    dns[after_name + 6],
+                    dns[after_name + 7],
+                ]);
+                let rdlen = u16::from_be_bytes([dns[after_name + 8], dns[after_name + 9]]) as usize;
+                let rdata_start = after_name + 10;
+                let rdata_end = rdata_start + rdlen;
+                if rdata_end > dns.len() {
+                    break;
+                }
+                let rdata = &dns[rdata_start..rdata_end];
+                match rtype {
+                    1 if rdlen == 4 => {
+                        let ip = Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string();
+                        fields.push(FieldSpan {
+                            name: format!("{sec_name} A (TTL {ttl}s)"),
+                            value: ip.clone(),
+                            byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                            source: ByteSource::Frame,
+                        });
+                        if sec_name == "Answer" {
+                            answers.push(ip);
+                        }
+                    }
+                    28 if rdlen == 16 => {
+                        let mut b = [0u8; 16];
+                        b.copy_from_slice(rdata);
+                        let ip = Ipv6Addr::from(b).to_string();
+                        fields.push(FieldSpan {
+                            name: format!("{sec_name} AAAA (TTL {ttl}s)"),
+                            value: ip.clone(),
+                            byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                            source: ByteSource::Frame,
+                        });
+                        if sec_name == "Answer" {
+                            answers.push(ip);
+                        }
+                    }
+                    2 | 5 | 12 => {
+                        if let Some((target, _)) = read_dns_name(dns, rdata_start) {
+                            let tlabel = dns_type_name(rtype);
+                            fields.push(FieldSpan {
+                                name: format!("{sec_name} {tlabel} (TTL {ttl}s)"),
+                                value: target,
+                                byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                                source: ByteSource::Frame,
+                            });
+                        }
+                    }
+                    15 if rdlen >= 3 => {
+                        let pref = u16::from_be_bytes([rdata[0], rdata[1]]);
+                        if let Some((exch, _)) = read_dns_name(dns, rdata_start + 2) {
+                            fields.push(FieldSpan {
+                                name: format!("{sec_name} MX (TTL {ttl}s)"),
+                                value: format!("pref={pref} exchange={exch}"),
+                                byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                                source: ByteSource::Frame,
+                            });
+                        }
+                    }
+                    16 => {
+                        let txt = parse_dns_txt(rdata);
+                        fields.push(FieldSpan {
+                            name: format!("{sec_name} TXT (TTL {ttl}s)"),
+                            value: txt,
+                            byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                            source: ByteSource::Frame,
+                        });
+                    }
+                    6 => {
+                        if let Some((mname, after_m)) = read_dns_name(dns, rdata_start)
+                            && let Some((_rname, after_r)) = read_dns_name(dns, after_m)
+                            && after_r + 20 <= rdata_end
+                        {
+                            let serial = u32::from_be_bytes([
+                                dns[after_r],
+                                dns[after_r + 1],
+                                dns[after_r + 2],
+                                dns[after_r + 3],
+                            ]);
+                            fields.push(FieldSpan {
+                                name: format!("{sec_name} SOA (TTL {ttl}s)"),
+                                value: format!("mname={mname} serial={serial}"),
+                                byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                                source: ByteSource::Frame,
+                            });
+                        }
+                    }
+                    33 if rdlen >= 7 => {
+                        let prio = u16::from_be_bytes([rdata[0], rdata[1]]);
+                        let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
+                        let port = u16::from_be_bytes([rdata[4], rdata[5]]);
+                        if let Some((target, _)) = read_dns_name(dns, rdata_start + 6) {
+                            fields.push(FieldSpan {
+                                name: format!("{sec_name} SRV (TTL {ttl}s)"),
+                                value: format!(
+                                    "prio={prio} weight={weight} port={port} target={target}"
+                                ),
+                                byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                                source: ByteSource::Frame,
+                            });
+                        }
+                    }
+                    35 if rdlen >= 4 => {
+                        if let Some(val) = parse_dns_naptr(dns, rdata_start, rdata_end) {
+                            fields.push(FieldSpan {
+                                name: format!("{sec_name} NAPTR (TTL {ttl}s)"),
+                                value: val,
+                                byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                                source: ByteSource::Frame,
+                            });
+                        }
+                    }
+                    41 => {
+                        let do_bit = (ttl >> 15) & 0x01;
+                        let name_note = if rname.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{rname}, ")
+                        };
+                        fields.push(FieldSpan {
+                            name: format!("{sec_name} OPT (EDNS0)"),
+                            value: format!("{name_note}UDP Payload={rclass}, DO={do_bit}"),
+                            byte_range: ByteRange::new(base + after_name, base + rdata_end),
+                            source: ByteSource::Frame,
+                        });
+                    }
+                    _ => {
+                        fields.push(FieldSpan {
+                            name: format!("{sec_name} {} (TTL {ttl}s)", format_dns_type(rtype)),
+                            value: format!("{rdlen} B"),
+                            byte_range: ByteRange::new(base + rdata_start, base + rdata_end),
+                            source: ByteSource::Frame,
+                        });
+                    }
+                }
+                cursor = rdata_end;
             }
-            cursor = rdata_end;
         }
 
         let domain_label = qname.clone().unwrap_or_else(|| "?".to_string());
@@ -221,7 +397,7 @@ impl ProtocolDissector for DnsDissector {
             if !answers.is_empty() {
                 format!("DNS Response {domain_label} -> {}", answers.join(", "))
             } else {
-                format!("DNS Response {domain_label} (RCODE={rcode})")
+                format!("DNS Response {domain_label} ({rcode_name})")
             }
         } else {
             format!("DNS Query {domain_label}")
@@ -296,6 +472,89 @@ fn read_dns_name(buf: &[u8], start: usize) -> Option<(String, usize)> {
     }
 
     Some((labels.join("."), end_pos.unwrap_or(pos)))
+}
+
+fn dns_rcode_name(rcode: u8) -> &'static str {
+    match rcode {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        _ => "OTHER",
+    }
+}
+
+fn dns_type_name(rtype: u16) -> &'static str {
+    match rtype {
+        1 => "A",
+        2 => "NS",
+        5 => "CNAME",
+        6 => "SOA",
+        12 => "PTR",
+        15 => "MX",
+        16 => "TXT",
+        28 => "AAAA",
+        33 => "SRV",
+        35 => "NAPTR",
+        41 => "OPT",
+        _ => "TYPE",
+    }
+}
+
+fn format_dns_type(rtype: u16) -> String {
+    let name = dns_type_name(rtype);
+    if name == "TYPE" {
+        format!("TYPE{rtype}")
+    } else {
+        format!("{name} ({rtype})")
+    }
+}
+
+fn parse_dns_txt(rdata: &[u8]) -> String {
+    let mut parts = Vec::new();
+    let mut pos = 0usize;
+    while pos < rdata.len() {
+        let len = rdata[pos] as usize;
+        pos += 1;
+        if pos + len > rdata.len() {
+            break;
+        }
+        parts.push(String::from_utf8_lossy(&rdata[pos..pos + len]).into_owned());
+        pos += len;
+    }
+    parts.join(" ")
+}
+
+fn read_dns_char_str(buf: &[u8], pos: usize, limit: usize) -> Option<(String, usize)> {
+    if pos >= limit || pos >= buf.len() {
+        return None;
+    }
+    let len = buf[pos] as usize;
+    let end = pos + 1 + len;
+    if end > limit || end > buf.len() {
+        return None;
+    }
+    Some((
+        String::from_utf8_lossy(&buf[pos + 1..end]).into_owned(),
+        end,
+    ))
+}
+
+fn parse_dns_naptr(dns: &[u8], start: usize, end: usize) -> Option<String> {
+    if start + 4 > end {
+        return None;
+    }
+    let order = u16::from_be_bytes([dns[start], dns[start + 1]]);
+    let pref = u16::from_be_bytes([dns[start + 2], dns[start + 3]]);
+    let (flags, p1) = read_dns_char_str(dns, start + 4, end)?;
+    let (service, p2) = read_dns_char_str(dns, p1, end)?;
+    let (_regexp, p3) = read_dns_char_str(dns, p2, end)?;
+    let repl = read_dns_name(dns, p3).map(|(n, _)| n).unwrap_or_default();
+    Some(format!(
+        "order={order} pref={pref} flags=\"{flags}\" service=\"{service}\" repl={repl}"
+    ))
 }
 
 // ---------- TLS 1.2 / 1.3 ----------
@@ -397,33 +656,72 @@ impl ProtocolDissector for TlsDissector {
                 }
             }
             0x16 => {
-                let hs = &p[5..p.len().min(5 + rec_len)];
-                let hs_type = hs.first().copied();
-                match hs_type {
-                    Some(1) => {
-                        let (sni, alpn) = parse_client_hello(hs, base + 5, &mut fields);
-                        let summary = match &sni {
-                            Some(host) => format!("{proto_label} ClientHello (SNI={host})"),
-                            None => format!("{proto_label} ClientHello"),
-                        };
-                        meta.tls_sni = sni;
-                        meta.tls_alpn = alpn;
-                        (format!("{version} ClientHello"), summary)
+                let hs_all = &p[5..p.len().min(5 + rec_len)];
+                let mut hs_off = 0usize;
+                let mut title = format!("{version} Handshake");
+                let mut summary = format!("{proto_label} Handshake Message");
+                let mut set_primary = false;
+                let mut hs_guard = 0usize;
+                while hs_off + 4 <= hs_all.len() && hs_guard < 16 {
+                    hs_guard += 1;
+                    let hs_type = hs_all[hs_off];
+                    let hs_len = ((hs_all[hs_off + 1] as usize) << 16)
+                        | ((hs_all[hs_off + 2] as usize) << 8)
+                        | (hs_all[hs_off + 3] as usize);
+                    let msg_end = (hs_off + 4 + hs_len).min(hs_all.len());
+                    let hs = &hs_all[hs_off..msg_end];
+                    let abs_hs = base + 5 + hs_off;
+                    match hs_type {
+                        1 => {
+                            let (sni, alpn) = parse_client_hello(hs, abs_hs, &mut fields);
+                            if !set_primary {
+                                summary = match &sni {
+                                    Some(host) => format!("{proto_label} ClientHello (SNI={host})"),
+                                    None => format!("{proto_label} ClientHello"),
+                                };
+                                title = format!("{version} ClientHello");
+                                set_primary = true;
+                            }
+                            meta.tls_sni = sni;
+                            meta.tls_alpn = alpn;
+                        }
+                        2 => {
+                            let cipher_summary = parse_server_hello_cipher(hs, abs_hs, &mut fields);
+                            if !set_primary {
+                                title = format!("{version} ServerHello");
+                                summary = cipher_summary
+                                    .map(|c| format!("{proto_label} ServerHello ({c})"))
+                                    .unwrap_or_else(|| format!("{proto_label} ServerHello"));
+                                set_primary = true;
+                            }
+                        }
+                        11 => {
+                            let cert_cn = parse_tls_certificate_message(
+                                hs,
+                                abs_hs,
+                                ctx.timestamp_ns,
+                                &mut fields,
+                            );
+                            if !set_primary {
+                                title = format!("{version} Certificate");
+                                summary = match cert_cn {
+                                    Some(cn) => format!("{proto_label} Certificate ({cn})"),
+                                    None => format!("{proto_label} Certificate"),
+                                };
+                                set_primary = true;
+                            }
+                        }
+                        _ => {}
                     }
-                    Some(2) => {
-                        let cipher_summary = parse_server_hello_cipher(hs, base + 5, &mut fields);
-                        (
-                            format!("{version} ServerHello"),
-                            cipher_summary
-                                .map(|c| format!("{proto_label} ServerHello ({c})"))
-                                .unwrap_or_else(|| format!("{proto_label} ServerHello")),
-                        )
+                    if msg_end <= hs_off + 4 && hs_len > 0 {
+                        break;
                     }
-                    _ => (
-                        format!("{version} Handshake"),
-                        format!("{proto_label} Handshake Message"),
-                    ),
+                    hs_off = hs_off + 4 + hs_len;
+                    if hs_off >= hs_all.len() {
+                        break;
+                    }
                 }
+                (title, summary)
             }
             0x17 => (
                 format!("{version} Application Data"),
@@ -450,6 +748,10 @@ impl ProtocolDissector for TlsDissector {
     }
 }
 
+fn is_grease_value(v: u16) -> bool {
+    (v & 0x0f0f) == 0x0a0a && (v >> 8) == (v & 0xff)
+}
+
 fn parse_client_hello(
     hs: &[u8],
     hs_base: usize,
@@ -459,6 +761,7 @@ fn parse_client_hello(
     if hs.len() < 39 {
         return (None, Vec::new());
     }
+    let client_version = u16::from_be_bytes([hs[4], hs[5]]);
     let mut pos = 38usize;
     let sid_len = hs[pos] as usize;
     pos += 1 + sid_len;
@@ -466,7 +769,18 @@ fn parse_client_hello(
         return (None, Vec::new());
     }
     let cs_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
-    pos += 2 + cs_len;
+    pos += 2;
+    let cs_end = (pos + cs_len).min(hs.len());
+    let mut ciphers = Vec::new();
+    let mut cp = pos;
+    while cp + 1 < cs_end {
+        let cs = u16::from_be_bytes([hs[cp], hs[cp + 1]]);
+        if !is_grease_value(cs) {
+            ciphers.push(cs.to_string());
+        }
+        cp += 2;
+    }
+    pos = cs_end;
     if pos + 1 > hs.len() {
         return (None, Vec::new());
     }
@@ -481,12 +795,19 @@ fn parse_client_hello(
 
     let mut sni = None;
     let mut alpn = Vec::new();
+    let mut ext_ids = Vec::new();
+    let mut groups = Vec::new();
+    let mut ec_formats = Vec::new();
     while pos + 4 <= ext_end {
         let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
         let ext_len = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
         let data_start = pos + 4;
         let data_end = (data_start + ext_len).min(ext_end);
         let ext = &hs[data_start..data_end];
+
+        if !is_grease_value(ext_type) {
+            ext_ids.push(ext_type.to_string());
+        }
 
         if ext_type == 0x0000 && ext.len() >= 5 {
             // server_name list
@@ -504,6 +825,25 @@ fn parse_client_hello(
                     source: ByteSource::Frame,
                 });
                 sni = Some(host);
+            }
+        } else if ext_type == 0x000a && ext.len() >= 2 {
+            // supported_groups
+            let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+            let list_end = (2 + list_len).min(ext.len());
+            let mut gp = 2usize;
+            while gp + 1 < list_end {
+                let g = u16::from_be_bytes([ext[gp], ext[gp + 1]]);
+                if !is_grease_value(g) {
+                    groups.push(g.to_string());
+                }
+                gp += 2;
+            }
+        } else if ext_type == 0x000b && !ext.is_empty() {
+            // ec_point_formats
+            let list_len = ext[0] as usize;
+            let list_end = (1 + list_len).min(ext.len());
+            for &fmt in &ext[1..list_end] {
+                ec_formats.push(fmt.to_string());
             }
         } else if ext_type == 0x0010 && ext.len() >= 2 {
             // ALPN protocol list
@@ -531,7 +871,425 @@ fn parse_client_hello(
         pos = data_end;
     }
 
+    let ja3_full = format!(
+        "{client_version},{},{},{},{}",
+        ciphers.join("-"),
+        ext_ids.join("-"),
+        groups.join("-"),
+        ec_formats.join("-")
+    );
+    let ja3_hash = md5_hex(ja3_full.as_bytes());
+    let full_range = ByteRange::new(hs_base, hs_base + hs.len());
+    fields.push(FieldSpan {
+        name: "JA3 Fingerprint".to_string(),
+        value: ja3_hash,
+        byte_range: full_range,
+        source: ByteSource::Frame,
+    });
+    fields.push(FieldSpan {
+        name: "JA3 Fullstring".to_string(),
+        value: ja3_full,
+        byte_range: full_range,
+        source: ByteSource::Frame,
+    });
+
     (sni, alpn)
+}
+
+/// Pure-Rust RFC 1321 MD5 digest returning lowercase 32-char hex string (zero `unsafe`).
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    let mut hex = String::with_capacity(32);
+    for byte in out {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+// ---------- Bounded ASN.1 DER X.509 Certificate Summary ----------
+
+struct DerTlv<'a> {
+    tag: u8,
+    value: &'a [u8],
+    next_offset: usize,
+}
+
+fn read_der_tlv(buf: &[u8], off: usize) -> Option<DerTlv<'_>> {
+    if off >= buf.len() {
+        return None;
+    }
+    let tag = buf[off];
+    let len_byte = *buf.get(off + 1)?;
+    let (len, hdr_end) = if (len_byte & 0x80) == 0 {
+        (len_byte as usize, off + 2)
+    } else {
+        let num_octets = (len_byte & 0x7f) as usize;
+        if num_octets == 0 || num_octets > 4 || off + 2 + num_octets > buf.len() {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &buf[off + 2..off + 2 + num_octets] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, off + 2 + num_octets)
+    };
+    let val_end = hdr_end.checked_add(len)?;
+    if val_end > buf.len() {
+        return None;
+    }
+    Some(DerTlv {
+        tag,
+        value: &buf[hdr_end..val_end],
+        next_offset: val_end,
+    })
+}
+
+fn parse_x509_name(name_der: &[u8]) -> Option<String> {
+    let mut cn = None;
+    let mut org = None;
+    let mut off = 0usize;
+    let mut guard = 0usize;
+    while off < name_der.len() && guard < 32 {
+        guard += 1;
+        let rdn = read_der_tlv(name_der, off)?;
+        off = rdn.next_offset;
+        if rdn.tag != 0x31 {
+            continue;
+        }
+        let mut roff = 0usize;
+        while roff < rdn.value.len() {
+            let Some(atv) = read_der_tlv(rdn.value, roff) else {
+                break;
+            };
+            roff = atv.next_offset;
+            if atv.tag != 0x30 {
+                continue;
+            }
+            let Some(oid) = read_der_tlv(atv.value, 0) else {
+                continue;
+            };
+            let Some(val) = read_der_tlv(atv.value, oid.next_offset) else {
+                continue;
+            };
+            if oid.tag == 0x06 {
+                let text = String::from_utf8_lossy(val.value).into_owned();
+                if oid.value == [0x55, 0x04, 0x03] {
+                    cn = Some(text);
+                } else if oid.value == [0x55, 0x04, 0x0a] {
+                    org = Some(text);
+                }
+            }
+        }
+    }
+    match (cn, org) {
+        (Some(c), Some(o)) if c != o => Some(format!("CN={c}, O={o}")),
+        (Some(c), _) => Some(format!("CN={c}")),
+        (None, Some(o)) => Some(format!("O={o}")),
+        (None, None) => None,
+    }
+}
+
+fn parse_asn1_time(tlv: &DerTlv<'_>) -> Option<(String, i64)> {
+    let s = std::str::from_utf8(tlv.value).ok()?;
+    let (year, rest) = if tlv.tag == 0x17 && s.len() >= 12 {
+        let yy: i32 = s.get(0..2)?.parse().ok()?;
+        let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+        (y, &s[2..])
+    } else if tlv.tag == 0x18 && s.len() >= 14 {
+        let y: i32 = s.get(0..4)?.parse().ok()?;
+        (y, &s[4..])
+    } else {
+        return None;
+    };
+    let month: u32 = rest.get(0..2)?.parse().ok()?;
+    let day: u32 = rest.get(2..4)?.parse().ok()?;
+    let hour: i64 = rest.get(4..6)?.parse().ok()?;
+    let min: i64 = rest.get(6..8)?.parse().ok()?;
+    let sec: i64 = rest.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let date_str = format!("{year:04}-{month:02}-{day:02}");
+    let days = days_from_civil(year, month, day);
+    let unix = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some((date_str, unix))
+}
+
+/// Howard Hinnant's civil-to-days algorithm (UTC epoch 1970-01-01 = 0).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = (y as i64) - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_x509_san(ext_val_der: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(seq) = read_der_tlv(ext_val_der, 0) else {
+        return out;
+    };
+    if seq.tag != 0x30 {
+        return out;
+    }
+    let mut off = 0usize;
+    let mut guard = 0usize;
+    while off < seq.value.len() && guard < 32 {
+        guard += 1;
+        let Some(entry) = read_der_tlv(seq.value, off) else {
+            break;
+        };
+        off = entry.next_offset;
+        match entry.tag {
+            0x82 => {
+                out.push(String::from_utf8_lossy(entry.value).into_owned());
+            }
+            0x87 if entry.value.len() == 4 => {
+                out.push(
+                    Ipv4Addr::new(
+                        entry.value[0],
+                        entry.value[1],
+                        entry.value[2],
+                        entry.value[3],
+                    )
+                    .to_string(),
+                );
+            }
+            0x87 if entry.value.len() == 16 => {
+                let mut b = [0u8; 16];
+                b.copy_from_slice(entry.value);
+                out.push(Ipv6Addr::from(b).to_string());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_tls_certificate_message(
+    hs: &[u8],
+    hs_base: usize,
+    timestamp_ns: u64,
+    fields: &mut Vec<FieldSpan>,
+) -> Option<String> {
+    // Handshake(4) + CertsListLen(3) + FirstCertLen(3) = 10 bytes minimum
+    if hs.len() < 10 {
+        return None;
+    }
+    let certs_len = ((hs[4] as usize) << 16) | ((hs[5] as usize) << 8) | (hs[6] as usize);
+    let list_end = (7 + certs_len).min(hs.len());
+    if 7 + 3 > list_end {
+        return None;
+    }
+    let leaf_len = ((hs[7] as usize) << 16) | ((hs[8] as usize) << 8) | (hs[9] as usize);
+    let leaf_start = 10;
+    let leaf_end = (leaf_start + leaf_len).min(list_end);
+    let cert_der = &hs[leaf_start..leaf_end];
+    let cert_range = ByteRange::new(hs_base + leaf_start, hs_base + leaf_end);
+
+    let cert_seq = read_der_tlv(cert_der, 0)?;
+    if cert_seq.tag != 0x30 {
+        return None;
+    }
+    let tbs = read_der_tlv(cert_seq.value, 0)?;
+    if tbs.tag != 0x30 {
+        return None;
+    }
+
+    let mut pos = 0usize;
+    let mut item = read_der_tlv(tbs.value, pos)?;
+    // Optional [0] version
+    if item.tag == 0xA0 {
+        pos = item.next_offset;
+        item = read_der_tlv(tbs.value, pos)?;
+    }
+    // serialNumber
+    pos = item.next_offset;
+    // signature algorithm
+    let sig_alg = read_der_tlv(tbs.value, pos)?;
+    pos = sig_alg.next_offset;
+    // issuer
+    let issuer_tlv = read_der_tlv(tbs.value, pos)?;
+    pos = issuer_tlv.next_offset;
+    // validity
+    let validity_tlv = read_der_tlv(tbs.value, pos)?;
+    pos = validity_tlv.next_offset;
+    // subject
+    let subject_tlv = read_der_tlv(tbs.value, pos)?;
+    pos = subject_tlv.next_offset;
+    // subjectPublicKeyInfo
+    let spki_tlv = read_der_tlv(tbs.value, pos)?;
+    pos = spki_tlv.next_offset;
+
+    let subject_str = if subject_tlv.tag == 0x30 {
+        parse_x509_name(subject_tlv.value)
+    } else {
+        None
+    };
+    let issuer_str = if issuer_tlv.tag == 0x30 {
+        parse_x509_name(issuer_tlv.value)
+    } else {
+        None
+    };
+
+    let mut validity_str = None;
+    if validity_tlv.tag == 0x30
+        && let Some(nb) = read_der_tlv(validity_tlv.value, 0)
+        && let Some(na) = read_der_tlv(validity_tlv.value, nb.next_offset)
+        && let (Some((nb_s, _)), Some((na_s, na_unix))) =
+            (parse_asn1_time(&nb), parse_asn1_time(&na))
+    {
+        let expired = timestamp_ns > 0 && na_unix < (timestamp_ns / 1_000_000_000) as i64;
+        validity_str = Some(if expired {
+            format!("{nb_s} ~ {na_s} (Expired)")
+        } else {
+            format!("{nb_s} ~ {na_s}")
+        });
+    }
+
+    // Optional extensions [3]
+    let mut san_list = Vec::new();
+    while pos < tbs.value.len() {
+        let Some(opt) = read_der_tlv(tbs.value, pos) else {
+            break;
+        };
+        pos = opt.next_offset;
+        if opt.tag == 0xA3
+            && let Some(exts_seq) = read_der_tlv(opt.value, 0)
+            && exts_seq.tag == 0x30
+        {
+            let mut eoff = 0usize;
+            while eoff < exts_seq.value.len() {
+                let Some(ext) = read_der_tlv(exts_seq.value, eoff) else {
+                    break;
+                };
+                eoff = ext.next_offset;
+                if ext.tag != 0x30 {
+                    continue;
+                }
+                let Some(oid) = read_der_tlv(ext.value, 0) else {
+                    continue;
+                };
+                // OID 2.5.29.17 (subjectAltName) = 55 1D 11
+                if oid.tag == 0x06 && oid.value == [0x55, 0x1d, 0x11] {
+                    let mut next = read_der_tlv(ext.value, oid.next_offset);
+                    if let Some(ref n) = next
+                        && n.tag == 0x01
+                    {
+                        next = read_der_tlv(ext.value, n.next_offset);
+                    }
+                    if let Some(oct) = next
+                        && oct.tag == 0x04
+                    {
+                        san_list = parse_x509_san(oct.value);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref s) = subject_str {
+        fields.push(FieldSpan {
+            name: "Certificate Subject".to_string(),
+            value: s.clone(),
+            byte_range: cert_range,
+            source: ByteSource::Frame,
+        });
+    }
+    if !san_list.is_empty() {
+        fields.push(FieldSpan {
+            name: "Certificate SAN".to_string(),
+            value: san_list.join(", "),
+            byte_range: cert_range,
+            source: ByteSource::Frame,
+        });
+    }
+    if let Some(ref i) = issuer_str {
+        fields.push(FieldSpan {
+            name: "Certificate Issuer".to_string(),
+            value: i.clone(),
+            byte_range: cert_range,
+            source: ByteSource::Frame,
+        });
+    }
+    if let Some(ref v) = validity_str {
+        fields.push(FieldSpan {
+            name: "Certificate Validity".to_string(),
+            value: v.clone(),
+            byte_range: cert_range,
+            source: ByteSource::Frame,
+        });
+    }
+
+    subject_str
 }
 
 fn parse_server_hello_cipher(
@@ -1304,6 +2062,7 @@ mod tests {
             transport: TransportProto::Tcp,
             src_port: 50000,
             dst_port: 80,
+            timestamp_ns: 0,
         };
         let out = Http1Dissector
             .dissect(&ctx)
@@ -1368,6 +2127,7 @@ mod tests {
             transport: TransportProto::Tcp,
             src_port: 54000,
             dst_port: 5432,
+            timestamp_ns: 0,
         };
         let out = dissect_builtin_l7(&ctx).expect("pg pipelined packet");
         assert_eq!(out.proto, AppProto::Postgres);
@@ -1388,6 +2148,7 @@ mod tests {
                 transport: TransportProto::Tcp,
                 src_port: 54000,
                 dst_port: 5432,
+                timestamp_ns: 0,
             };
             let out = dissect_builtin_l7(&ctx);
             assert!(out.is_some());

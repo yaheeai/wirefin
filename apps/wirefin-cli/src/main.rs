@@ -42,7 +42,7 @@ enum Commands {
         /// 以结构化 JSON 格式输出（便于脚本/jq/AI 消费）
         #[arg(long)]
         json: bool,
-        /// 仅筛选指定协议（http/https/grpc/ws/sip/sdp/redis/mysql/pg/kafka/oracle/dns）
+        /// 仅筛选指定协议（http/https/grpc/ws/sip/sdp/rtp/redis/mysql/pg/kafka/oracle/dns）
         #[arg(long)]
         protocol: Option<String>,
         /// 仅显示存在异常/断口的会话
@@ -65,7 +65,7 @@ enum Commands {
         /// 指定单条会话 ID（省略则遍历全部匹配会话）
         #[arg(long)]
         flow: Option<u64>,
-        /// 按协议筛选（http/grpc/ws/sip/sdp/redis/mysql/pg/kafka/oracle）
+        /// 按协议筛选（http/grpc/ws/sip/sdp/rtp/redis/mysql/pg/kafka/oracle）
         #[arg(long)]
         protocol: Option<String>,
         /// 仅显示异常/报错事务

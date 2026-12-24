@@ -3,12 +3,20 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use wirefin_core::{
-    AppProto, BreakEvent, BreakKind, Direction, Endpoint, FlowChain, FlowId, FlowKey, FlowStage,
-    RawPacket, Severity, StageId, StageKind, TransportProto,
+    AppProto, BreakEvent, BreakKind, ByteSource, Direction, Endpoint, FieldSpan, FlowChain, FlowId,
+    FlowKey, FlowStage, LayerLevel, RawPacket, Severity, StageId, StageKind, TransportProto,
 };
-use wirefin_protocol::{ParsedPacket, extract_tcp_segment_info, parse_packet};
+use wirefin_protocol::{
+    ParsedPacket, SdpMediaEndpoint, dissect_rtp_or_rtcp, extract_tcp_segment_info,
+    extract_udp_payload_range, is_valid_rtp_v2_header, parse_packet,
+};
 
 const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
+
+struct AnnouncedMedia {
+    sip_flow_id: FlowId,
+    endpoint: SdpMediaEndpoint,
+}
 
 struct FlowBuilder {
     id: FlowId,
@@ -20,11 +28,12 @@ struct FlowBuilder {
 }
 
 /// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
-/// and automatic break-event diagnostics.
+/// TCP derived analysis, L7 RTT linkage, SDP -> RTP correlation, and break-event diagnostics.
 pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
     let mut order: Vec<FlowKey> = Vec::new();
     let mut builders: HashMap<FlowKey, FlowBuilder> = HashMap::new();
     let mut next_flow_id = 1u64;
+    let mut announced_media: Vec<AnnouncedMedia> = Vec::new();
 
     for (idx, raw) in packets.iter().enumerate() {
         let Ok(parsed) = parse_packet(raw, (idx + 1) as u64, 0, 0) else {
@@ -74,6 +83,16 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             }
         });
 
+        if !parsed.l7_meta.sip_sdp_media.is_empty() {
+            let sip_flow_id = builder.id;
+            for ep in &parsed.l7_meta.sip_sdp_media {
+                announced_media.push(AnnouncedMedia {
+                    sip_flow_id,
+                    endpoint: ep.clone(),
+                });
+            }
+        }
+
         if builder.process.is_none() && raw.process.is_some() {
             builder.process = raw.process.clone();
         }
@@ -87,6 +106,8 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             flows.push(finalize_flow(builder, &mut next_stage_id));
         }
     }
+
+    correlate_rtp_flows(&mut flows, &announced_media);
 
     flows.sort_by_key(|f| f.start_ns);
     flows
@@ -115,6 +136,24 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut seen_sip_msgs: HashSet<(bool, String, String, u32, String, Option<u16>)> =
         HashSet::new();
     let mut seen_tcp_segs: HashSet<(bool, u32, usize)> = HashSet::new();
+
+    // Per-flow TCP derived analysis state
+    let mut client_isn: Option<u32> = None;
+    let mut server_isn: Option<u32> = None;
+    let mut client_wscale: Option<u8> = None;
+    let mut server_wscale: Option<u8> = None;
+    let mut syn_ts: Option<u64> = None;
+    let mut syn_ack_ts: Option<u64> = None;
+    let mut irtt_ns: Option<u64> = None;
+    let mut max_end_seq_client: Option<u32> = None;
+    let mut max_end_seq_server: Option<u32> = None;
+    let mut last_ack_by_client: Option<u32> = None;
+    let mut last_ack_by_server: Option<u32> = None;
+    let mut end_seq_to_frame: HashMap<(bool, u32), u64> = HashMap::new();
+    let mut first_seg_frame: HashMap<(bool, u32, usize), u64> = HashMap::new();
+
+    // Per-flow L7 request/response frame & RTT linkage
+    let mut pair_first_frame: HashMap<u64, (u64, u64)> = HashMap::new();
 
     let mut stages: Vec<FlowStage> = Vec::new();
     let mut http_index = 0u32;
@@ -224,12 +263,71 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                     .map(|s| s.len())
                     .unwrap_or(0)
             });
-        if let (Some(seq), Some(flags)) = (pkt.tcp_seq, pkt.tcp_flags)
-            && (flags.syn() || flags.fin() || payload_len > 0)
-            && !seen_tcp_segs.insert((is_client, seq, payload_len))
-        {
-            direction = Direction::Retransmission;
-            retrans_count += 1;
+        let mut is_tcp_retrans = false;
+        let mut retrans_orig_frame: Option<u64> = None;
+        let mut is_tcp_ooo = false;
+        if let (Some(seq), Some(flags)) = (pkt.tcp_seq, pkt.tcp_flags) {
+            if flags.syn() && !flags.ack() {
+                if client_isn.is_none() {
+                    client_isn = Some(seq);
+                }
+                if client_wscale.is_none() {
+                    client_wscale = pkt.tcp_wscale;
+                }
+                if syn_ts.is_none() {
+                    syn_ts = Some(ts);
+                }
+            } else if flags.syn() && flags.ack() {
+                if server_isn.is_none() {
+                    server_isn = Some(seq);
+                }
+                if server_wscale.is_none() {
+                    server_wscale = pkt.tcp_wscale;
+                }
+                if syn_ack_ts.is_none() {
+                    syn_ack_ts = Some(ts);
+                }
+            } else {
+                if is_client && client_wscale.is_none() && pkt.tcp_wscale.is_some() {
+                    client_wscale = pkt.tcp_wscale;
+                }
+                if !is_client && server_wscale.is_none() && pkt.tcp_wscale.is_some() {
+                    server_wscale = pkt.tcp_wscale;
+                }
+                if is_client
+                    && irtt_ns.is_none()
+                    && flags.ack()
+                    && syn_ts.is_some()
+                    && syn_ack_ts.is_some()
+                    && !handshake_complete
+                {
+                    irtt_ns = Some(ts.saturating_sub(syn_ts.unwrap()));
+                }
+            }
+
+            if flags.syn() || flags.fin() || payload_len > 0 {
+                if !seen_tcp_segs.insert((is_client, seq, payload_len)) {
+                    direction = Direction::Retransmission;
+                    retrans_count += 1;
+                    is_tcp_retrans = true;
+                    retrans_orig_frame =
+                        first_seg_frame.get(&(is_client, seq, payload_len)).copied();
+                } else {
+                    if first_seg_frame.len() < 4096 {
+                        first_seg_frame.insert((is_client, seq, payload_len), pkt.decoded.frame_no);
+                    }
+                    let max_end_slot = if is_client {
+                        &mut max_end_seq_client
+                    } else {
+                        &mut max_end_seq_server
+                    };
+                    if let Some(prev_max) = *max_end_slot
+                        && (seq.wrapping_sub(prev_max) as i32) < 0
+                    {
+                        is_tcp_ooo = true;
+                    }
+                }
+            }
         }
 
         if pkt.tcp_flags.is_some_and(|f| f.rst())
@@ -240,6 +338,214 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             has_error = true;
         }
         pkt.decoded.direction = direction;
+
+        // Enrich L4 TCP layer with Wireshark-grade derived analysis fields.
+        if let (Some(seq), Some(flags)) = (pkt.tcp_seq, pkt.tcp_flags) {
+            let my_isn = if is_client { client_isn } else { server_isn };
+            let peer_isn = if is_client { server_isn } else { client_isn };
+            let my_wscale = if is_client {
+                client_wscale
+            } else {
+                server_wscale
+            };
+            let seg_consume = payload_len as u32 + u32::from(flags.syn()) + u32::from(flags.fin());
+            let end_seq = seq.wrapping_add(seg_consume);
+            let mut analysis_notes: Vec<String> = Vec::new();
+            let mut derived_fields: Vec<FieldSpan> = Vec::new();
+
+            if let Some(l4) = pkt
+                .decoded
+                .layers
+                .iter()
+                .find(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"))
+            {
+                let seq_range = l4
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "Sequence")
+                    .map(|f| f.byte_range)
+                    .unwrap_or(l4.byte_range);
+                let ack_range = l4
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "Ack")
+                    .map(|f| f.byte_range)
+                    .unwrap_or(l4.byte_range);
+                let win_range = l4
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "Window")
+                    .map(|f| f.byte_range)
+                    .unwrap_or(l4.byte_range);
+                let raw_win = l4
+                    .fields
+                    .iter()
+                    .find(|f| f.name == "Window")
+                    .and_then(|f| f.value.parse::<u16>().ok());
+
+                if let Some(isn) = my_isn {
+                    let rel_seq = seq.wrapping_sub(isn);
+                    derived_fields.push(FieldSpan {
+                        name: "Relative Seq".to_string(),
+                        value: rel_seq.to_string(),
+                        byte_range: seq_range,
+                        source: ByteSource::Frame,
+                    });
+                    if seg_consume > 0 {
+                        let next_rel = rel_seq.wrapping_add(seg_consume);
+                        derived_fields.push(FieldSpan {
+                            name: "Next Seq".to_string(),
+                            value: next_rel.to_string(),
+                            byte_range: seq_range,
+                            source: ByteSource::Frame,
+                        });
+                    }
+                }
+                if flags.ack()
+                    && let Some(ack_num) = pkt.tcp_ack
+                {
+                    if let Some(pisn) = peer_isn {
+                        let rel_ack = ack_num.wrapping_sub(pisn);
+                        derived_fields.push(FieldSpan {
+                            name: "Relative Ack".to_string(),
+                            value: rel_ack.to_string(),
+                            byte_range: ack_range,
+                            source: ByteSource::Frame,
+                        });
+                    }
+                    if let Some(&acked_frame) = end_seq_to_frame.get(&(!is_client, ack_num)) {
+                        analysis_notes.push(format!("ACKs Frame #{acked_frame}"));
+                    }
+                }
+                if let Some(w) = raw_win {
+                    if w == 0 {
+                        derived_fields.push(FieldSpan {
+                            name: "Calculated Window".to_string(),
+                            value: "0 (Zero Window)".to_string(),
+                            byte_range: win_range,
+                            source: ByteSource::Frame,
+                        });
+                        analysis_notes.push("Zero Window".to_string());
+                    } else if let Some(shift) = my_wscale {
+                        let calc = (w as u64).checked_shl(shift as u32).unwrap_or(w as u64);
+                        let mult = 1u64.checked_shl(shift as u32).unwrap_or(1);
+                        derived_fields.push(FieldSpan {
+                            name: "Calculated Window".to_string(),
+                            value: format!("{calc} (raw {w} × {mult})"),
+                            byte_range: win_range,
+                            source: ByteSource::Frame,
+                        });
+                    }
+                }
+                if is_tcp_retrans {
+                    if let Some(orig) = retrans_orig_frame {
+                        analysis_notes.push(format!("Retransmission of Frame #{orig}"));
+                    } else {
+                        analysis_notes.push("Retransmission".to_string());
+                    }
+                } else if is_tcp_ooo {
+                    analysis_notes.push("Out-of-Order".to_string());
+                }
+
+                if let Some(irtt) = irtt_ns
+                    && is_client
+                    && flags.ack()
+                    && !flags.syn()
+                    && !handshake_complete
+                    && syn_ack_ts.is_some()
+                {
+                    derived_fields.push(FieldSpan {
+                        name: "Initial RTT (iRTT)".to_string(),
+                        value: format!("{:.2}ms", irtt as f64 / 1_000_000.0),
+                        byte_range: l4.byte_range,
+                        source: ByteSource::Frame,
+                    });
+                }
+
+                if !analysis_notes.is_empty() {
+                    derived_fields.push(FieldSpan {
+                        name: "TCP Analysis".to_string(),
+                        value: analysis_notes.join(" · "),
+                        byte_range: l4.byte_range,
+                        source: ByteSource::Frame,
+                    });
+                }
+            }
+
+            if flags.ack()
+                && let Some(ack_num) = pkt.tcp_ack
+            {
+                let ack_slot = if is_client {
+                    &mut last_ack_by_client
+                } else {
+                    &mut last_ack_by_server
+                };
+                match *ack_slot {
+                    None => *ack_slot = Some(ack_num),
+                    Some(prev) if (ack_num.wrapping_sub(prev) as i32) > 0 => {
+                        *ack_slot = Some(ack_num);
+                    }
+                    _ => {}
+                }
+            }
+
+            if seg_consume > 0 {
+                let max_end_slot = if is_client {
+                    &mut max_end_seq_client
+                } else {
+                    &mut max_end_seq_server
+                };
+                match *max_end_slot {
+                    None => *max_end_slot = Some(end_seq),
+                    Some(prev) if (end_seq.wrapping_sub(prev) as i32) > 0 => {
+                        *max_end_slot = Some(end_seq);
+                    }
+                    _ => {}
+                }
+                if end_seq_to_frame.len() < 4096 {
+                    end_seq_to_frame.insert((is_client, end_seq), pkt.decoded.frame_no);
+                }
+            }
+
+            // Compute Bytes in Flight from highest sent end-seq minus peer's latest ACK (when known).
+            if payload_len > 0
+                && let Some(my_max) = if is_client {
+                    max_end_seq_client
+                } else {
+                    max_end_seq_server
+                }
+                && let Some(l4) = pkt
+                    .decoded
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"))
+            {
+                let base_ack = if is_client {
+                    last_ack_by_server
+                } else {
+                    last_ack_by_client
+                }
+                .unwrap_or(seq);
+                let bif = my_max.wrapping_sub(base_ack) as i32;
+                if bif > 0 {
+                    derived_fields.push(FieldSpan {
+                        name: "Bytes in Flight".to_string(),
+                        value: format!("{bif} B"),
+                        byte_range: l4.byte_range,
+                        source: ByteSource::Frame,
+                    });
+                }
+                l4.fields.extend(derived_fields);
+            } else if !derived_fields.is_empty()
+                && let Some(l4) = pkt
+                    .decoded
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"))
+            {
+                l4.fields.extend(derived_fields);
+            }
+        }
 
         // Assign pairing ID & classify stage kind
         let mut break_event: Option<BreakEvent> = None;
@@ -489,6 +795,43 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             StageKind::DataTransfer
         };
 
+        // L7 Request in Frame & Response Time linkage across DNS / HTTP / SIP.
+        if matches!(
+            pkt.app_proto,
+            AppProto::Dns | AppProto::Http1 | AppProto::Sip
+        ) && let Some(pid) = pkt.decoded.pair_id
+        {
+            if let Some(&(req_frame, req_ts)) = pair_first_frame.get(&pid) {
+                let is_resp = pkt.l7_meta.dns_is_response
+                    || pkt.l7_meta.http_status.is_some()
+                    || pkt.l7_meta.sip_status.is_some();
+                if is_resp
+                    && req_frame != pkt.decoded.frame_no
+                    && let Some(l7) = pkt
+                        .decoded
+                        .layers
+                        .iter_mut()
+                        .find(|l| l.level == LayerLevel::L7)
+                {
+                    let rtt_ms = ts.saturating_sub(req_ts) as f64 / 1_000_000.0;
+                    l7.fields.push(FieldSpan {
+                        name: "Request in Frame".to_string(),
+                        value: format!("#{req_frame}"),
+                        byte_range: l7.byte_range,
+                        source: ByteSource::Frame,
+                    });
+                    l7.fields.push(FieldSpan {
+                        name: "Response Time".to_string(),
+                        value: format!("{rtt_ms:.2}ms"),
+                        byte_range: l7.byte_range,
+                        source: ByteSource::Frame,
+                    });
+                }
+            } else {
+                pair_first_frame.insert(pid, (pkt.decoded.frame_no, ts));
+            }
+        }
+
         let should_push_new = stages.last().map(|s| s.kind != stage_kind).unwrap_or(true);
         if should_push_new {
             let sid = StageId(*next_stage_id);
@@ -624,4 +967,315 @@ fn truncate_stage_path(path: &str, max_chars: usize) -> String {
     let mut out: String = path.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+#[derive(Default)]
+struct RtpSeqStats {
+    total_packets: u64,
+    last_seq: Option<u16>,
+    lost_packets: u64,
+    out_of_order: u64,
+    prev_arrival_ns: Option<u64>,
+    prev_transit_ms: Option<f64>,
+    jitter_ms: f64,
+    max_jitter_ms: f64,
+    codec: Option<String>,
+    ssrc: Option<u32>,
+}
+
+impl RtpSeqStats {
+    fn observe(
+        &mut self,
+        seq: u16,
+        ts_ns: u64,
+        rtp_ts: Option<u32>,
+        codec: &str,
+        ssrc: Option<u32>,
+    ) {
+        self.total_packets += 1;
+        if self.codec.is_none() && !codec.is_empty() {
+            self.codec = Some(codec.to_string());
+        }
+        if self.ssrc.is_none() {
+            self.ssrc = ssrc;
+        }
+        if let Some(prev) = self.last_seq {
+            let delta = seq.wrapping_sub(prev) as i16;
+            if delta == 1 {
+                self.last_seq = Some(seq);
+            } else if delta > 1 {
+                self.lost_packets += (delta - 1) as u64;
+                self.last_seq = Some(seq);
+            } else if delta < 0 {
+                self.out_of_order += 1;
+            }
+        } else {
+            self.last_seq = Some(seq);
+        }
+
+        // RFC 3550 interarrival jitter approximation in milliseconds.
+        let clock_hz = if let Some(ref c) = self.codec
+            && let Some((_, rate_s)) = c.split_once('/')
+            && let Ok(rate) = rate_s.parse::<f64>()
+            && rate > 0.0
+        {
+            rate
+        } else {
+            90_000.0
+        };
+        if let (Some(prev_arr), Some(cur_rtp)) = (self.prev_arrival_ns, rtp_ts) {
+            let arrival_ms = ts_ns.saturating_sub(prev_arr) as f64 / 1_000_000.0;
+            let rtp_ms = cur_rtp as f64 / (clock_hz / 1000.0);
+            let transit = arrival_ms - rtp_ms;
+            if let Some(prev_t) = self.prev_transit_ms {
+                let d = (transit - prev_t).abs();
+                // Clamp absurd jumps across wrapped/reset timestamps.
+                if d < 5_000.0 {
+                    self.jitter_ms += (d - self.jitter_ms) / 16.0;
+                    if self.jitter_ms > self.max_jitter_ms {
+                        self.max_jitter_ms = self.jitter_ms;
+                    }
+                }
+            }
+            self.prev_transit_ms = Some(transit);
+        }
+        self.prev_arrival_ns = Some(ts_ns);
+    }
+
+    fn loss_pct(&self) -> f64 {
+        let expected = self.total_packets + self.lost_packets;
+        if expected == 0 {
+            0.0
+        } else {
+            (self.lost_packets as f64 / expected as f64) * 100.0
+        }
+    }
+}
+
+fn find_matching_sdp_media<'a>(
+    flow: &FlowChain,
+    announced: &'a [AnnouncedMedia],
+) -> Option<&'a AnnouncedMedia> {
+    let is_tcp = match flow.key.proto {
+        TransportProto::Tcp => true,
+        TransportProto::Udp => false,
+        _ => return None,
+    };
+    let c = flow.key.client;
+    let s = flow.key.server;
+    // Prefer exact (ip, port, is_tcp) match, then fallback to (port, is_tcp) match.
+    announced
+        .iter()
+        .find(|m| {
+            m.endpoint.is_tcp == is_tcp
+                && m.endpoint.port > 0
+                && m.endpoint.ip.is_some_and(|ip| {
+                    (ip == c.ip && m.endpoint.port == c.port)
+                        || (ip == s.ip && m.endpoint.port == s.port)
+                })
+        })
+        .or_else(|| {
+            announced.iter().find(|m| {
+                m.endpoint.is_tcp == is_tcp
+                    && m.endpoint.port > 0
+                    && m.endpoint.ip.is_none()
+                    && (m.endpoint.port == c.port || m.endpoint.port == s.port)
+            })
+        })
+}
+
+fn matches_udp_rtp_heuristic(flow: &FlowChain) -> bool {
+    if flow.key.proto != TransportProto::Udp {
+        return false;
+    }
+    let mut ssrc_seqs: HashMap<u32, Vec<u16>> = HashMap::new();
+    for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
+        let Some(range) = extract_udp_payload_range(pkt) else {
+            continue;
+        };
+        let payload = &pkt.raw_bytes[range.start..range.end];
+        if let Some((seq, ssrc, _pt)) = is_valid_rtp_v2_header(payload) {
+            ssrc_seqs.entry(ssrc).or_default().push(seq);
+        }
+    }
+    for seqs in ssrc_seqs.values() {
+        if seqs.len() >= 3 {
+            let mut monotonic = 0usize;
+            for w in seqs.windows(2) {
+                let d = w[1].wrapping_sub(w[0]) as i16;
+                if d > 0 && d <= 32 {
+                    monotonic += 1;
+                }
+            }
+            if monotonic >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn correlate_rtp_flows(flows: &mut [FlowChain], announced: &[AnnouncedMedia]) {
+    for flow in flows.iter_mut() {
+        if !matches!(flow.app_proto, AppProto::Udp | AppProto::Tcp) {
+            continue;
+        }
+        let is_tcp = flow.key.proto == TransportProto::Tcp;
+        let matched = find_matching_sdp_media(flow, announced);
+        if matched.is_none() && !matches_udp_rtp_heuristic(flow) {
+            continue;
+        }
+
+        let hint = matched.map(|m| &m.endpoint);
+        let sip_flow_id = matched.map(|m| m.sip_flow_id);
+        let mut stats_map: HashMap<(bool, u32), RtpSeqStats> = HashMap::new();
+        let mut any_rtp_or_rtcp = false;
+        let mut first_codec: Option<String> = None;
+        let mut first_ssrc: Option<u32> = None;
+
+        for stage in &mut flow.stages {
+            for pkt in &mut stage.packets {
+                let range = if is_tcp {
+                    extract_tcp_segment_info(pkt).map(|(_, r)| r)
+                } else {
+                    extract_udp_payload_range(pkt)
+                };
+                let Some(range) = range else {
+                    continue;
+                };
+                if range.is_empty() || range.end > pkt.raw_bytes.len() {
+                    continue;
+                }
+                let payload = &pkt.raw_bytes[range.start..range.end];
+                let Some(mut parsed) = dissect_rtp_or_rtcp(payload, range.start, is_tcp, hint)
+                else {
+                    continue;
+                };
+                any_rtp_or_rtcp = true;
+                let is_out = matches!(pkt.direction, Direction::Outbound);
+
+                if !parsed.is_rtcp
+                    && let Some(seq) = parsed.seq
+                    && let Some(ssrc) = parsed.ssrc
+                {
+                    if first_codec.is_none() {
+                        first_codec = Some(parsed.codec.clone());
+                    }
+                    if first_ssrc.is_none() {
+                        first_ssrc = Some(ssrc);
+                    }
+                    stats_map.entry((is_out, ssrc)).or_default().observe(
+                        seq,
+                        pkt.timestamp_ns,
+                        parsed.timestamp,
+                        &parsed.codec,
+                        Some(ssrc),
+                    );
+                }
+
+                if let Some(sfid) = sip_flow_id {
+                    parsed.layer.fields.push(FieldSpan {
+                        name: "SIP Signaling Flow".to_string(),
+                        value: format!("#{}", sfid.0),
+                        byte_range: parsed.layer.byte_range,
+                        source: ByteSource::Frame,
+                    });
+                }
+                if let Some(cid) = hint.and_then(|h| h.call_id.as_deref()) {
+                    parsed.layer.fields.push(FieldSpan {
+                        name: "SIP Call-ID".to_string(),
+                        value: cid.to_string(),
+                        byte_range: parsed.layer.byte_range,
+                        source: ByteSource::Frame,
+                    });
+                }
+
+                pkt.summary = parsed.summary;
+                // Update L1 Protocols in Frame to append rtp/rtcp if not already present.
+                let proto_tag = if parsed.is_rtcp { "rtcp" } else { "rtp" };
+                if let Some(l1) = pkt.layers.iter_mut().find(|l| l.level == LayerLevel::L1)
+                    && let Some(pf) = l1
+                        .fields
+                        .iter_mut()
+                        .find(|f| f.name == "Protocols in Frame")
+                    && !pf.value.split(':').any(|p| p == proto_tag)
+                {
+                    pf.value.push(':');
+                    pf.value.push_str(proto_tag);
+                }
+                // Prepend L7 RTP/RTCP layer at top (strictly L7 -> L4 -> L3 -> L2 -> L1).
+                pkt.layers.insert(0, parsed.layer);
+            }
+        }
+
+        if !any_rtp_or_rtcp {
+            continue;
+        }
+
+        // Compute aggregate loss/jitter and attach RTP Stream Stats onto each RTP L7 layer.
+        let mut worst_loss = 0.0f64;
+        let mut total_pkts = 0u64;
+        let mut total_lost = 0u64;
+        let mut max_jitter = 0.0f64;
+        for st in stats_map.values() {
+            total_pkts += st.total_packets;
+            total_lost += st.lost_packets;
+            let lp = st.loss_pct();
+            if lp > worst_loss {
+                worst_loss = lp;
+            }
+            if st.max_jitter_ms > max_jitter {
+                max_jitter = st.max_jitter_ms;
+            }
+        }
+
+        if total_pkts > 0 {
+            let stats_line = format!(
+                "{total_pkts} pkts · {total_lost} lost ({worst_loss:.1}%) · jitter {max_jitter:.2}ms"
+            );
+            for stage in &mut flow.stages {
+                for pkt in &mut stage.packets {
+                    if let Some(l7) = pkt.layers.iter_mut().find(|l| {
+                        l.level == LayerLevel::L7
+                            && (l.title.starts_with("RTP") || l.title.starts_with("TCP/RTP"))
+                    }) {
+                        l7.fields.push(FieldSpan {
+                            name: "RTP Stream Stats".to_string(),
+                            value: stats_line.clone(),
+                            byte_range: l7.byte_range,
+                            source: ByteSource::Frame,
+                        });
+                    }
+                }
+            }
+        }
+
+        flow.app_proto = AppProto::Rtp;
+        let media_kind = hint.map(|h| h.media.as_str()).unwrap_or("media");
+        let codec_label = first_codec.as_deref().unwrap_or("RTP");
+        let ssrc_label = if let Some(gb) = hint.and_then(|h| h.gb_ssrc) {
+            format!(" (SSRC {gb:010})")
+        } else if let Some(ssrc) = first_ssrc {
+            format!(" (SSRC 0x{ssrc:08x})")
+        } else {
+            String::new()
+        };
+        flow.title = format!("RTP {media_kind} {codec_label}{ssrc_label}");
+        if worst_loss > 5.0 {
+            flow.severity = Severity::Error;
+            flow.flag_text = Some("RTP LOSS".to_string());
+        } else if worst_loss > 1.0 && flow.severity == Severity::Ok {
+            flow.severity = Severity::Warn;
+        }
+        let duration_ms = flow.duration_ns() as f64 / 1_000_000.0;
+        let pcount = flow.packet_count();
+        flow.ai_summary = if total_lost > 0 {
+            format!(
+                "{} ({pcount} pkts, {duration_ms:.1}ms, loss {worst_loss:.1}%, jitter {max_jitter:.2}ms)",
+                flow.title
+            )
+        } else {
+            format!("{} ({pcount} pkts, {duration_ms:.1}ms)", flow.title)
+        };
+    }
 }

@@ -169,24 +169,29 @@ impl FlowFilter {
             return true;
         }
 
-        // For SIP flows, plain-text search also matches Call-ID, From/To URIs, and packet summaries
-        // so pasting a Call-ID directly into the search box finds every leg of the session.
-        if flow.app_proto == AppProto::Sip {
+        // For SIP / RTP / TLS flows, plain-text search also matches Call-ID, SSRC, JA3, Cert Subject & summaries
+        if matches!(
+            flow.app_proto,
+            AppProto::Sip | AppProto::Rtp | AppProto::Tls | AppProto::Https
+        ) {
             for stage in &flow.stages {
                 for pkt in &stage.packets {
                     if pkt.summary.to_ascii_lowercase().contains(&query) {
                         return true;
                     }
                     for layer in &pkt.layers {
-                        if layer.level == crate::model::LayerLevel::L7
-                            && layer.title.starts_with("SIP")
-                        {
+                        if layer.level == crate::model::LayerLevel::L7 {
                             for field in &layer.fields {
                                 if (field.name.eq_ignore_ascii_case("Call-ID")
+                                    || field.name.eq_ignore_ascii_case("SIP Call-ID")
                                     || field.name.eq_ignore_ascii_case("From")
                                     || field.name.eq_ignore_ascii_case("To")
                                     || field.name.eq_ignore_ascii_case("Method")
-                                    || field.name.eq_ignore_ascii_case("Status"))
+                                    || field.name.eq_ignore_ascii_case("Status")
+                                    || field.name.eq_ignore_ascii_case("SSRC")
+                                    || field.name == "JA3 Fingerprint"
+                                    || field.name == "Certificate Subject"
+                                    || field.name == "Certificate SAN")
                                     && field.value.to_ascii_lowercase().contains(&query)
                                 {
                                     return true;

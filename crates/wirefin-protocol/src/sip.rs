@@ -1487,6 +1487,48 @@ impl ProtocolDissector for SipDissector {
             (ctx.payload_range.start + msg.msg_end).min(ctx.payload_range.end),
         );
 
+        let sip_sdp_media = sdp
+            .as_ref()
+            .map(|s| {
+                let sess_ip = s
+                    .connection_ip
+                    .as_deref()
+                    .and_then(|ip| ip.parse::<std::net::IpAddr>().ok());
+                let gb_ssrc = s
+                    .gb_ssrc
+                    .as_deref()
+                    .and_then(|y| y.trim().parse::<u32>().ok());
+                s.media
+                    .iter()
+                    .map(|m| {
+                        let media_ip = m
+                            .connection
+                            .as_deref()
+                            .and_then(|c| c.split_whitespace().nth(2))
+                            .and_then(|ip| ip.split('/').next())
+                            .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
+                            .or(sess_ip);
+                        let is_tcp = m.proto.to_ascii_uppercase().contains("TCP");
+                        let rtpmap = m
+                            .rtpmap
+                            .iter()
+                            .filter_map(|(pt, enc)| pt.parse::<u8>().ok().map(|p| (p, enc.clone())))
+                            .collect();
+                        crate::rtp::SdpMediaEndpoint {
+                            ip: media_ip,
+                            port: m.port,
+                            is_tcp,
+                            media: m.media.clone(),
+                            direction: m.direction.clone().or_else(|| s.direction.clone()),
+                            rtpmap,
+                            gb_ssrc,
+                            call_id: msg.call_id.clone(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let meta = L7Meta {
             sip_method: msg.method,
             sip_uri: msg.request_uri,
@@ -1498,6 +1540,7 @@ impl ProtocolDissector for SipDissector {
             sip_cseq_method: msg.cseq_method,
             sip_via_branch: msg.via_branch,
             sip_has_sdp: sdp.is_some(),
+            sip_sdp_media,
             ..L7Meta::default()
         };
 
@@ -2116,6 +2159,7 @@ mod tests {
             transport: TransportProto::Udp,
             src_port: 5088,
             dst_port: 5060,
+            timestamp_ns: 0,
         };
         let out = SipDissector.dissect(&ctx).expect("should dissect SIP+SDP");
         assert_eq!(out.proto, AppProto::Sip);

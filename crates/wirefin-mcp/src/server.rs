@@ -1434,12 +1434,64 @@ impl McpServer {
             if let Some(obj) = out.as_object_mut() {
                 obj.insert(
                     "sip_call_ids".to_string(),
-                    Value::Array(call_ids.into_iter().map(Value::String).collect()),
+                    Value::Array(call_ids.iter().cloned().map(Value::String).collect()),
                 );
                 obj.insert(
                     "correlated_sip_flows".to_string(),
                     Value::Array(sibling_flows),
                 );
+                let rtp_flows: Vec<Value> = self
+                    .flows
+                    .iter()
+                    .filter(|other| other.id != flow.id && other.app_proto == AppProto::Rtp)
+                    .filter(|other| {
+                        let (linked_fid, rtp_cids) = extract_rtp_sip_links(other);
+                        linked_fid == Some(flow.id)
+                            || rtp_cids.iter().any(|c| call_ids.iter().any(|t| t == c))
+                    })
+                    .map(|other| {
+                        json!({
+                            "flow_id": other.id.0,
+                            "transport": other.key.proto.to_string(),
+                            "client": other.key.client.to_string(),
+                            "server": other.key.server.to_string(),
+                            "title": self.redactor.redact_text(&other.title),
+                            "duration_ms": round_ms(other.duration_ms()),
+                            "severity": severity_label(other.severity),
+                        })
+                    })
+                    .collect();
+                obj.insert("correlated_rtp_flows".to_string(), Value::Array(rtp_flows));
+            }
+        } else if flow.app_proto == AppProto::Rtp {
+            let (linked_fid, rtp_cids) = extract_rtp_sip_links(flow);
+            let sip_flow = linked_fid
+                .and_then(|fid| self.flows.iter().find(|f| f.id == fid))
+                .or_else(|| {
+                    self.flows.iter().find(|other| {
+                        other.app_proto == AppProto::Sip
+                            && extract_sip_call_ids(other)
+                                .iter()
+                                .any(|c| rtp_cids.iter().any(|rc| rc == c))
+                    })
+                });
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "sip_call_ids".to_string(),
+                    Value::Array(rtp_cids.into_iter().map(Value::String).collect()),
+                );
+                if let Some(sf) = sip_flow {
+                    obj.insert(
+                        "sip_signaling_flow".to_string(),
+                        json!({
+                            "flow_id": sf.id.0,
+                            "transport": sf.key.proto.to_string(),
+                            "title": self.redactor.redact_text(&sf.title),
+                            "duration_ms": round_ms(sf.duration_ms()),
+                            "severity": severity_label(sf.severity),
+                        }),
+                    );
+                }
             }
         }
         serde_json::to_string_pretty(&out).map_err(|e| format!("json serialize error: {e}"))
@@ -2059,6 +2111,33 @@ struct DnsCorrelation {
     time_before_flow_ms: f64,
 }
 
+fn extract_rtp_sip_links(flow: &FlowChain) -> (Option<FlowId>, Vec<String>) {
+    let mut sip_flow_id = None;
+    let mut call_ids = Vec::new();
+    for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
+        for layer in pkt.layers.iter().filter(|l| l.level == LayerLevel::L7) {
+            for field in &layer.fields {
+                if field.name == "SIP Signaling Flow"
+                    && sip_flow_id.is_none()
+                    && let Some(num) = field
+                        .value
+                        .trim()
+                        .strip_prefix('#')
+                        .and_then(|s| s.parse::<u64>().ok())
+                {
+                    sip_flow_id = Some(FlowId(num));
+                } else if field.name == "SIP Call-ID" {
+                    let cid = field.value.trim();
+                    if !cid.is_empty() && !call_ids.iter().any(|c| c == cid) {
+                        call_ids.push(cid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (sip_flow_id, call_ids)
+}
+
 fn extract_sip_call_ids(flow: &FlowChain) -> Vec<String> {
     let mut call_ids = Vec::new();
     for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
@@ -2138,6 +2217,12 @@ fn flow_matches_protocol(flow: &FlowChain, proto: &str) -> bool {
         "tls" | "ssl" | "tlcp" => matches!(flow.app_proto, AppProto::Tls | AppProto::Https),
         "dns" => flow.app_proto == AppProto::Dns,
         "sip" | "sips" => flow.app_proto == AppProto::Sip,
+        "rtp" => flow.app_proto == AppProto::Rtp,
+        "rtcp" => flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
+            pkt.layers
+                .iter()
+                .any(|l| l.level == LayerLevel::L7 && l.title.starts_with("RTCP"))
+        }),
         "sdp" => flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
             pkt.layers
                 .iter()

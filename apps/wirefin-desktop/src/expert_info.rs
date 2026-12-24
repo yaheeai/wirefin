@@ -48,6 +48,7 @@ pub enum ExpertCategory {
     DnsError,
     HttpError,
     SipError,
+    RtpError,
 }
 
 impl ExpertCategory {
@@ -61,6 +62,7 @@ impl ExpertCategory {
             Self::DnsError => "DNS",
             Self::HttpError => "HTTP",
             Self::SipError => "SIP",
+            Self::RtpError => "RTP",
         }
     }
 }
@@ -311,7 +313,51 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
         });
     }
 
-    // 2. Inter-packet latency anomaly (identical thresholds as TIMEFLOW Δt bar)
+    // 2. Derived L3/L4/L7 field anomalies (bad IPv4 checksum, IP fragmentation, expired TLS cert, RTP loss)
+    for layer in &pkt.layers {
+        for field in &layer.fields {
+            if layer.title.starts_with("IPv4")
+                && field.name == "Header Checksum"
+                && field.value.contains("Incorrect")
+            {
+                findings.push(PacketFinding {
+                    severity: ExpertSeverity::Error,
+                    category: ExpertCategory::Break,
+                    title: crate::tr_fmt!("IPv4 头部校验错误", "Bad IPv4 Header Checksum"),
+                    detail: format!("{} · {}", layer.title, field.value),
+                });
+            } else if layer.title.starts_with("IPv4")
+                && field.name == "Fragment Offset"
+                && field.value.contains("Fragmented")
+            {
+                findings.push(PacketFinding {
+                    severity: ExpertSeverity::Warning,
+                    category: ExpertCategory::Break,
+                    title: crate::tr_fmt!("IPv4 分片报文", "IPv4 Fragmented Packet"),
+                    detail: format!("{} · {}", layer.title, field.value),
+                });
+            } else if field.name == "Certificate Validity" && field.value.contains("(Expired)") {
+                findings.push(PacketFinding {
+                    severity: ExpertSeverity::Error,
+                    category: ExpertCategory::TlsError,
+                    title: crate::tr_fmt!("TLS 证书已过期", "Expired TLS Certificate"),
+                    detail: field.value.clone(),
+                });
+            } else if field.name == "RTP Stream Stats"
+                && !field.value.contains("· 0 lost")
+                && field.value.contains("lost")
+            {
+                findings.push(PacketFinding {
+                    severity: ExpertSeverity::Warning,
+                    category: ExpertCategory::RtpError,
+                    title: crate::tr_fmt!("RTP 媒体流丢包", "RTP Media Packet Loss"),
+                    detail: field.value.clone(),
+                });
+            }
+        }
+    }
+
+    // 3. Inter-packet latency anomaly (identical thresholds as TIMEFLOW Δt bar)
     let latency_level = classify_latency(pkt.delta_prev_ns);
     if latency_level != LatencyLevel::Normal {
         let ms = pkt.delta_prev_ns as f64 / 1_000_000.0;

@@ -60,6 +60,8 @@
 | **gRPC / Protobuf** | 长度前缀分帧、gRPC 状态与错误提取、无 `.proto` 启发式 Protobuf 字段解码 |
 | **WebSocket** | 帧操作码解析、掩码解码、分片消息重组与 UTF-8 / JSON 预览 |
 | **SIP / SDP** | 端口无关的 RFC 3261 / RFC 4566（含国标 GB/T 28181）UDP/TCP/TLS 解码、`Call-ID` + `CSeq` 事务配对、SDP 媒体/编解码结构化视图、跨流会话关联与重传/错误告警 |
+| **RTP / RTCP / PS** | 基于 SDP 协商自动关联 UDP 与 RFC 4571 `TCP/RTP/AVP` 媒体流（含国标 GB/T 28181 MPEG-PS / H.264 载荷嗅探）、SSRC 识别、丢包率与抖动统计 |
+| **L1–L4 与 DNS/TLS 深度取证** | L1 协议栈串、MAC OUI 厂商、VLAN PCP/DEI、ARP、IPv4 DF/MF/分片/DSCP·ECN/校验和、TCP 相对序号/Options（MSS/WScale/SACK/TS）/iRTT/Bytes in Flight、ICMP MTU、DNS `SRV`/`NAPTR`/`CNAME`、TLS `JA3` 与 X.509 证书摘要 |
 | **Redis** | RESP2 / RESP3 命令与响应配对、Pipeline 关联、报错识别与耗时统计 |
 | **MySQL** | 客户端/服务端分包重组、SQL 提取、预处理语句、结果集元信息与 `ERR_Packet` 诊断 |
 | **PostgreSQL** | Simple Query 与 Extended Query（`Parse` / `Bind` / `Execute` / `Sync`）还原、SQL 提取与 `ErrorResponse` 字段解析 |
