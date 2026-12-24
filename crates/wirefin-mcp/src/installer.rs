@@ -202,14 +202,19 @@ impl Default for McpLocalSettings {
     }
 }
 
-/// Returns `~/.config/wirefin/mcp.json` if a home directory can be resolved.
+/// Returns `$XDG_CONFIG_HOME/wirefin/mcp.json` (if set) or `~/.config/wirefin/mcp.json`.
 pub fn default_mcp_settings_path() -> Option<PathBuf> {
-    Some(
-        user_home_dir()?
-            .join(".config")
-            .join("wirefin")
-            .join("mcp.json"),
+    default_mcp_settings_path_from(
+        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        user_home_dir(),
     )
+}
+
+fn default_mcp_settings_path_from(xdg: Option<&str>, home: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(x) = xdg.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(x).join("wirefin").join("mcp.json"));
+    }
+    Some(home?.join(".config").join("wirefin").join("mcp.json"))
 }
 
 pub fn load_mcp_settings() -> McpLocalSettings {
@@ -273,7 +278,18 @@ pub fn save_mcp_settings_to(path: &Path, settings: &McpLocalSettings) -> Result<
     });
     let pretty = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("failed to serialize MCP settings: {e}"))?;
-    atomic_write_text(path, &format!("{pretty}\n"))
+    atomic_write_text_private(path, &format!("{pretty}\n"))
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``).
+pub fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
 }
 
 /// Resolves the best path to the `wirefin` CLI binary for stdio MCP installation.
@@ -304,11 +320,12 @@ pub fn resolve_wirefin_cli_path() -> String {
 
     for cand in candidates {
         if cand.is_file() {
-            return cand
+            let resolved = cand
                 .canonicalize()
                 .unwrap_or(cand)
                 .to_string_lossy()
                 .into_owned();
+            return strip_windows_verbatim_prefix(&resolved);
         }
     }
 
@@ -421,10 +438,16 @@ pub fn render_client_config_preview(
 pub fn render_dsh_yaml_snippet(opts: &McpInstallOptions) -> String {
     let mut blocks = Vec::new();
     if matches!(opts.mode, McpTransportMode::Stdio | McpTransportMode::Both) {
-        blocks.push(build_dsh_stdio_yaml(opts));
+        blocks.push(format!(
+            "{DSH_STDIO_BEGIN}\n{}\n{DSH_STDIO_END}",
+            build_dsh_stdio_yaml(opts)
+        ));
     }
     if matches!(opts.mode, McpTransportMode::Http | McpTransportMode::Both) {
-        blocks.push(build_dsh_http_yaml(opts));
+        blocks.push(format!(
+            "{DSH_HTTP_BEGIN}\n{}\n{DSH_HTTP_END}",
+            build_dsh_http_yaml(opts)
+        ));
     }
     blocks.join("\n")
 }
@@ -472,27 +495,49 @@ pub fn render_mcp_json_snippet(opts: &McpInstallOptions) -> String {
 }
 
 pub fn render_claude_cli_commands(opts: &McpInstallOptions) -> String {
+    render_claude_cli_commands_for_platform(opts, cfg!(target_os = "windows"))
+}
+
+fn render_claude_cli_commands_for_platform(opts: &McpInstallOptions, is_windows: bool) -> String {
+    let quote = |s: &str| {
+        if is_windows {
+            windows_quote(s)
+        } else {
+            shell_quote(s)
+        }
+    };
     let mut lines = Vec::new();
     if matches!(opts.mode, McpTransportMode::Stdio | McpTransportMode::Both) {
         lines.push(format!(
             "claude mcp add {STDIO_SERVER_NAME} -- {} mcp --stdio",
-            shell_quote(&opts.binary_path)
+            quote(&opts.binary_path)
         ));
     }
     if matches!(opts.mode, McpTransportMode::Http | McpTransportMode::Both) {
         let mut cmd = format!(
             "claude mcp add --transport http {HTTP_SERVER_NAME} {}",
-            shell_quote(&opts.http_url)
+            quote(&opts.http_url)
         );
         if let Some(tok) = normalized_token(&opts.auth_token) {
             cmd.push_str(&format!(
                 " --header {}",
-                shell_quote(&format!("Authorization: Bearer {tok}"))
+                quote(&format!("Authorization: Bearer {tok}"))
             ));
         }
         lines.push(cmd);
     }
     lines.join("\n")
+}
+
+fn windows_quote(s: &str) -> String {
+    if s.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-' | b':' | b'[' | b']')
+    }) {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
 }
 
 /// Generates 32 lowercase hexadecimal characters (128 bits of entropy on Unix via `/dev/urandom`).
@@ -707,10 +752,47 @@ fn read_json_object_or_empty(path: &Path) -> Result<Map<String, Value>, String> 
     }
 }
 
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
 fn parse_toml_table_header(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    if trimmed.starts_with('[') && !trimmed.starts_with("[[") && trimmed.ends_with(']') {
-        let inner = &trimmed[1..trimmed.len() - 1];
+    let trimmed = strip_toml_inline_comment(line).trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+    {
+        Some(inner.trim())
+    } else if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         Some(inner.trim())
     } else {
         None
@@ -796,27 +878,28 @@ fn build_dsh_http_yaml(opts: &McpInstallOptions) -> String {
 }
 
 fn strip_dsh_marked_blocks(content: &str, remove_stdio: bool, remove_http: bool) -> String {
+    let lines: Vec<&str> = content.lines().collect();
     let mut out = String::new();
-    let mut skipping_end: Option<&str> = None;
+    let mut i = 0;
 
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(end_marker) = skipping_end {
-            if trimmed == end_marker {
-                skipping_end = None;
-            }
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let end_marker = if remove_stdio && trimmed == DSH_STDIO_BEGIN {
+            Some(DSH_STDIO_END)
+        } else if remove_http && trimmed == DSH_HTTP_BEGIN {
+            Some(DSH_HTTP_END)
+        } else {
+            None
+        };
+        if let Some(marker) = end_marker
+            && let Some(rel_end) = lines[i + 1..].iter().position(|l| l.trim() == marker)
+        {
+            i = i + 1 + rel_end + 1;
             continue;
         }
-        if remove_stdio && trimmed == DSH_STDIO_BEGIN {
-            skipping_end = Some(DSH_STDIO_END);
-            continue;
-        }
-        if remove_http && trimmed == DSH_HTTP_BEGIN {
-            skipping_end = Some(DSH_HTTP_END);
-            continue;
-        }
-        out.push_str(line);
+        out.push_str(lines[i]);
         out.push('\n');
+        i += 1;
     }
 
     while out.ends_with("\n\n\n") {
@@ -949,6 +1032,14 @@ fn backup_if_exists(path: &Path) -> Result<(), String> {
 }
 
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    atomic_write_text_inner(path, content, false)
+}
+
+fn atomic_write_text_private(path: &Path, content: &str) -> Result<(), String> {
+    atomic_write_text_inner(path, content, true)
+}
+
+fn atomic_write_text_inner(path: &Path, content: &str, private: bool) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -971,6 +1062,13 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
             tmp_path.display()
         )
     })?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!(
@@ -979,5 +1077,93 @@ fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
             path.display()
         )
     })?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_codex_preserves_array_tables_and_commented_headers() {
+        let input = r#"[mcp_servers.wirefin]
+command = "wirefin"
+args = ["mcp", "--stdio"]
+
+[[projects]]
+path = "/work/app"
+
+[profiles.work] # user comment
+model = "o4-mini"
+"#;
+        let stripped = strip_codex_sections(input, true, true);
+        assert!(!stripped.contains("[mcp_servers.wirefin]"));
+        assert!(stripped.contains("[[projects]]"));
+        assert!(stripped.contains("path = \"/work/app\""));
+        assert!(stripped.contains("[profiles.work] # user comment"));
+        assert!(stripped.contains("model = \"o4-mini\""));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Program Files\Wirefin\wirefin.exe"),
+            r"C:\Program Files\Wirefin\wirefin.exe"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\wirefin.exe"),
+            r"\\server\share\wirefin.exe"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/usr/local/bin/wirefin"),
+            "/usr/local/bin/wirefin"
+        );
+    }
+
+    #[test]
+    fn strip_dsh_unclosed_marker_does_not_wipe_rest_of_file() {
+        let input = "- id: before\n# wirefin-mcp:stdio:begin\n- id: orphan\n- id: keep-me\n";
+        let out = strip_dsh_marked_blocks(input, true, false);
+        assert!(out.contains("- id: keep-me"));
+        assert!(out.contains("- id: orphan"));
+
+        let opts = McpInstallOptions {
+            mode: McpTransportMode::Stdio,
+            binary_path: "/usr/local/bin/wirefin".to_string(),
+            http_url: "http://127.0.0.1:17890/mcp".to_string(),
+            auth_token: None,
+        };
+        let snippet = render_dsh_yaml_snippet(&opts);
+        assert!(snippet.contains(DSH_STDIO_BEGIN));
+        assert!(snippet.contains(DSH_STDIO_END));
+    }
+
+    #[test]
+    fn claude_cli_commands_use_double_quotes_on_windows() {
+        let opts = McpInstallOptions {
+            mode: McpTransportMode::Both,
+            binary_path: r"C:\Program Files\Wirefin\wirefin.exe".to_string(),
+            http_url: "http://127.0.0.1:17890/mcp".to_string(),
+            auth_token: Some("tok123".to_string()),
+        };
+        let win_cmds = render_claude_cli_commands_for_platform(&opts, true);
+        assert!(win_cmds.contains(r#""C:\Program Files\Wirefin\wirefin.exe""#));
+        assert!(win_cmds.contains(r#""Authorization: Bearer tok123""#));
+        assert!(!win_cmds.contains('\''));
+    }
+
+    #[test]
+    fn mcp_settings_path_honors_xdg_config_home() {
+        let p = default_mcp_settings_path_from(
+            Some("/tmp/custom-xdg"),
+            Some(PathBuf::from("/home/alice")),
+        )
+        .unwrap();
+        assert_eq!(p, PathBuf::from("/tmp/custom-xdg/wirefin/mcp.json"));
+    }
 }

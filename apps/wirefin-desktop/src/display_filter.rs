@@ -344,6 +344,8 @@ pub fn parse_display_filter(raw: &str) -> DisplayFilterStatus {
 fn split_top_level<'a>(input: &'a str, sep_sym: &str, sep_word: &str) -> Vec<&'a str> {
     let mut parts = Vec::new();
     let bytes = input.as_bytes();
+    let sym_bytes = sep_sym.as_bytes();
+    let word_bytes = sep_word.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut in_quote = false;
@@ -354,14 +356,17 @@ fn split_top_level<'a>(input: &'a str, sep_sym: &str, sep_word: &str) -> Vec<&'a
             continue;
         }
         if !in_quote {
-            if input[i..].starts_with(sep_sym) {
+            if !sym_bytes.is_empty() && bytes[i..].starts_with(sym_bytes) {
                 parts.push(input[start..i].trim());
-                i += sep_sym.len();
+                i += sym_bytes.len();
                 start = i;
                 continue;
             }
-            let wlen = sep_word.len();
-            if input.len() >= i + wlen && input[i..i + wlen].eq_ignore_ascii_case(sep_word) {
+            let wlen = word_bytes.len();
+            if wlen > 0
+                && bytes.len() >= i + wlen
+                && bytes[i..i + wlen].eq_ignore_ascii_case(word_bytes)
+            {
                 let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
                 let next_ws = i + wlen == bytes.len() || bytes[i + wlen].is_ascii_whitespace();
                 if prev_ws && next_ws {
@@ -1130,5 +1135,21 @@ mod tests {
         // Step 6: after combinator -> next field
         let s5 = suggest_completions("tcp.port == 443 && ");
         assert!(s5.iter().any(|s| s.label == "ip.addr"));
+    }
+
+    #[test]
+    fn parses_non_ascii_utf8_filter_values_without_panicking() {
+        assert!(matches!(
+            parse_display_filter("host contains 中文 || proc contains 微信"),
+            DisplayFilterStatus::Expr(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("ip.addr == 10.0.0.1 && host contains \"测试节点\""),
+            DisplayFilterStatus::Expr(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("proc contains 浏览器 or host contains 日本語"),
+            DisplayFilterStatus::Expr(_)
+        ));
     }
 }

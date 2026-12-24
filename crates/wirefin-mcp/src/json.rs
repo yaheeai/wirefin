@@ -257,22 +257,58 @@ impl<'a> Parser<'a> {
                     b't' => out.push('\t'),
                     b'u' => {
                         let code = self.parse_hex4()?;
-                        let ch = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
-                        out.push(ch);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            // High surrogate: consume `\uXXXX` low surrogate pair if present.
+                            if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                let saved = self.pos;
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let combined =
+                                        0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    out.push(
+                                        char::from_u32(combined)
+                                            .unwrap_or(char::REPLACEMENT_CHARACTER),
+                                    );
+                                } else {
+                                    self.pos = saved;
+                                    out.push(char::REPLACEMENT_CHARACTER);
+                                }
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        } else {
+                            let ch = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+                            out.push(ch);
+                        }
                     }
                     other => return Err(format!("invalid escape '\\{}'", other as char)),
                 }
                 continue;
             }
-            let slice = &self.bytes[self.pos..];
-            let s =
-                std::str::from_utf8(slice).map_err(|_| "invalid utf-8 in string".to_string())?;
-            let ch = s
-                .chars()
-                .next()
-                .ok_or_else(|| "empty utf-8 char".to_string())?;
-            out.push(ch);
-            self.pos += ch.len_utf8();
+            // O(1) UTF-8 character decoding: validate only the 1..=4 bytes of the current char.
+            let char_len = if b < 0x80 {
+                out.push(b as char);
+                self.pos += 1;
+                continue;
+            } else if b & 0xE0 == 0xC0 {
+                2
+            } else if b & 0xF0 == 0xE0 {
+                3
+            } else if b & 0xF8 == 0xF0 {
+                4
+            } else {
+                return Err("invalid utf-8 in string".to_string());
+            };
+            let end = self
+                .pos
+                .checked_add(char_len)
+                .filter(|&e| e <= self.bytes.len())
+                .ok_or_else(|| "invalid utf-8 in string".to_string())?;
+            let s = std::str::from_utf8(&self.bytes[self.pos..end])
+                .map_err(|_| "invalid utf-8 in string".to_string())?;
+            out.push_str(s);
+            self.pos = end;
         }
         Err("unterminated string".to_string())
     }
@@ -305,5 +341,34 @@ impl<'a> Parser<'a> {
             .parse()
             .map_err(|_| format!("invalid number '{text}'"))?;
         Ok(JsonValue::Number(num))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf16_surrogate_pairs_and_large_utf8_strings() {
+        let parsed = parse_json(r#"{"msg":"ok \uD83D\uDE80 你好世界"}"#).unwrap();
+        assert_eq!(
+            parsed.get("msg").and_then(JsonValue::as_str),
+            Some("ok 🚀 你好世界")
+        );
+
+        let large_text = "中".repeat(10_000);
+        let json_input = format!("{{\"big\":\"{large_text}\"}}");
+        let parsed_large = parse_json(&json_input).unwrap();
+        assert_eq!(
+            parsed_large.get("big").and_then(JsonValue::as_str),
+            Some(large_text.as_str())
+        );
+
+        // Lone high surrogate becomes replacement char
+        let lone = parse_json(r#"{"bad":"\uD800"}"#).unwrap();
+        assert_eq!(
+            lone.get("bad").and_then(JsonValue::as_str),
+            Some("\u{FFFD}")
+        );
     }
 }

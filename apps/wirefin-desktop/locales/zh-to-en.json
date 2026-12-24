@@ -463,5 +463,7 @@
   "已恢复默认 GitHub Releases 更新源": "Reset to official GitHub Releases feed",
   "已开启自动检查更新": "Auto update check enabled",
   "已关闭自动检查更新": "Auto update check disabled",
-  "GitHub 开源仓库": "GitHub Repository"
+  "GitHub 开源仓库": "GitHub Repository",
+  "正在测试连接并拉取模型列表…": "Testing connection and fetching models…",
+  "实时抓包已停止": "Live capture stopped"
 }

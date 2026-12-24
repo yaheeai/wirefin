@@ -362,6 +362,7 @@ mod tests {
             timestamp_ns: 0,
             rel_ns: delta_ms * 1_000_000,
             delta_prev_ns: delta_ms * 1_000_000,
+            link_type: wirefin_core::LinkType::Ethernet,
             wire_len: 128,
             direction: dir,
             pair_id: None,

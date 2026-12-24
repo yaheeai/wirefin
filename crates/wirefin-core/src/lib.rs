@@ -95,6 +95,7 @@ mod tests {
             id: PacketId(7),
             frame_no: 7,
             timestamp_ns: 1000,
+            link_type: LinkType::Ethernet,
             rel_ns: 0,
             delta_prev_ns: 0,
             wire_len: 16,

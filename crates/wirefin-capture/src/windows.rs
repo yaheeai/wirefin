@@ -358,8 +358,8 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                 let name = CStr::from_ptr(dev.name).to_string_lossy().into_owned();
                 let is_loopback = (dev.flags & PCAP_IF_LOOPBACK) != 0
                     || name.to_ascii_lowercase().contains("loopback");
-                let has_address = !dev.addresses.is_null();
                 let addresses = extract_pcap_addresses(dev.addresses);
+                let has_address = !addresses.is_empty();
                 let mut is_up = (dev.flags & PCAP_IF_UP) != 0;
                 let mut is_running = (dev.flags & PCAP_IF_RUNNING) != 0;
                 // Legacy WinPcap or some Npcap adapters omit UP/RUNNING flags even when bound.
@@ -651,7 +651,20 @@ impl PacketSource for LibpcapSource {
                     break;
                 }
                 _ => {
+                    let err_msg = if !self.handle.is_null() {
+                        // SAFETY: `self.handle` is valid before `self.stop()`.
+                        let ptr = unsafe { (api.pcap_geterr)(self.handle) };
+                        if !ptr.is_null() {
+                            // SAFETY: `pcap_geterr` returns a NUL-terminated error string.
+                            unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+                        } else {
+                            "pcap_next_ex failed".to_string()
+                        }
+                    } else {
+                        "pcap_next_ex failed".to_string()
+                    };
                     self.stop();
+                    self.status = CaptureStatus::Error(err_msg);
                     break;
                 }
             }

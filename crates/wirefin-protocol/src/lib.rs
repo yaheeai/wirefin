@@ -318,6 +318,7 @@ pub fn parse_packet(
             id: raw.id,
             frame_no,
             timestamp_ns: raw.timestamp_ns,
+            link_type: raw.link_type,
             rel_ns,
             delta_prev_ns,
             wire_len: raw.wire_len,

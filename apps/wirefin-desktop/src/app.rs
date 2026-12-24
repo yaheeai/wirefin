@@ -37,14 +37,14 @@ use wirefin_ai::{
 };
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use wirefin_capture::{CaptureConfig, DEFAULT_MAX_BATCH_SIZE, PacketSource};
+use wirefin_capture::{CaptureConfig, CaptureStatus, DEFAULT_MAX_BATCH_SIZE, PacketSource};
 use wirefin_capture::{
     InterfaceInfo, PermissionState, check_capture_permission, default_interfaces,
 };
 use wirefin_core::{
     AppProto, ByteSource, DecodedPacket, Direction, FlowChain, FlowFilter, FlowId, FocusRange,
-    LayerLevel, LayerNode, LinkType, PacketId, RawPacket, SelectionState, Severity, SortOrder,
-    StageId, TimeDisplayMode,
+    LayerLevel, LayerNode, PacketId, RawPacket, SelectionState, Severity, SortOrder, StageId,
+    TimeDisplayMode,
 };
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, HttpMcpHandle, McpClientKind, McpClientStatus,
@@ -480,6 +480,17 @@ impl Render for FloatDragOverlay {
                 }
             }))
             .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                    if let Some((_, final_rect, _)) = this.active.take() {
+                        let _ = this.app.update(cx, |app, cx| {
+                            app.finish_ai_float_drag(final_rect, cx);
+                        });
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _window, cx| {
                     if let Some((_, final_rect, _)) = this.active.take() {
@@ -2396,7 +2407,15 @@ impl WirefinApp {
         } = self.update_phase.clone()
         {
             match install_and_restart(&package_path) {
-                Ok(()) => cx.quit(),
+                Ok(true) => cx.quit(),
+                Ok(false) => {
+                    self.update_status = crate::tr_fmt!(
+                        "已打开更新安装包：{}",
+                        "Opened update package: {}",
+                        package_path.display()
+                    );
+                    cx.notify();
+                }
                 Err(err) => {
                     let next = UpdatePhase::Error {
                         release: Some(release),
@@ -3282,6 +3301,7 @@ impl WirefinApp {
         }
         self.last_captured_len = 0;
         self.embedded_keylog = None;
+        self.flow_sslkeylogs.clear();
         self.ai_attachments.clear();
         self.source_label = crate::i18n::tr("就绪").to_string();
         self.open_menu = None;
@@ -3304,8 +3324,8 @@ impl WirefinApp {
         {
             Ok(capture) => {
                 self.flows = analyze_packets(&capture.packets);
-                self.invalidate_deep_flow_cache();
-                self.refresh_expert_counts();
+                self.pinned_flows.clear();
+                self.flow_sslkeylogs.clear();
                 let mut dsb_log: Option<SslKeyLog> = None;
                 for secret_text in &capture.tls_keylog_secrets {
                     let parsed = parse_sslkeylog_text(secret_text, path);
@@ -3330,7 +3350,10 @@ impl WirefinApp {
                 self.toggled_layers.clear();
                 self.selection = SelectionState::new();
                 self.selection.selected_flow = self.flows.first().map(|f| f.id);
-                self.sync_live_mcp_snapshot();
+                self.refresh_expert_counts();
+                // Invalidate deep cache & sync live MCP snapshot ONCE after all capture fields
+                // (flows, embedded_keylog, source_label, flow_sslkeylogs) are up to date.
+                self.invalidate_deep_flow_cache();
             }
             Err(err) => {
                 self.source_label =
@@ -3343,13 +3366,21 @@ impl WirefinApp {
     fn refresh_capture_probe(&mut self, cx: &mut Context<Self>) {
         self.capture_perm = check_capture_permission();
         self.capture_ifaces = load_capture_interfaces();
-        if !self
+        let selected_missing = !self
             .capture_ifaces
             .iter()
-            .any(|i| i.name == self.selected_iface)
-            && let Some(first) = self.capture_ifaces.first()
-        {
-            self.selected_iface = first.name.clone();
+            .any(|i| i.name == self.selected_iface);
+        let selected_is_loopback = self
+            .capture_ifaces
+            .iter()
+            .find(|i| i.name == self.selected_iface)
+            .is_some_and(|i| i.is_loopback);
+        let has_up_non_loopback = self
+            .capture_ifaces
+            .iter()
+            .any(|i| i.is_up && !i.is_loopback);
+        if selected_missing || (selected_is_loopback && has_up_non_loopback) {
+            self.selected_iface = pick_default_interface(&self.capture_ifaces);
         }
         cx.notify();
     }
@@ -3447,13 +3478,29 @@ impl WirefinApp {
                     {
                         buf.extend(batch);
                     }
+                    match src.status() {
+                        CaptureStatus::Running | CaptureStatus::Paused => {}
+                        CaptureStatus::Error(msg) => {
+                            if let Ok(mut slot) = err_slot.lock() {
+                                *slot = Some(msg.clone());
+                            }
+                            break;
+                        }
+                        CaptureStatus::PermissionRequired { hint } => {
+                            if let Ok(mut slot) = err_slot.lock() {
+                                *slot = Some(hint.clone());
+                            }
+                            break;
+                        }
+                        CaptureStatus::Stopped | CaptureStatus::Idle => break,
+                    }
                     std::thread::sleep(Duration::from_millis(60));
                 }
                 src.stop();
             });
             self.flows.clear();
-            self.invalidate_deep_flow_cache();
-            self.refresh_expert_counts();
+            self.embedded_keylog = None;
+            self.flow_sslkeylogs.clear();
             self.pinned_flows.clear();
             self.flows_render_limit = 120;
             self.collapsed_stages.clear();
@@ -3466,13 +3513,15 @@ impl WirefinApp {
                 "Live capture · {} (waiting…)",
                 iface_disp
             );
+            self.refresh_expert_counts();
+            self.invalidate_deep_flow_cache();
             self.capture_thread = Some(handle);
             self.capture_running = true;
             self.last_capture_flush = Instant::now();
             self.last_captured_len = 0;
             self.update_status =
                 crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", iface_disp);
-            // Periodic 400ms UI flush task (replaces 120fps animation-frame busy spin)
+            // Periodic 400ms UI flush task (also detects early startup / runtime capture errors)
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -3483,9 +3532,37 @@ impl WirefinApp {
                             if !app.capture_running {
                                 return false;
                             }
+                            let thread_finished =
+                                app.capture_thread.as_ref().is_some_and(|h| h.is_finished());
+                            let err_msg = app
+                                .capture_error
+                                .lock()
+                                .ok()
+                                .and_then(|mut slot| slot.take());
+                            if let Some(msg) = err_msg {
+                                if let Some(handle) = app.capture_thread.take() {
+                                    let _ = handle.join();
+                                }
+                                app.capture_running = false;
+                                app.source_label =
+                                    crate::tr_fmt!("抓包失败 · {msg}", "Capture failed · {msg}");
+                                app.update_status =
+                                    crate::tr_fmt!("抓包失败：{msg}", "Capture failed: {msg}");
+                                cx.notify();
+                                return false;
+                            }
                             if app.flush_captured_packets_live() {
                                 app.last_capture_flush = Instant::now();
                                 cx.notify();
+                            }
+                            if thread_finished {
+                                if let Some(handle) = app.capture_thread.take() {
+                                    let _ = handle.join();
+                                }
+                                app.capture_running = false;
+                                app.update_status = crate::i18n::tr("实时抓包已停止").to_string();
+                                cx.notify();
+                                return false;
                             }
                             true
                         })
@@ -3715,7 +3792,7 @@ impl WirefinApp {
                 raw_packets.push(RawPacket {
                     id: pkt.id,
                     timestamp_ns: pkt.timestamp_ns,
-                    link_type: LinkType::Ethernet,
+                    link_type: pkt.link_type,
                     wire_len: pkt.wire_len,
                     data: Arc::clone(&pkt.raw_bytes),
                     process: flow.process.clone(),
@@ -3758,7 +3835,7 @@ impl WirefinApp {
                     raw_packets.push(RawPacket {
                         id: pkt.id,
                         timestamp_ns: pkt.timestamp_ns,
-                        link_type: LinkType::Ethernet,
+                        link_type: pkt.link_type,
                         wire_len: pkt.wire_len,
                         data: Arc::clone(&pkt.raw_bytes),
                         process: flow.process.clone(),
@@ -4318,8 +4395,12 @@ impl WirefinApp {
     }
 
     fn on_close_overlay(&mut self, _: &CloseOverlay, _window: &mut Window, cx: &mut Context<Self>) {
-        // Unified Esc priority: dropdown menu > active modal > locked hex > packet drawer
-        if self.open_menu.take().is_some() {
+        // Unified Esc priority: floating drag shield > dropdown menu > active modal > locked hex > packet drawer
+        if self.ai_float_dragging {
+            self.ai_float_dragging = false;
+            self.float_overlay.update(cx, |ov, cx| ov.cancel(cx));
+            cx.notify();
+        } else if self.open_menu.take().is_some() {
             self.flow_ctx_pos = None;
             cx.notify();
         } else if self.ai_history_open || self.ai_model_picker_open {
@@ -4412,10 +4493,8 @@ impl WirefinApp {
         if self.capture_running {
             self.stop_live_capture(cx);
         } else {
-            self.capture_perm = check_capture_permission();
-            self.capture_ifaces = load_capture_interfaces();
             self.iface_picker_open = true;
-            cx.notify();
+            self.refresh_capture_probe(cx);
         }
     }
 
@@ -14174,8 +14253,7 @@ impl WirefinApp {
         } else {
             existing.map(|p| p.models.clone()).unwrap_or_default()
         };
-        let verified = self.ai_prov_modal_verified
-            || existing.is_some_and(|p| p.verified && !models.is_empty());
+        let verified = self.ai_prov_modal_verified;
 
         Ok(ProviderConfig {
             id: self.ai_prov_modal_id.clone(),
@@ -14275,35 +14353,55 @@ impl WirefinApp {
                 return;
             }
         };
-        match fetch_provider_models_live(&draft) {
-            Ok(models) => {
-                let count = models.len();
-                self.ai_prov_modal_verified = true;
-                if !models.is_empty() {
-                    self.ai_prov_modal_tested_models = Some(models);
-                }
-                let action_word = if self.ai_prov_modal_is_new {
-                    self.t("ai.prov.btn.add")
-                } else {
-                    self.t("common.save")
-                };
-                self.ai_prov_modal_status = Some((
-                    true,
-                    crate::tr_fmt!(
-                        "连接成功，获取到 {count} 个可用模型（点击「{action_word}」生效）",
-                        "Connected: found {count} model(s) (click {action_word} to apply)"
-                    ),
-                ));
-            }
-            Err(err) => {
-                self.ai_prov_modal_verified = false;
-                self.ai_prov_modal_status = Some((
-                    false,
-                    crate::tr_fmt!("连接测试失败：{err}", "Connection test failed: {err}"),
-                ));
-            }
-        }
+        let target_id = self.ai_prov_modal_id.clone();
+        self.ai_prov_modal_status = Some((
+            true,
+            crate::i18n::tr("正在测试连接并拉取模型列表…").to_string(),
+        ));
         cx.notify();
+
+        let task = cx
+            .background_executor()
+            .spawn(async move { fetch_provider_models_live(&draft) });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |app, cx| {
+                // Ignore stale test response if user closed modal or switched provider
+                if !app.ai_prov_modal_open || app.ai_prov_modal_id != target_id {
+                    return;
+                }
+                match outcome {
+                    Ok(models) => {
+                        let count = models.len();
+                        app.ai_prov_modal_verified = true;
+                        if !models.is_empty() {
+                            app.ai_prov_modal_tested_models = Some(models);
+                        }
+                        let action_word = if app.ai_prov_modal_is_new {
+                            app.t("ai.prov.btn.add")
+                        } else {
+                            app.t("common.save")
+                        };
+                        app.ai_prov_modal_status = Some((
+                            true,
+                            crate::tr_fmt!(
+                                "连接成功，获取到 {count} 个可用模型（点击「{action_word}」生效）",
+                                "Connected: found {count} model(s) (click {action_word} to apply)"
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        app.ai_prov_modal_verified = false;
+                        app.ai_prov_modal_status = Some((
+                            false,
+                            crate::tr_fmt!("连接测试失败：{err}", "Connection test failed: {err}"),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_provider_editor_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -17322,9 +17420,7 @@ impl WirefinApp {
                                             .small()
                                             .label(crate::i18n::tr("刷新"))
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.capture_perm = check_capture_permission();
-                                                this.capture_ifaces = load_capture_interfaces();
-                                                cx.notify();
+                                                this.refresh_capture_probe(cx);
                                             })),
                                     ),
                             ),
@@ -18732,6 +18828,7 @@ impl WirefinApp {
                                     .label(self.t("decrypt.btn.clear"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.flow_sslkeylogs.remove(&fid);
+                                        this.invalidate_deep_flow_cache();
                                         this.sslkeylog_status = crate::tr_fmt!(
                                             "已清除流 #{} 的专属密钥（回退至全局配置）",
                                             "Cleared Flow #{} override (using global keys)",
@@ -20191,10 +20288,8 @@ impl WirefinApp {
                                             .text_color(pal.brand)
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.capture_perm = check_capture_permission();
-                                                this.capture_ifaces = load_capture_interfaces();
                                                 this.iface_picker_open = true;
-                                                cx.notify();
+                                                this.refresh_capture_probe(cx);
                                             }))
                                             .child(self.t("welcome.all_ifaces")),
                                     ),

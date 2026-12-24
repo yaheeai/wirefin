@@ -29,7 +29,10 @@ impl SecretRedactor {
         if !self.enabled {
             return value.to_string();
         }
-        let lower = name.trim().to_ascii_lowercase();
+        let lower = name
+            .trim()
+            .trim_matches(|c: char| matches!(c, '"' | '\''))
+            .to_ascii_lowercase();
         if SENSITIVE_HEADERS.contains(&lower.as_str()) {
             return "[REDACTED]".to_string();
         }
@@ -42,10 +45,20 @@ impl SecretRedactor {
         }
         let mut lines = Vec::new();
         for line in input.lines() {
-            if let Some((k, _)) = line.split_once(':') {
-                let lower = k.trim().to_ascii_lowercase();
+            if let Some((k, v)) = line.split_once(':') {
+                let raw_key = k.trim();
+                let unquoted_key = raw_key.trim_matches(|c: char| matches!(c, '"' | '\''));
+                let lower = unquoted_key.to_ascii_lowercase();
                 if SENSITIVE_HEADERS.contains(&lower.as_str()) {
-                    lines.push(format!("{}: [REDACTED]", k.trim_end()));
+                    let is_json_pair = raw_key.starts_with('"')
+                        && raw_key.ends_with('"')
+                        && v.trim_start().starts_with('"');
+                    if is_json_pair {
+                        let trailing_comma = if v.trim_end().ends_with(',') { "," } else { "" };
+                        lines.push(format!("{}: \"[REDACTED]\"{trailing_comma}", k.trim_end()));
+                    } else {
+                        lines.push(format!("{}: [REDACTED]", k.trim_end()));
+                    }
                     continue;
                 }
             }
@@ -56,24 +69,71 @@ impl SecretRedactor {
 }
 
 fn redact_tokens_in_line(line: &str) -> String {
-    let mut out = Vec::new();
-    let mut iter = line.split_whitespace().peekable();
-    while let Some(word) = iter.next() {
-        if word.eq_ignore_ascii_case("bearer") {
-            out.push(word.to_string());
-            if iter.peek().is_some() {
-                let _ = iter.next();
-                out.push("[REDACTED]".to_string());
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        // Case-insensitive "Bearer <token>" even after quotes or JSON punctuation.
+        if bytes[i..].len() >= 6
+            && line[i..].is_char_boundary(6)
+            && line[i..i + 6].eq_ignore_ascii_case("bearer")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let after_bearer = i + 6;
+            let mut ws_end = after_bearer;
+            while ws_end < bytes.len() && bytes[ws_end].is_ascii_whitespace() {
+                ws_end += 1;
             }
+            if ws_end > after_bearer && ws_end < bytes.len() {
+                let mut tok_end = ws_end;
+                while tok_end < bytes.len()
+                    && !bytes[tok_end].is_ascii_whitespace()
+                    && !matches!(bytes[tok_end], b'"' | b'\'' | b',' | b';' | b'}' | b']')
+                {
+                    tok_end += 1;
+                }
+                if tok_end > ws_end {
+                    out.push_str(&line[i..ws_end]);
+                    out.push_str("[REDACTED]");
+                    i = tok_end;
+                    continue;
+                }
+            }
+        }
+
+        // Inline JWT starting with `eyJ` anywhere (URL query, JSON string, key=value, etc.).
+        if bytes[i..].starts_with(b"eyJ")
+            && (i == 0 || !is_jwt_char(bytes[i - 1]))
+            && let Some(jwt_end) = match_jwt_prefix(&line[i..])
+        {
+            out.push_str("[REDACTED_JWT]");
+            i += jwt_end;
             continue;
         }
-        if looks_like_jwt(word) {
-            out.push("[REDACTED_JWT]".to_string());
-            continue;
-        }
-        out.push(word.to_string());
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.join(" ")
+    out
+}
+
+fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')
+}
+
+fn match_jwt_prefix(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && is_jwt_char(bytes[end]) {
+        end += 1;
+    }
+    let candidate = &s[..end];
+    if looks_like_jwt(candidate) {
+        Some(end)
+    } else {
+        None
+    }
 }
 
 fn looks_like_jwt(token: &str) -> bool {
@@ -83,4 +143,40 @@ fn looks_like_jwt(token: &str) -> bool {
     }
     let parts: Vec<&str> = trimmed.split('.').collect();
     parts.len() == 3 && parts.iter().all(|p| p.len() >= 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_json_quoted_headers_bearer_and_inline_jwts() {
+        let r = SecretRedactor::default();
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+
+        // JSON-quoted Authorization and x-api-key headers
+        let json_hdr = r#"  "Authorization": "Bearer super_secret_tok","#;
+        let out_hdr = r.redact_text(json_hdr);
+        assert!(!out_hdr.contains("super_secret_tok"));
+        assert!(out_hdr.contains("[REDACTED]"));
+
+        assert_eq!(r.redact_header("\"x-api-key\"", "sk-123456"), "[REDACTED]");
+
+        // Quoted Bearer token inside JSON value
+        let quoted_bearer = r#"{"auth":"Bearer my_quoted_secret"}"#;
+        let out_qb = r.redact_text(quoted_bearer);
+        assert!(!out_qb.contains("my_quoted_secret"));
+        assert!(out_qb.contains("Bearer [REDACTED]"));
+
+        // Inline JWT inside URL query and JSON string
+        let url = format!("GET /api/me?token={jwt}&page=1 HTTP/1.1");
+        let out_url = r.redact_text(&url);
+        assert!(!out_url.contains("eyJhbGci"));
+        assert!(out_url.contains("token=[REDACTED_JWT]&page=1"));
+
+        let json_jwt = format!(r#"{{"token":"{jwt}"}}"#);
+        let out_jj = r.redact_text(&json_jwt);
+        assert!(!out_jj.contains("eyJhbGci"));
+        assert!(out_jj.contains(r#"{"token":"[REDACTED_JWT]"}"#));
+    }
 }

@@ -266,14 +266,14 @@ pub fn build_forensic_tool_system_prompt(
              <wirefin_tool name=\"TOOL_NAME\">{\"param\":\"value\"}</wirefin_tool>\n\n\
              可用工具（参数均为 JSON 对象，无参可传 {}）：\n\
              - get_capture_summary {}: 获取当前抓包总览（总帧数、流数、错误/警告数、协议分布、最慢流 Top 列表）。\n\
-             - list_flows {\"limit\":20,\"protocol\":\"\",\"query\":\"\",\"only_errors\":false,\"min_duration_ms\":0,\"sort\":\"duration|start|errors|bytes\"}: 按条件筛选并排序流列表。\n\
+             - list_flows {\"limit\":20,\"protocol\":\"\",\"query\":\"\",\"only_errors\":false,\"sort_by\":\"time|duration|packets|errors\"}: 按条件筛选并排序流列表。\n\
              - get_flow_transactions {\"flow_id\":1,\"limit\":20}: 获取指定流的解码事务摘要（HTTP/gRPC/WebSocket/Redis/MySQL/PostgreSQL/Kafka/Oracle 请求、响应、状态码、SQL/key/topic、耗时）。\n\
-             - get_flow_timeline {\"flow_id\":1,\"limit\":40}: 获取指定流的时间线阶段、报文间隔与异常断点。\n\
+             - get_flow_timeline {\"flow_id\":1,\"max_packets\":40}: 获取指定流的时间线阶段、报文间隔与异常断点。\n\
              - search_payloads {\"query\":\"keyword\",\"flow_id\":null,\"limit\":20}: 在解码载荷、Header、URL、SQL 与文本内容中搜索关键词。\n\
              - get_expert_findings {\"severity\":\"all|error|warn\",\"limit\":25}: 获取专家诊断发现（高延迟、RST、重传、握手异常、错误响应等）。\n\
-             - get_packet_layers {\"frame\":1}: 查看指定帧号的协议分层解析详情。\n\
-             - get_dns_correlations {\"query\":\"\",\"limit\":20}: 查看 DNS 查询/响应记录、IP 解析映射与 DNS 耗时。\n\
-             - follow_stream {\"flow_id\":1,\"max_bytes\":4096}: 读取指定流的重组应用层双向文本流（已脱敏）。\n\
+             - get_packet_layers {\"packet_id\":1}: 查看指定帧号/包 ID 的协议分层解析详情。\n\
+             - get_dns_correlations {\"flow_id\":1}: 查看指定流的 DNS 查询/响应关联、IP 解析映射与 DNS 耗时。\n\
+             - follow_stream {\"flow_id\":1,\"format\":\"text|json|hex\",\"max_chars\":4096}: 读取指定流的重组应用层双向文本流（已脱敏）。\n\
              - compare_flows {\"flow_a\":1,\"flow_b\":2}: 对比两条流的耗时、阶段、状态与关键差异。\n\n\
              工作规则：\n\
              1. 当你还需要更多真实证据（慢流、错误细节、HTTP/gRPC/WS/Redis/MySQL/PG/Kafka/Oracle 载荷、SQL、Header、DNS 耗时或跨流关联）时，仅输出一个或多个 <wirefin_tool ...> 调用并立即停止，等待 Wirefin 执行并返回真实结果。\n\
@@ -374,6 +374,9 @@ fn parse_name_attribute(attrs: &str) -> Option<String> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
+            if i == key_start && i < bytes.len() {
+                i += 1;
+            }
             continue;
         }
         i += 1; // skip '='
@@ -572,9 +575,25 @@ mod tests {
         assert!(with_cap.contains("compare_flows"));
         assert!(with_cap.contains("<wirefin_tool"));
         assert!(with_cap.contains("已显式附加"));
+        assert!(with_cap.contains("\"packet_id\":1"));
+        assert!(with_cap.contains("\"sort_by\""));
+        assert!(with_cap.contains("\"max_packets\":40"));
+        assert!(with_cap.contains("\"max_chars\":4096"));
+        assert!(with_cap.contains("get_dns_correlations {\"flow_id\":1}"));
 
         let no_cap = build_forensic_tool_system_prompt(false, false);
         assert!(!no_cap.contains("get_capture_summary"));
         assert!(no_cap.contains("没有打开的抓包会话"));
+    }
+
+    #[test]
+    fn malformed_slash_attributes_never_hang() {
+        assert!(extract_wirefin_tool_calls("<wirefin_tool //>").is_empty());
+        let c1 = extract_wirefin_tool_calls("<wirefin_tool /name=\"list_flows\"/>");
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].name, "list_flows");
+        let c2 = extract_wirefin_tool_calls("<wirefin_tool path=a/b name=\"list_flows\"/>");
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].name, "list_flows");
     }
 }

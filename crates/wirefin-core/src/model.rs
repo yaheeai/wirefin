@@ -22,8 +22,14 @@ pub enum LinkType {
     Ethernet,
     /// BSD/macOS loopback framing (DLT_NULL = 0, 4-byte host-endian AF header).
     NullLoopback,
-    /// Raw IPv4/IPv6 packet with no L2 header (DLT_RAW = 101).
+    /// OpenBSD loopback framing (DLT_LOOP = 108, 4-byte big-endian AF header).
+    Loop,
+    /// Raw IPv4/IPv6 packet with no L2 header (DLT_RAW = 101, 12, 14, 228, 229).
     RawIp,
+    /// Linux cooked capture v1 (DLT_LINUX_SLL = 113, 16-byte header).
+    LinuxSll,
+    /// Linux cooked capture v2 (DLT_LINUX_SLL2 = 276, 20-byte header).
+    LinuxSll2,
     /// Any other pcap/pcapng link type preserved by numeric code.
     Unknown(u32),
 }
@@ -34,7 +40,10 @@ impl LinkType {
         match dlt {
             0 => Self::NullLoopback,
             1 => Self::Ethernet,
-            101 => Self::RawIp,
+            12 | 14 | 101 | 228 | 229 => Self::RawIp,
+            108 => Self::Loop,
+            113 => Self::LinuxSll,
+            276 => Self::LinuxSll2,
             other => Self::Unknown(other),
         }
     }
@@ -44,6 +53,9 @@ impl LinkType {
             Self::NullLoopback => 0,
             Self::Ethernet => 1,
             Self::RawIp => 101,
+            Self::Loop => 108,
+            Self::LinuxSll => 113,
+            Self::LinuxSll2 => 276,
             Self::Unknown(code) => code,
         }
     }
@@ -215,6 +227,7 @@ pub struct DecodedPacket {
     /// 1-based packet sequence number within the capture or flow view.
     pub frame_no: u64,
     pub timestamp_ns: u64,
+    pub link_type: LinkType,
     /// Offset in nanoseconds from the first packet in the owning flow.
     pub rel_ns: u64,
     /// Offset in nanoseconds from the immediately preceding packet in the owning flow.

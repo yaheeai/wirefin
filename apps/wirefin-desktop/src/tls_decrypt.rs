@@ -1463,6 +1463,7 @@ mod tests {
             timestamp_ns: id * 1_000_000,
             rel_ns: id * 1_000_000,
             delta_prev_ns: 1_000_000,
+            link_type: wirefin_core::LinkType::Ethernet,
             wire_len: raw.len() as u32,
             direction: dir,
             pair_id: None,

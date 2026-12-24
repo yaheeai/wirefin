@@ -246,6 +246,28 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn binary_candidates_for_platform(trimmed: &str, is_windows: bool) -> Vec<String> {
+    if is_windows {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".exe")
+            || lower.ends_with(".cmd")
+            || lower.ends_with(".bat")
+            || lower.ends_with(".com")
+        {
+            vec![trimmed.to_string()]
+        } else {
+            vec![
+                format!("{trimmed}.exe"),
+                format!("{trimmed}.cmd"),
+                format!("{trimmed}.bat"),
+                format!("{trimmed}.com"),
+            ]
+        }
+    } else {
+        vec![trimmed.to_string()]
+    }
+}
+
 /// Resolves a binary name or explicit path against `search_dirs`.
 pub fn resolve_binary_in_dirs(binary: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     let trimmed = binary.trim();
@@ -257,22 +279,7 @@ pub fn resolve_binary_in_dirs(binary: &str, search_dirs: &[PathBuf]) -> Option<P
         return is_executable_file(direct).then(|| direct.to_path_buf());
     }
 
-    #[cfg(windows)]
-    let candidates: Vec<String> = {
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            vec![trimmed.to_string()]
-        } else {
-            vec![
-                format!("{trimmed}.exe"),
-                format!("{trimmed}.cmd"),
-                format!("{trimmed}.bat"),
-                trimmed.to_string(),
-            ]
-        }
-    };
-    #[cfg(not(windows))]
-    let candidates: Vec<String> = vec![trimmed.to_string()];
+    let candidates = binary_candidates_for_platform(trimmed, cfg!(windows));
 
     for dir in search_dirs {
         for cand in &candidates {
@@ -445,5 +452,23 @@ mod tests {
 
         assert!(list.iter().any(|a| a.id == "custom-corp"));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_candidates_exclude_extensionless_shims() {
+        let cands = binary_candidates_for_platform("claude", true);
+        assert_eq!(
+            cands,
+            vec!["claude.exe", "claude.cmd", "claude.bat", "claude.com"]
+        );
+        assert!(!cands.iter().any(|c| c == "claude"));
+        assert_eq!(
+            binary_candidates_for_platform("codex.cmd", true),
+            vec!["codex.cmd"]
+        );
+        assert_eq!(
+            binary_candidates_for_platform("claude", false),
+            vec!["claude"]
+        );
     }
 }

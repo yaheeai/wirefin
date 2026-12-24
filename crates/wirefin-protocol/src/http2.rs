@@ -660,9 +660,9 @@ fn process_frame(
                     let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                     match id {
                         SETTINGS_HEADER_TABLE_SIZE => {
-                            // Peer SETTINGS_HEADER_TABLE_SIZE limits the dynamic table size used
-                            // by our encoder, i.e. the peer's decoder — so update peer_decoder.
-                            peer_decoder.set_max_table_size(val as usize);
+                            // Peer SETTINGS_HEADER_TABLE_SIZE updates the allowed upper bound;
+                            // let subsequent HPACK dynamic table size updates perform eviction.
+                            peer_decoder.set_allowed_max_table_size(val as usize);
                             parts.push(format!("HEADER_TABLE_SIZE={val}"));
                         }
                         SETTINGS_MAX_CONCURRENT_STREAMS => {

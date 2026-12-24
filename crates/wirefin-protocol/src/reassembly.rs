@@ -73,6 +73,10 @@ fn extract_l3_end(pkt: &DecodedPacket) -> Option<usize> {
             .iter()
             .find(|f| f.name == "Total Length")
             .and_then(|f| f.value.trim().parse::<usize>().ok())?;
+        // TSO/GSO offloaded IPv4 frames may report Total Length = 0 (or < header length).
+        if total_len < l3.byte_range.len() {
+            return None;
+        }
         return Some(l3.byte_range.start.saturating_add(total_len));
     }
 
@@ -82,6 +86,10 @@ fn extract_l3_end(pkt: &DecodedPacket) -> Option<usize> {
             .iter()
             .find(|f| f.name == "Payload Length")
             .and_then(|f| f.value.trim().parse::<usize>().ok())?;
+        // TSO/GSO offloaded IPv6 frames may report Payload Length = 0.
+        if payload_len == 0 {
+            return None;
+        }
         return Some(l3.byte_range.end.saturating_add(payload_len));
     }
 
@@ -385,6 +393,7 @@ mod tests {
             id: PacketId(7),
             frame_no: 7,
             timestamp_ns: 700,
+            link_type: wirefin_core::LinkType::Ethernet,
             rel_ns: 0,
             delta_prev_ns: 0,
             wire_len: 60,
@@ -444,6 +453,7 @@ mod tests {
                 id: PacketId(id),
                 frame_no: id,
                 timestamp_ns: id * 1000,
+                link_type: wirefin_core::LinkType::Ethernet,
                 rel_ns: 0,
                 delta_prev_ns: 0,
                 wire_len: raw.len() as u32,
@@ -517,5 +527,104 @@ mod tests {
         assert_eq!(streams.outbound.bytes, b"PING");
         assert_eq!(streams.inbound.bytes, b"PONG");
         assert_eq!(streams.inbound.retransmit_count, 1);
+    }
+
+    #[test]
+    fn extract_tcp_segment_info_handles_ipv4_and_ipv6_tso_zero_lengths() {
+        // IPv4 TSO: Total Length = 0
+        let raw_v4 = vec![0u8; 64];
+        let pkt_v4 = DecodedPacket {
+            id: PacketId(1),
+            frame_no: 1,
+            timestamp_ns: 0,
+            link_type: wirefin_core::LinkType::Ethernet,
+            rel_ns: 0,
+            delta_prev_ns: 0,
+            wire_len: 64,
+            direction: Direction::Outbound,
+            summary: "TCP".to_string(),
+            pair_id: None,
+            layers: vec![
+                LayerNode {
+                    level: LayerLevel::L4,
+                    title: "TCP (1 -> 2)".to_string(),
+                    byte_range: ByteRange::new(34, 54),
+                    source: ByteSource::Frame,
+                    fields: vec![FieldSpan {
+                        name: "Sequence".to_string(),
+                        value: "100".to_string(),
+                        byte_range: ByteRange::new(38, 42),
+                        source: ByteSource::Frame,
+                    }],
+                },
+                LayerNode {
+                    level: LayerLevel::L3,
+                    title: "IPv4 (10.0.0.1 -> 10.0.0.2)".to_string(),
+                    byte_range: ByteRange::new(14, 34),
+                    source: ByteSource::Frame,
+                    fields: vec![FieldSpan {
+                        name: "Total Length".to_string(),
+                        value: "0".to_string(),
+                        byte_range: ByteRange::new(16, 18),
+                        source: ByteSource::Frame,
+                    }],
+                },
+            ],
+            payload_preview: None,
+            curl: None,
+            raw_bytes: Arc::from(raw_v4),
+        };
+        assert_eq!(
+            extract_tcp_segment_info(&pkt_v4),
+            Some((100, ByteRange::new(54, 64)))
+        );
+
+        // IPv6 TSO: Payload Length = 0
+        let raw_v6 = vec![0u8; 84];
+        let pkt_v6 = DecodedPacket {
+            id: PacketId(2),
+            frame_no: 2,
+            timestamp_ns: 0,
+            link_type: wirefin_core::LinkType::Ethernet,
+            rel_ns: 0,
+            delta_prev_ns: 0,
+            wire_len: 84,
+            direction: Direction::Outbound,
+            summary: "TCP".to_string(),
+            pair_id: None,
+            layers: vec![
+                LayerNode {
+                    level: LayerLevel::L4,
+                    title: "TCP (1 -> 2)".to_string(),
+                    byte_range: ByteRange::new(54, 74),
+                    source: ByteSource::Frame,
+                    fields: vec![FieldSpan {
+                        name: "Sequence".to_string(),
+                        value: "200".to_string(),
+                        byte_range: ByteRange::new(58, 62),
+                        source: ByteSource::Frame,
+                    }],
+                },
+                LayerNode {
+                    level: LayerLevel::L3,
+                    title: "IPv6 (::1 -> ::1)".to_string(),
+                    byte_range: ByteRange::new(14, 54),
+                    source: ByteSource::Frame,
+                    fields: vec![FieldSpan {
+                        name: "Payload Length".to_string(),
+                        value: "0".to_string(),
+                        byte_range: ByteRange::new(18, 20),
+                        source: ByteSource::Frame,
+                    }],
+                },
+            ],
+            payload_preview: None,
+            curl: None,
+            raw_bytes: Arc::from(raw_v6),
+        };
+        assert_eq!(
+            extract_tcp_segment_info(&pkt_v6),
+            Some((200, ByteRange::new(74, 84)))
+        );
     }
 }

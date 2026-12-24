@@ -590,11 +590,15 @@ impl ProtocolDissector for Http1Dissector {
 
         let header_bytes = &payload[..header_block_end];
         let header_text = String::from_utf8_lossy(header_bytes);
-        let first_line_end = header_text
-            .find("\r\n")
-            .or_else(|| header_text.find('\n'))
-            .unwrap_or(header_text.len());
-        let first_line = &header_text[..first_line_end];
+        let (first_line_end, first_line_sep) = if let Some(pos) = find_bytes(header_bytes, b"\r\n")
+        {
+            (pos, 2)
+        } else if let Some(pos) = find_bytes(header_bytes, b"\n") {
+            (pos, 1)
+        } else {
+            (header_bytes.len(), 0)
+        };
+        let first_line = String::from_utf8_lossy(&header_bytes[..first_line_end]);
 
         let is_request = matches!(
             first_line.split_whitespace().next(),
@@ -663,23 +667,18 @@ impl ProtocolDissector for Http1Dissector {
         let mut headers = Vec::new();
         let mut content_type: Option<String> = None;
         let mut content_encoding: Option<String> = None;
-        if first_line_end < header_text.len() {
-            let mut line_start = first_line_end
-                + if header_text[first_line_end..].starts_with("\r\n") {
-                    2
-                } else {
-                    1
-                };
-            while line_start < header_text.len() {
-                let slice = &header_text[line_start..];
-                let (rel_end, sep_len) = if let Some(pos) = slice.find("\r\n") {
+        if first_line_sep > 0 && first_line_end + first_line_sep < header_bytes.len() {
+            let mut line_start = first_line_end + first_line_sep;
+            while line_start < header_bytes.len() {
+                let slice = &header_bytes[line_start..];
+                let (rel_end, sep_len) = if let Some(pos) = find_bytes(slice, b"\r\n") {
                     (pos, 2)
-                } else if let Some(pos) = slice.find('\n') {
+                } else if let Some(pos) = find_bytes(slice, b"\n") {
                     (pos, 1)
                 } else {
                     (slice.len(), 0)
                 };
-                let line = &slice[..rel_end];
+                let line = String::from_utf8_lossy(&slice[..rel_end]);
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim();
                     let val = v.trim();
@@ -1089,6 +1088,7 @@ fn quick_postgres_summary(p: &[u8], src_port: u16, dst_port: u16) -> String {
             b'B' => parts.push("Bind".to_string()),
             b'D' => {
                 let is_client_describe = !prefer_server
+                    && !body.is_empty()
                     && (prefer_client
                         || (body.len() >= 2
                             && matches!(body[0], b'S' | b'P')
@@ -1097,7 +1097,7 @@ fn quick_postgres_summary(p: &[u8], src_port: u16, dst_port: u16) -> String {
                                 .iter()
                                 .all(|&b| (0x20..=0x7e).contains(&b))));
                 if is_client_describe {
-                    let name = cstr_lossy(&body[1..]);
+                    let name = cstr_lossy(body.get(1..).unwrap_or(&[]));
                     if name.is_empty() {
                         parts.push("Describe".to_string());
                     } else {
@@ -1122,13 +1122,14 @@ fn quick_postgres_summary(p: &[u8], src_port: u16, dst_port: u16) -> String {
             }
             b'C' => {
                 let is_client_close = !prefer_server
+                    && !body.is_empty()
                     && (prefer_client
                         || (body.len() >= 2
                             && matches!(body[0], b'S' | b'P')
                             && body.last() == Some(&0)
                             && !body[1..].contains(&b' ')));
                 if is_client_close {
-                    let name = cstr_lossy(&body[1..]);
+                    let name = cstr_lossy(body.get(1..).unwrap_or(&[]));
                     if name.is_empty() {
                         parts.push("Close".to_string());
                     } else {
@@ -1358,5 +1359,21 @@ mod tests {
         assert!(out.summary.contains("Parse(s25): SELECT pg_backend_pid()"));
         assert!(out.summary.contains("Describe(s25)"));
         assert!(out.summary.contains("Sync"));
+    }
+
+    #[test]
+    fn postgres_5_byte_describe_and_close_do_not_panic() {
+        for tag in [b'D', b'C'] {
+            let frame = [tag, 0, 0, 0, 4];
+            let ctx = DissectContext {
+                frame: &frame,
+                payload_range: ByteRange::new(0, frame.len()),
+                transport: TransportProto::Tcp,
+                src_port: 54000,
+                dst_port: 5432,
+            };
+            let out = dissect_builtin_l7(&ctx);
+            assert!(out.is_some());
+        }
     }
 }

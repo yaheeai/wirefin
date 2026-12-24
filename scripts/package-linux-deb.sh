@@ -59,7 +59,7 @@ Section: net
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libpcap0.8 | libpcap0.8t64, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6, libvulkan1
+Depends: libc6, libpcap0.8 | libpcap0.8t64, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libxcb-shape0, libxcb-xfixes0, libwayland-client0, libfontconfig1, libfreetype6, libvulkan1, curl
 Recommends: xdg-desktop-portal
 Maintainer: Sichuan Yahee Technology Co., Ltd. <liushujie@yaheeai.com>
 Homepage: https://github.com/yaheeai/wirefin

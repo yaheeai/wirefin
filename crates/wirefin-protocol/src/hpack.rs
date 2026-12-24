@@ -474,6 +474,13 @@ impl HpackDecoder {
         self.evict_to_limit();
     }
 
+    /// Updates only the peer-negotiated upper bound without evicting live entries immediately.
+    /// Per RFC 7541 §6.3, dynamic table eviction takes effect when signaled by the sender via
+    /// a dynamic table size update prefix inside the next HPACK header block.
+    pub fn set_allowed_max_table_size(&mut self, max_size: usize) {
+        self.allowed_max_table_size = max_size;
+    }
+
     /// Current effective maximum dynamic table size.
     pub fn max_table_size(&self) -> usize {
         self.max_table_size

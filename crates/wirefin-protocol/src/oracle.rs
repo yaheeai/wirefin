@@ -58,16 +58,27 @@ fn parse_tns_header(buf: &[u8]) -> Option<(usize, u8, bool)> {
     if buf.len() < 8 {
         return None;
     }
-    // Try classic TNS v2/v3 header: [len: u16][pkt_cksum: u16][pkt_type: u8][reserved: u8][hdr_cksum: u16]
     let classic_len = read_u16_be(buf, 0)? as usize;
     let classic_type = buf[4];
     let classic_hdr_cksum = read_u16_be(buf, 6)?;
+    let large_len = read_u32_be(buf, 0)? as usize;
+    let large_type = buf[4];
+    // Disambiguate Oracle 12c+ large-SDU >= 512 KiB (where high 16 bits >= 8 can look like a
+    // classic TNS length): prefer large-SDU when its 32-bit length exactly matches the buffer
+    // (or fits in the buffer with zero checksum bytes while classic_len does not match the buffer).
+    if (8..=16 * 1024 * 1024).contains(&large_len)
+        && is_valid_tns_type(large_type)
+        && classic_hdr_cksum == 0
+        && (large_len == buf.len()
+            || (large_len <= buf.len() && buf[2..4] == [0, 0] && classic_len != buf.len()))
+    {
+        return Some((large_len, large_type, true));
+    }
+    // Try classic TNS v2/v3 header: [len: u16][pkt_cksum: u16][pkt_type: u8][reserved: u8][hdr_cksum: u16]
     if classic_len >= 8 && is_valid_tns_type(classic_type) && classic_hdr_cksum == 0 {
         return Some((classic_len, classic_type, false));
     }
     // Try Oracle 12c+ large-SDU header: [len: u32][pkt_type: u8][flags: u8][hdr_cksum: u16]
-    let large_len = read_u32_be(buf, 0)? as usize;
-    let large_type = buf[4];
     if (8..=16 * 1024 * 1024).contains(&large_len)
         && is_valid_tns_type(large_type)
         && classic_hdr_cksum == 0
@@ -187,7 +198,7 @@ pub fn parse_tns_descriptor(text: &str) -> Value {
     let trimmed = text.trim();
     if let Some(start) = trimmed.find('(') {
         let mut chars = trimmed[start..].chars().peekable();
-        if let Some((k, v)) = parse_tns_pair(&mut chars) {
+        if let Some((k, v)) = parse_tns_pair(&mut chars, 0) {
             let mut root = Map::new();
             insert_tns_field(&mut root, k, v);
             return Value::Object(root);
@@ -196,7 +207,15 @@ pub fn parse_tns_descriptor(text: &str) -> Value {
     Value::String(trimmed.to_string())
 }
 
-fn parse_tns_pair(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<(String, Value)> {
+const MAX_TNS_DEPTH: usize = 32;
+
+fn parse_tns_pair(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    depth: usize,
+) -> Option<(String, Value)> {
+    if depth >= MAX_TNS_DEPTH {
+        return None;
+    }
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
@@ -242,7 +261,7 @@ fn parse_tns_pair(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Optio
                 break;
             }
             if c == '(' {
-                if let Some((ck, cv)) = parse_tns_pair(chars) {
+                if let Some((ck, cv)) = parse_tns_pair(chars, depth + 1) {
                     insert_tns_field(&mut obj, ck, cv);
                 } else {
                     break;
@@ -831,8 +850,8 @@ fn extract_oracle_error(body: &[u8]) -> Option<String> {
 fn extract_error_code(msg: &str) -> Option<String> {
     for prefix in ["ORA-", "TNS-"] {
         if let Some(pos) = msg.find(prefix)
-            && pos + 9 <= msg.len()
-            && msg[pos + 4..pos + 9].bytes().all(|b| b.is_ascii_digit())
+            && let Some(digits) = msg.as_bytes().get(pos + 4..pos + 9)
+            && digits.iter().all(u8::is_ascii_digit)
         {
             return Some(msg[pos..pos + 9].to_string());
         }
@@ -1008,5 +1027,28 @@ mod tests {
         assert_eq!(txs[0].severity, TxSeverity::Error);
         assert_eq!(txs[0].status_text, "TNS-12514");
         assert!(txs[0].badges.contains(&"TNS-12c+".to_string()));
+    }
+
+    #[test]
+    fn extract_error_code_handles_non_ascii_safely() {
+        assert_eq!(extract_error_code("ORA-中文测试"), None);
+        assert_eq!(extract_error_code("ORA-\u{FFFD}\u{FFFD}"), None);
+        assert_eq!(
+            extract_error_code("error ORA-00942 table not found"),
+            Some("ORA-00942".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_tns_descriptor_caps_deep_recursion() {
+        let mut s = String::new();
+        for _ in 0..1200 {
+            s.push_str("(A=");
+        }
+        s.push('1');
+        for _ in 0..1200 {
+            s.push(')');
+        }
+        let _ = parse_tns_descriptor(&s);
     }
 }

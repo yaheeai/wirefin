@@ -38,6 +38,7 @@ pub enum CaptureStatus {
     Paused,
     Stopped,
     PermissionRequired { hint: String },
+    Error(String),
 }
 
 /// Common abstraction over live OS capture backends and deterministic replay sources.

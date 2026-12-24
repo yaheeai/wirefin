@@ -287,6 +287,7 @@ mod tests {
             timestamp_ns: 0,
             rel_ns: 0,
             delta_prev_ns: 0,
+            link_type: wirefin_core::LinkType::Ethernet,
             direction: Direction::Outbound,
             summary: "GET /v1/health".to_string(),
             pair_id: None,

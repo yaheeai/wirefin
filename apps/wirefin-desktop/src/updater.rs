@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -199,12 +199,22 @@ fn is_checksum_or_sig_name(name: &str) -> bool {
         || lower.contains("checksum")
 }
 
+fn asset_has_token(lower_name: &str, token: &str) -> bool {
+    // Split on common filename delimiters so e.g. "darwin" never matches Windows "win",
+    // while multi-part arch tokens like "x86_64" still match cleanly.
+    lower_name
+        .split(['-', '.', '/', ' '])
+        .any(|part| part == token || part.split('_').any(|sub| sub == token))
+}
+
 fn pick_best_github_asset(assets: &[Value]) -> Option<&Value> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
+    pick_best_github_asset_for(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn pick_best_github_asset_for<'a>(assets: &'a [Value], os: &str, arch: &str) -> Option<&'a Value> {
     let os_tokens: &[&str] = match os {
         "macos" => &["macos", "darwin", "osx", "apple"],
-        "windows" => &["windows", "win64", "win"],
+        "windows" => &["windows", "win64", "win32", "win"],
         "linux" => &["linux"],
         other => &[other],
     };
@@ -221,7 +231,6 @@ fn pick_best_github_asset(assets: &[Value]) -> Option<&Value> {
     };
 
     let mut best: Option<(i32, &Value)> = None;
-    let mut first_non_checksum: Option<&Value> = None;
 
     for asset in assets {
         let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
@@ -236,17 +245,17 @@ fn pick_best_github_asset(assets: &[Value]) -> Option<&Value> {
         if is_checksum_or_sig_name(&lower) {
             continue;
         }
-        if first_non_checksum.is_none() {
-            first_non_checksum = Some(asset);
+
+        // Require an explicit OS match so we never silently download another OS's binary.
+        let os_matched = os_tokens.iter().any(|tok| asset_has_token(&lower, tok));
+        if !os_matched {
+            continue;
         }
 
-        let mut score = 0i32;
-        if os_tokens.iter().any(|tok| lower.contains(tok)) {
-            score += 40;
-        }
-        if arch_tokens.iter().any(|tok| lower.contains(tok)) {
+        let mut score = 40i32;
+        if arch_tokens.iter().any(|tok| asset_has_token(&lower, tok)) {
             score += 30;
-        } else if lower.contains("universal") {
+        } else if asset_has_token(&lower, "universal") {
             score += 18;
         }
         if let Some(ext_idx) = preferred_exts.iter().position(|ext| lower.ends_with(ext)) {
@@ -258,7 +267,99 @@ fn pick_best_github_asset(assets: &[Value]) -> Option<&Value> {
         }
     }
 
-    best.map(|(_, a)| a).or(first_non_checksum)
+    best.map(|(_, a)| a)
+}
+
+fn extract_asset_sha256(asset: &Value) -> Option<String> {
+    if let Some(raw) = non_empty_str(asset.get("sha256")) {
+        return Some(raw);
+    }
+    // GitHub Releases API exposes `"digest": "sha256:<64-hex>"`.
+    let digest = non_empty_str(asset.get("digest"))?;
+    let hex_part = digest
+        .strip_prefix("sha256:")
+        .or_else(|| digest.strip_prefix("SHA256:"))?;
+    let trimmed = hex_part.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn find_sha256sums_url(raw_json: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw_json).ok()?;
+    let assets = val.get("assets")?.as_array()?;
+    for asset in assets {
+        let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+        let lower = name.to_ascii_lowercase();
+        if lower == "sha256sums.txt" || lower == "sha256sums" || lower.ends_with(".sha256") {
+            if let Some(url) = non_empty_str(asset.get("browser_download_url")) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+fn parse_sha256sums_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
+    let target = Path::new(asset_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(asset_name);
+    for line in sums_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file_part) = parts.next() else {
+            continue;
+        };
+        let clean_name = file_part.trim_start_matches('*').trim_start_matches("./");
+        let base_name = Path::new(clean_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(clean_name);
+        if base_name == target && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_string());
+        }
+    }
+    None
+}
+
+fn fetch_sha256_from_sums_url(
+    url: &str,
+    asset_name: &str,
+    current_version: &str,
+) -> Option<String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
+    let user_agent = format!("User-Agent: Wirefin/{}", normalize_version(current_version));
+    let mut cmd = Command::new("curl");
+    suppress_windows_console(&mut cmd);
+    let output = cmd
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "15",
+            "-H",
+            &user_agent,
+            url,
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_sha256sums_for_asset(&text, asset_name)
 }
 
 fn non_empty_str(val: Option<&Value>) -> Option<String> {
@@ -356,7 +457,7 @@ pub fn parse_update_manifest(raw_json: &str) -> Result<UpdateReleaseInfo, String
             .ok_or_else(|| "Selected release asset is missing browser_download_url".to_string())?;
         let asset_name = non_empty_str(asset.get("name"));
         let size_bytes = asset.get("size").and_then(Value::as_u64);
-        let sha256 = non_empty_str(asset.get("sha256"));
+        let sha256 = extract_asset_sha256(asset);
 
         return Ok(UpdateReleaseInfo {
             version,
@@ -475,12 +576,17 @@ pub fn check_for_update_blocking(
         return Err(format!("Unsupported update feed scheme: {trimmed}"));
     };
 
-    let info = parse_update_manifest(&raw_json)?;
-    if is_newer_version(current_version, &info.version) {
-        Ok(Some(info))
-    } else {
-        Ok(None)
+    let mut info = parse_update_manifest(&raw_json)?;
+    if !is_newer_version(current_version, &info.version) {
+        return Ok(None);
     }
+    if info.sha256.is_none()
+        && let Some(asset_name) = info.asset_name.as_deref()
+        && let Some(sums_url) = find_sha256sums_url(&raw_json)
+    {
+        info.sha256 = fetch_sha256_from_sums_url(&sums_url, asset_name, current_version);
+    }
+    Ok(Some(info))
 }
 
 fn update_cache_dir() -> PathBuf {
@@ -534,8 +640,19 @@ fn probe_content_length(url: &str) -> Option<u64> {
     last_len
 }
 
-fn set_shared_phase(shared: &Arc<Mutex<UpdatePhase>>, phase: UpdatePhase) {
-    if let Ok(mut guard) = shared.lock() {
+static DOWNLOAD_PART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn set_shared_phase_if_active(
+    shared: &Arc<Mutex<UpdatePhase>>,
+    cancel: &Arc<AtomicBool>,
+    phase: UpdatePhase,
+) {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return;
+    }
+    if let Ok(mut guard) = shared.lock()
+        && !cancel.load(AtomicOrdering::Relaxed)
+    {
         *guard = phase;
     }
 }
@@ -568,8 +685,16 @@ pub fn download_update_blocking(
 
     let filename = sanitize_asset_filename(release);
     let final_path = cache_dir.join(&filename);
-    let part_path = cache_dir.join(format!("{filename}.part"));
+    let attempt_id = DOWNLOAD_PART_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let part_path = cache_dir.join(format!(
+        "{filename}.{}.{attempt_id}.part",
+        std::process::id()
+    ));
     let _ = fs::remove_file(&part_path);
+
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err("Download cancelled".to_string());
+    }
 
     if let Some(local_src) = strip_file_url(&release.download_url) {
         let mut src = File::open(&local_src)
@@ -586,8 +711,9 @@ pub fn download_update_blocking(
         let mut last_report_bytes = 0u64;
         let mut last_report_time = Instant::now();
 
-        set_shared_phase(
+        set_shared_phase_if_active(
             shared_phase,
+            cancel,
             UpdatePhase::Downloading {
                 release: release.clone(),
                 downloaded_bytes: 0,
@@ -617,8 +743,9 @@ pub fn download_update_blocking(
             {
                 last_report_bytes = downloaded;
                 last_report_time = Instant::now();
-                set_shared_phase(
+                set_shared_phase_if_active(
                     shared_phase,
+                    cancel,
                     UpdatePhase::Downloading {
                         release: release.clone(),
                         downloaded_bytes: downloaded,
@@ -630,6 +757,11 @@ pub fn download_update_blocking(
         out.flush()
             .map_err(|e| format!("Failed flushing update file: {e}"))?;
         drop(out);
+
+        if cancel.load(AtomicOrdering::Relaxed) {
+            let _ = fs::remove_file(&part_path);
+            return Err("Download cancelled".to_string());
+        }
 
         let actual_hex = hex::encode(hasher.finalize());
         let verified = match verify_digest_if_expected(release.sha256.as_deref(), &actual_hex) {
@@ -652,12 +784,21 @@ pub fn download_update_blocking(
         ));
     }
 
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err("Download cancelled".to_string());
+    }
+
     let total_bytes = release
         .size_bytes
         .or_else(|| probe_content_length(&release.download_url));
 
-    set_shared_phase(
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err("Download cancelled".to_string());
+    }
+
+    set_shared_phase_if_active(
         shared_phase,
+        cancel,
         UpdatePhase::Downloading {
             release: release.clone(),
             downloaded_bytes: 0,
@@ -738,8 +879,9 @@ pub fn download_update_blocking(
                 {
                     last_report_bytes = downloaded;
                     last_report_time = Instant::now();
-                    set_shared_phase(
+                    set_shared_phase_if_active(
                         shared_phase,
+                        cancel,
                         UpdatePhase::Downloading {
                             release: release.clone(),
                             downloaded_bytes: downloaded,
@@ -784,6 +926,11 @@ pub fn download_update_blocking(
         });
     }
 
+    if cancel.load(AtomicOrdering::Relaxed) {
+        let _ = fs::remove_file(&part_path);
+        return Err("Download cancelled".to_string());
+    }
+
     let actual_hex = hex::encode(hasher.finalize());
     let verified = match verify_digest_if_expected(release.sha256.as_deref(), &actual_hex) {
         Ok(v) => v,
@@ -823,7 +970,7 @@ pub(crate) fn detect_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_macos_inplace_update(package_path: &Path, exe: &Path, pid: u32) -> Result<(), String> {
+fn spawn_macos_inplace_update(package_path: &Path, exe: &Path, pid: u32) -> Result<bool, String> {
     let lower = package_path.to_string_lossy().to_ascii_lowercase();
     let is_dmg = lower.ends_with(".dmg");
     let is_tar_gz = lower.ends_with(".tar.gz") || lower.ends_with(".tgz");
@@ -943,7 +1090,7 @@ exit 1
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to launch macOS in-place updater: {e}"))?;
-        return Ok(());
+        return Ok(true);
     }
 
     // Running as a standalone binary (not inside a .app bundle) with a .dmg or .tar.gz archive:
@@ -1018,7 +1165,7 @@ open "$PKG"
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to launch macOS archive updater: {e}"))?;
-        return Ok(());
+        return Ok(true);
     }
 
     if lower.ends_with(".pkg") || lower.ends_with(".zip") || lower.ends_with(".app") {
@@ -1026,7 +1173,7 @@ open "$PKG"
             .arg(package_path)
             .spawn()
             .map_err(|e| format!("Failed to open update package: {e}"))?;
-        return Ok(());
+        return Ok(false);
     }
 
     // Direct standalone binary fallback
@@ -1043,10 +1190,14 @@ open "$PKG"
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to schedule update replacement: {e}"))?;
-    Ok(())
+    Ok(true)
 }
 
-pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
+/// Launches the downloaded update package.
+/// Returns `Ok(true)` when an automated in-place install & relaunch has been scheduled
+/// (caller should exit immediately), or `Ok(false)` when the package was merely handed
+/// to an external installer/file manager so the app should stay open.
+pub fn install_and_restart(package_path: &Path) -> Result<bool, String> {
     #[cfg(not(target_os = "macos"))]
     let lower = package_path.to_string_lossy().to_ascii_lowercase();
 
@@ -1060,16 +1211,13 @@ pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         if lower.ends_with("-setup.exe") || lower.ends_with(".exe") {
+            // Inno Setup `wirefin.iss` handles unelevated relaunch via
+            // `[Run] ... skipifnotsilent runasoriginaluser`, so do not pass `/RESTARTAPPLICATIONS`.
             Command::new(package_path)
-                .args([
-                    "/SILENT",
-                    "/SP-",
-                    "/CLOSEAPPLICATIONS",
-                    "/RESTARTAPPLICATIONS",
-                ])
+                .args(["/SILENT", "/SP-", "/CLOSEAPPLICATIONS"])
                 .spawn()
                 .map_err(|e| format!("Failed to launch Windows installer: {e}"))?;
-            return Ok(());
+            return Ok(true);
         }
         if lower.ends_with(".msi") || lower.ends_with(".zip") {
             Command::new("cmd")
@@ -1077,7 +1225,7 @@ pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
                 .arg(package_path)
                 .spawn()
                 .map_err(|e| format!("Failed to launch update package: {e}"))?;
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -1093,7 +1241,7 @@ pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
                 .arg(package_path)
                 .spawn()
                 .map_err(|e| format!("Failed to open update package: {e}"))?;
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -1111,7 +1259,7 @@ pub fn install_and_restart(package_path: &Path) -> Result<(), String> {
             .arg(exe)
             .spawn()
             .map_err(|e| format!("Failed to schedule update replacement: {e}"))?;
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(not(unix))]
@@ -1368,5 +1516,44 @@ mod tests {
         assert_eq!(name, "wirefin-v0.2.0-linux-amd64.deb");
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         assert_eq!(name, "wirefin-v0.2.0-linux-arm64.deb");
+    }
+
+    #[test]
+    fn github_asset_picker_never_confuses_darwin_with_windows_or_wrong_os() {
+        let assets: Vec<Value> = serde_json::from_str(
+            r#"[
+                {"name": "wirefin-v0.2.0-aarch64-apple-darwin.tar.gz", "browser_download_url": "https://example.com/mac.tar.gz"},
+                {"name": "Wirefin-v0.2.0-windows-x86_64-setup.exe", "browser_download_url": "https://example.com/win.exe"}
+            ]"#,
+        )
+        .unwrap();
+        let win_arm = pick_best_github_asset_for(&assets, "windows", "aarch64").unwrap();
+        assert_eq!(
+            win_arm.get("name").and_then(Value::as_str),
+            Some("Wirefin-v0.2.0-windows-x86_64-setup.exe")
+        );
+        // No Linux asset exists -> must return None instead of downloading a macOS/Windows asset.
+        assert!(pick_best_github_asset_for(&assets, "linux", "x86_64").is_none());
+    }
+
+    #[test]
+    fn extracts_github_digest_and_parses_sha256sums() {
+        let digest_asset: Value = serde_json::from_str(
+            r#"{"name": "Wirefin.dmg", "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_asset_sha256(&digest_asset).as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+
+        let sums = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Wirefin-v0.2.0-macos-arm64.dmg\n\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *Wirefin-v0.2.0-windows-x86_64-setup.exe\n";
+        assert_eq!(
+            parse_sha256sums_for_asset(sums, "Wirefin-v0.2.0-windows-x86_64-setup.exe").as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(parse_sha256sums_for_asset(sums, "other.deb"), None);
     }
 }

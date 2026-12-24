@@ -37,7 +37,7 @@ pub fn build_flow_digest(flow: &FlowChain, redactor: &SecretRedactor) -> String 
         "Flow #{} {} {} ({:.1}ms, {} pkts)",
         flow.id.0,
         flow.app_proto.label(),
-        flow.title,
+        redactor.redact_text(&flow.title),
         flow.duration_ms(),
         flow.packet_count()
     );
@@ -53,7 +53,7 @@ pub fn build_flow_digest(flow: &FlowChain, redactor: &SecretRedactor) -> String 
         let _ = writeln!(
             out,
             "- Stage {} ({:.1}ms, {} pkts)",
-            stage.title,
+            redactor.redact_text(&stage.title),
             stage.duration_ms(),
             stage.packets.len()
         );
@@ -62,4 +62,55 @@ pub fn build_flow_digest(flow: &FlowChain, redactor: &SecretRedactor) -> String 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use wirefin_core::{
+        AppProto, Endpoint, FlowKey, FlowStage, Severity, StageId, StageKind, TransportProto,
+    };
+
+    #[test]
+    fn flow_digest_redacts_flow_and_stage_titles() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let flow = FlowChain {
+            id: FlowId(1),
+            key: FlowKey {
+                proto: TransportProto::Tcp,
+                client: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port: 50000,
+                },
+                server: Endpoint {
+                    ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    port: 8080,
+                },
+            },
+            app_proto: AppProto::Http1,
+            service_name: "api.local".to_string(),
+            title: format!("GET /login?token={jwt}"),
+            start_ns: 0,
+            end_ns: 1_000_000,
+            severity: Severity::Ok,
+            flag_text: None,
+            process: None,
+            stages: vec![FlowStage {
+                id: StageId(1),
+                kind: StageKind::DataTransfer,
+                title: "Stage Bearer secret_abc".to_string(),
+                start_ns: 0,
+                end_ns: 1_000_000,
+                packets: Vec::new(),
+                break_event: None,
+            }],
+            ai_summary: String::new(),
+        };
+        let digest = build_flow_digest(&flow, &SecretRedactor::default());
+        assert!(!digest.contains("eyJhbGci"));
+        assert!(!digest.contains("secret_abc"));
+        assert!(digest.contains("[REDACTED_JWT]"));
+        assert!(digest.contains("Bearer [REDACTED]"));
+    }
 }

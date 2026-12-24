@@ -114,6 +114,9 @@ pub fn dissect_lower_layers(
     let (l3_offset, ether_type) = match link_type {
         LinkType::Ethernet => dissect_ethernet(data, &mut layers)?,
         LinkType::NullLoopback => dissect_null_loopback(data, &mut layers)?,
+        LinkType::Loop => dissect_loop(data, &mut layers)?,
+        LinkType::LinuxSll => dissect_linux_sll(data, &mut layers)?,
+        LinkType::LinuxSll2 => dissect_linux_sll2(data, &mut layers)?,
         LinkType::RawIp => {
             if data.is_empty() {
                 return Err(CoreError::TruncatedFrame {
@@ -216,6 +219,46 @@ pub fn dissect_lower_layers(
     }
 }
 
+fn unwrap_vlan_headers(
+    data: &[u8],
+    mut offset: usize,
+    mut ether_type: u16,
+    fields: &mut Vec<FieldSpan>,
+) -> Result<(usize, u16), CoreError> {
+    let mut depth = 0usize;
+    while matches!(ether_type, 0x8100 | 0x88A8) && depth < 4 {
+        if data.len() < offset + 4 {
+            return Err(CoreError::TruncatedFrame {
+                expected: offset + 4,
+                actual: data.len(),
+            });
+        }
+        let tci = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let vlan_id = tci & 0x0FFF;
+        let inner_type = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+        fields.push(FieldSpan {
+            name: if depth == 0 {
+                "VLAN ID".to_string()
+            } else {
+                format!("VLAN ID ({})", depth + 1)
+            },
+            value: vlan_id.to_string(),
+            byte_range: ByteRange::new(offset, offset + 2),
+            source: ByteSource::Frame,
+        });
+        fields.push(FieldSpan {
+            name: "Encapsulated EtherType".to_string(),
+            value: format!("0x{inner_type:04x}"),
+            byte_range: ByteRange::new(offset + 2, offset + 4),
+            source: ByteSource::Frame,
+        });
+        offset += 4;
+        ether_type = inner_type;
+        depth += 1;
+    }
+    Ok((offset, ether_type))
+}
+
 fn dissect_ethernet(data: &[u8], layers: &mut Vec<LayerNode>) -> Result<(usize, u16), CoreError> {
     if data.len() < 14 {
         return Err(CoreError::TruncatedFrame {
@@ -227,33 +270,119 @@ fn dissect_ethernet(data: &[u8], layers: &mut Vec<LayerNode>) -> Result<(usize, 
     let src_mac = format_mac(&data[6..12]);
     let ether_type = u16::from_be_bytes([data[12], data[13]]);
 
+    let mut fields = vec![
+        FieldSpan {
+            name: "Destination".to_string(),
+            value: dst_mac.clone(),
+            byte_range: ByteRange::new(0, 6),
+            source: ByteSource::Frame,
+        },
+        FieldSpan {
+            name: "Source".to_string(),
+            value: src_mac.clone(),
+            byte_range: ByteRange::new(6, 12),
+            source: ByteSource::Frame,
+        },
+        FieldSpan {
+            name: "EtherType".to_string(),
+            value: format!("0x{ether_type:04x}"),
+            byte_range: ByteRange::new(12, 14),
+            source: ByteSource::Frame,
+        },
+    ];
+    let (l3_offset, final_ether_type) = unwrap_vlan_headers(data, 14, ether_type, &mut fields)?;
+
     layers.push(LayerNode {
         level: LayerLevel::L2,
         title: format!("Ethernet II ({src_mac} -> {dst_mac})"),
-        byte_range: ByteRange::new(0, 14),
+        byte_range: ByteRange::new(0, l3_offset),
         source: ByteSource::Frame,
-        fields: vec![
-            FieldSpan {
-                name: "Destination".to_string(),
-                value: dst_mac,
-                byte_range: ByteRange::new(0, 6),
-                source: ByteSource::Frame,
-            },
-            FieldSpan {
-                name: "Source".to_string(),
-                value: src_mac,
-                byte_range: ByteRange::new(6, 12),
-                source: ByteSource::Frame,
-            },
-            FieldSpan {
-                name: "EtherType".to_string(),
-                value: format!("0x{ether_type:04x}"),
-                byte_range: ByteRange::new(12, 14),
-                source: ByteSource::Frame,
-            },
-        ],
+        fields,
     });
-    Ok((14, ether_type))
+    Ok((l3_offset, final_ether_type))
+}
+
+fn dissect_linux_sll(data: &[u8], layers: &mut Vec<LayerNode>) -> Result<(usize, u16), CoreError> {
+    if data.len() < 16 {
+        return Err(CoreError::TruncatedFrame {
+            expected: 16,
+            actual: data.len(),
+        });
+    }
+    let ether_type = u16::from_be_bytes([data[14], data[15]]);
+    let mut fields = vec![FieldSpan {
+        name: "Protocol".to_string(),
+        value: format!("0x{ether_type:04x}"),
+        byte_range: ByteRange::new(14, 16),
+        source: ByteSource::Frame,
+    }];
+    let (l3_offset, final_ether_type) = unwrap_vlan_headers(data, 16, ether_type, &mut fields)?;
+    layers.push(LayerNode {
+        level: LayerLevel::L2,
+        title: "Linux cooked capture v1 (SLL)".to_string(),
+        byte_range: ByteRange::new(0, l3_offset),
+        source: ByteSource::Frame,
+        fields,
+    });
+    Ok((l3_offset, final_ether_type))
+}
+
+fn dissect_linux_sll2(data: &[u8], layers: &mut Vec<LayerNode>) -> Result<(usize, u16), CoreError> {
+    if data.len() < 20 {
+        return Err(CoreError::TruncatedFrame {
+            expected: 20,
+            actual: data.len(),
+        });
+    }
+    let ether_type = u16::from_be_bytes([data[0], data[1]]);
+    let mut fields = vec![FieldSpan {
+        name: "Protocol".to_string(),
+        value: format!("0x{ether_type:04x}"),
+        byte_range: ByteRange::new(0, 2),
+        source: ByteSource::Frame,
+    }];
+    let (l3_offset, final_ether_type) = unwrap_vlan_headers(data, 20, ether_type, &mut fields)?;
+    layers.push(LayerNode {
+        level: LayerLevel::L2,
+        title: "Linux cooked capture v2 (SLL2)".to_string(),
+        byte_range: ByteRange::new(0, l3_offset),
+        source: ByteSource::Frame,
+        fields,
+    });
+    Ok((l3_offset, final_ether_type))
+}
+
+fn dissect_loop(data: &[u8], layers: &mut Vec<LayerNode>) -> Result<(usize, u16), CoreError> {
+    if data.len() < 4 {
+        return Err(CoreError::TruncatedFrame {
+            expected: 4,
+            actual: data.len(),
+        });
+    }
+    // OpenBSD DLT_LOOP (108) stores the address family in network (big-endian) byte order.
+    let af_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let (ether_type, label) = match af_be {
+        2 => (0x0800, "IPv4 (AF_INET)"),
+        24 | 28 | 30 => (0x86DD, "IPv6 (AF_INET6)"),
+        _ => {
+            return Err(CoreError::InvalidPacket(format!(
+                "unsupported DLT_LOOP address family be={af_be}"
+            )));
+        }
+    };
+    layers.push(LayerNode {
+        level: LayerLevel::L2,
+        title: format!("OpenBSD Loopback ({label})"),
+        byte_range: ByteRange::new(0, 4),
+        source: ByteSource::Frame,
+        fields: vec![FieldSpan {
+            name: "Family".to_string(),
+            value: label.to_string(),
+            byte_range: ByteRange::new(0, 4),
+            source: ByteSource::Frame,
+        }],
+    });
+    Ok((4, ether_type))
 }
 
 fn dissect_null_loopback(
@@ -267,11 +396,12 @@ fn dissect_null_loopback(
         });
     }
     // macOS/BSD DLT_NULL stores the address family in host byte order (usually LE).
+    // Include Linux (10) and Windows Npcap (23) AF_INET6 values.
     let af_le = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let af_be = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let (ether_type, label) = if af_le == 2 || af_be == 2 {
         (0x0800, "IPv4 (AF_INET)")
-    } else if matches!(af_le, 24 | 28 | 30) || matches!(af_be, 24 | 28 | 30) {
+    } else if matches!(af_le, 10 | 23 | 24 | 28 | 30) || matches!(af_be, 10 | 23 | 24 | 28 | 30) {
         (0x86DD, "IPv6 (AF_INET6)")
     } else {
         return Err(CoreError::InvalidPacket(format!(
@@ -405,7 +535,39 @@ fn dissect_ipv6(
     dst_bytes.copy_from_slice(&data[offset + 24..offset + 40]);
     let src = IpAddr::V6(Ipv6Addr::from(src_bytes));
     let dst = IpAddr::V6(Ipv6Addr::from(dst_bytes));
-    let l3_end = (offset + 40 + payload_len).min(data.len());
+    let mut l3_end = if payload_len == 0 && data.len() > offset + 40 {
+        // IPv6 TSO/GSO offloaded packets report payload_len = 0.
+        data.len()
+    } else {
+        (offset + 40 + payload_len).min(data.len())
+    };
+
+    // Walk up to 8 known IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60).
+    let mut cur_proto = next_header;
+    let mut cur_off = offset + 40;
+    let mut ext_count = 0usize;
+    while matches!(cur_proto, 0 | 43 | 44 | 60) && ext_count < 8 && cur_off < l3_end {
+        if cur_proto == 44 {
+            // Fragment header is fixed 8 bytes.
+            if cur_off + 8 > l3_end {
+                break;
+            }
+            cur_proto = data[cur_off];
+            cur_off += 8;
+        } else {
+            if cur_off + 2 > l3_end {
+                break;
+            }
+            let ext_len = (data[cur_off + 1] as usize + 1) * 8;
+            if cur_off + ext_len > l3_end {
+                break;
+            }
+            cur_proto = data[cur_off];
+            cur_off += ext_len;
+        }
+        ext_count += 1;
+    }
+    l3_end = l3_end.min(data.len());
 
     layers.push(LayerNode {
         level: LayerLevel::L3,
@@ -445,7 +607,7 @@ fn dissect_ipv6(
             },
         ],
     });
-    Ok((src, dst, next_header, offset + 40, l3_end))
+    Ok((src, dst, cur_proto, cur_off, l3_end))
 }
 
 fn dissect_tcp(
@@ -685,4 +847,129 @@ fn format_mac(b: &[u8]) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_ipv4_tcp(
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total_len = (20 + 20 + payload.len()) as u16;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&src_ip);
+        pkt[16..20].copy_from_slice(&dst_ip);
+        pkt[20..22].copy_from_slice(&sport.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dport.to_be_bytes());
+        pkt[32] = 0x50; // 20-byte TCP header
+        pkt[33] = TcpFlags::PSH | TcpFlags::ACK;
+        pkt[40..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn build_ipv6_tcp(
+        payload_len_field: u16,
+        next_hdr: u8,
+        ext_hdr: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + ext_hdr.len() + 20 + payload.len()];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&payload_len_field.to_be_bytes());
+        pkt[6] = next_hdr;
+        pkt[7] = 64;
+        pkt[23] = 1; // ::1
+        pkt[39] = 1; // ::1
+        pkt[40..40 + ext_hdr.len()].copy_from_slice(ext_hdr);
+        let tcp_off = 40 + ext_hdr.len();
+        pkt[tcp_off..tcp_off + 2].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[tcp_off + 2..tcp_off + 4].copy_from_slice(&443u16.to_be_bytes());
+        pkt[tcp_off + 12] = 0x50;
+        pkt[tcp_off + 13] = TcpFlags::PSH | TcpFlags::ACK;
+        pkt[tcp_off + 20..].copy_from_slice(payload);
+        pkt
+    }
+
+    #[test]
+    fn dissects_linux_sll_sll2_loop_and_dlt_raw_12() {
+        assert_eq!(LinkType::from_dlt(12), LinkType::RawIp);
+        assert_eq!(LinkType::from_dlt(108), LinkType::Loop);
+        assert_eq!(LinkType::from_dlt(113), LinkType::LinuxSll);
+        assert_eq!(LinkType::from_dlt(276), LinkType::LinuxSll2);
+
+        let ip = build_ipv4_tcp([10, 0, 0, 1], [10, 0, 0, 2], 12345, 80, b"hi");
+
+        // LinuxSll (16B header, EtherType at [14..16])
+        let mut sll = vec![0u8; 16 + ip.len()];
+        sll[14..16].copy_from_slice(&0x0800u16.to_be_bytes());
+        sll[16..].copy_from_slice(&ip);
+        let out = dissect_lower_layers(&sll, LinkType::LinuxSll, sll.len() as u32).unwrap();
+        assert_eq!(out.transport, Some(TransportProto::Tcp));
+        assert_eq!(out.dst.unwrap().port, 80);
+
+        // LinuxSll2 (20B header, EtherType at [0..2])
+        let mut sll2 = vec![0u8; 20 + ip.len()];
+        sll2[0..2].copy_from_slice(&0x0800u16.to_be_bytes());
+        sll2[20..].copy_from_slice(&ip);
+        let out = dissect_lower_layers(&sll2, LinkType::LinuxSll2, sll2.len() as u32).unwrap();
+        assert_eq!(out.transport, Some(TransportProto::Tcp));
+        assert_eq!(out.src.unwrap().port, 12345);
+
+        // OpenBSD DLT_LOOP (4B BE AF header)
+        let mut lp = vec![0u8; 4 + ip.len()];
+        lp[0..4].copy_from_slice(&2u32.to_be_bytes());
+        lp[4..].copy_from_slice(&ip);
+        let out = dissect_lower_layers(&lp, LinkType::Loop, lp.len() as u32).unwrap();
+        assert_eq!(out.transport, Some(TransportProto::Tcp));
+    }
+
+    #[test]
+    fn dissects_null_loopback_windows_and_linux_ipv6() {
+        let ipv6 = build_ipv6_tcp(22, 6, &[], b"ok");
+        for af in [10u32, 23u32, 24u32, 28u32, 30u32] {
+            let mut frame = vec![0u8; 4 + ipv6.len()];
+            frame[0..4].copy_from_slice(&af.to_le_bytes());
+            frame[4..].copy_from_slice(&ipv6);
+            let out = dissect_lower_layers(&frame, LinkType::NullLoopback, frame.len() as u32)
+                .unwrap_or_else(|e| panic!("af={af} failed: {e}"));
+            assert_eq!(out.transport, Some(TransportProto::Tcp));
+            assert_eq!(out.dst.unwrap().port, 443);
+        }
+    }
+
+    #[test]
+    fn dissects_vlan_8021q_and_qinq_ethernet_frames() {
+        let ip = build_ipv4_tcp([10, 0, 0, 1], [10, 0, 0, 2], 5555, 8080, b"vlan");
+        let mut frame = vec![0u8; 14 + 8 + ip.len()];
+        frame[12..14].copy_from_slice(&0x88A8u16.to_be_bytes()); // outer QinQ
+        frame[14..16].copy_from_slice(&100u16.to_be_bytes());
+        frame[16..18].copy_from_slice(&0x8100u16.to_be_bytes()); // inner 802.1Q
+        frame[18..20].copy_from_slice(&200u16.to_be_bytes());
+        frame[20..22].copy_from_slice(&0x0800u16.to_be_bytes()); // IPv4
+        frame[22..].copy_from_slice(&ip);
+        let out = dissect_lower_layers(&frame, LinkType::Ethernet, frame.len() as u32).unwrap();
+        assert_eq!(out.transport, Some(TransportProto::Tcp));
+        assert_eq!(out.dst.unwrap().port, 8080);
+    }
+
+    #[test]
+    fn dissects_ipv6_tso_zero_payload_len_and_extension_headers() {
+        // Hop-by-Hop (0) ext header of 8 bytes pointing to TCP (6)
+        let ext = [6u8, 0u8, 0, 0, 0, 0, 0, 0];
+        let ipv6 = build_ipv6_tcp(0, 0, &ext, b"tso-data");
+        let out = dissect_lower_layers(&ipv6, LinkType::RawIp, ipv6.len() as u32).unwrap();
+        assert_eq!(out.transport, Some(TransportProto::Tcp));
+        assert_eq!(
+            &ipv6[out.l4_payload_range.start..out.l4_payload_range.end],
+            b"tso-data"
+        );
+    }
 }

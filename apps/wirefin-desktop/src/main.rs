@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use app::WirefinShell;
 use app_menus::{AppMenuState, QuitApp, bind_app_keys, sync_app_menus};
-use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, Bounds, Focusable as _, WeakEntity, WindowBounds, size,
@@ -75,6 +75,11 @@ impl PendingFileOpens {
 fn drain_pending_opens_async(pending: &Rc<RefCell<PendingFileOpens>>, cx: &mut AsyncApp) {
     let (next_path, shell, window) = {
         let mut state = pending.borrow_mut();
+        if state.shell.is_none() {
+            // Window has not finished initializing yet; keep paths queued so
+            // `open_window` drains them once `WirefinShell` is mounted.
+            return;
+        }
         (state.take_latest(), state.shell.clone(), state.window)
     };
     if let (Some(path), Some(shell)) = (next_path, shell) {
@@ -272,7 +277,8 @@ fn main() {
                 });
             }
 
-            cx.new(|cx| Root::new(view, window, cx))
+            // `gpui_kit::open_window` already wraps the returned view in `Root::new`.
+            view
         })
         .detach_and_log_err(cx);
 

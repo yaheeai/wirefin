@@ -78,12 +78,16 @@ if [[ ! -x "$BIN_PATH" ]]; then
 fi
 
 EFFECTIVE_BIN="$BIN_PATH"
-if [[ "$SKIP_LINK" -eq 0 ]]; then
+if [[ "$SKIP_LINK" -eq 0 && "$UNINSTALL" -eq 0 ]]; then
   LOCAL_BIN_DIR="$HOME/.local/bin"
   mkdir -p "$LOCAL_BIN_DIR"
-  ln -sf "$BIN_PATH" "$LOCAL_BIN_DIR/wirefin"
-  EFFECTIVE_BIN="$LOCAL_BIN_DIR/wirefin"
-  echo "[wirefin] Linked CLI -> $EFFECTIVE_BIN"
+  if [[ "$BIN_PATH" -ef "$LOCAL_BIN_DIR/wirefin" ]]; then
+    EFFECTIVE_BIN="$LOCAL_BIN_DIR/wirefin"
+  else
+    ln -sf "$BIN_PATH" "$LOCAL_BIN_DIR/wirefin"
+    EFFECTIVE_BIN="$LOCAL_BIN_DIR/wirefin"
+    echo "[wirefin] Linked CLI -> $EFFECTIVE_BIN"
+  fi
   case ":${PATH:-}:" in
     *":$LOCAL_BIN_DIR:"*) ;;
     *)

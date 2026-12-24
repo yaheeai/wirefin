@@ -1,9 +1,13 @@
 //! Zero-dependency LLM HTTP request builders and external CLI agent command runners.
 
 use std::env;
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli_detect::cli_search_dirs;
 use crate::config::{ApiProtocol, CliAgentConfig, CliAgentKind, ProviderConfig};
@@ -322,6 +326,144 @@ fn suppress_windows_console(cmd: &mut Command) {
 #[cfg(not(target_os = "windows"))]
 fn suppress_windows_console(_cmd: &mut Command) {}
 
+/// RAII guard for a private temporary file holding an HTTP request JSON body so it never appears
+/// on `curl`'s command line argv or hits Windows/Linux argv length limits.
+struct TempBodyFile {
+    path: PathBuf,
+}
+
+impl TempBodyFile {
+    fn create(contents: &str) -> Result<Self, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = env::temp_dir();
+        let path = dir.join(format!("wirefin-req-{pid}-{seq}-{nanos}.json"));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|e| format!("创建临时请求体文件失败：{e}"))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| format!("写入临时请求体文件失败：{e}"))?;
+        file.flush()
+            .map_err(|e| format!("刷新临时请求体文件失败：{e}"))?;
+        Ok(Self { path })
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn curl_data_binary_arg(&self) -> String {
+        format!("@{}", self.path.to_string_lossy())
+    }
+}
+
+impl Drop for TempBodyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn is_windows_batch_script(program: &str) -> bool {
+    let lower = program.trim().to_ascii_lowercase();
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+/// Builds a platform-aware subprocess invocation, returning an optional prompt string to pipe via
+/// `stdin` instead of passing multiline/large prompts on argv to Windows `.cmd`/`.bat` shims
+/// (which triggers Rust's CVE-2024-24576 `InvalidInput` error on `cmd.exe`).
+pub fn build_cli_command_for_platform(
+    agent: &CliAgentConfig,
+    prompt: &str,
+    is_windows: bool,
+) -> (CliInvocation, Option<String>) {
+    let use_stdin = is_windows
+        && is_windows_batch_script(&agent.executable)
+        && (prompt.contains(['\n', '\r']) || prompt.len() > 4096)
+        && matches!(
+            agent.kind,
+            CliAgentKind::Antigravity
+                | CliAgentKind::ClaudeCode
+                | CliAgentKind::Codex
+                | CliAgentKind::GeminiCli
+        );
+    if !use_stdin {
+        return (build_cli_command(agent, prompt), None);
+    }
+
+    let mut args = agent.extra_args.clone();
+    let explicit_model = agent
+        .selected_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+
+    match agent.kind {
+        CliAgentKind::Antigravity => {
+            if let Some(m) = explicit_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("--disable-slash-commands".to_string());
+            args.push("-p".to_string());
+        }
+        CliAgentKind::ClaudeCode => {
+            if let Some(m) = explicit_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-p".to_string());
+        }
+        CliAgentKind::Codex => {
+            args.push("exec".to_string());
+            if let Some(m) = explicit_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-".to_string());
+        }
+        CliAgentKind::GeminiCli => {
+            if let Some(m) = explicit_model {
+                args.push("-m".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-p".to_string());
+            args.push(String::new());
+        }
+        CliAgentKind::Custom => {
+            args.push(prompt.to_string());
+            return (
+                CliInvocation {
+                    program: agent.executable.clone(),
+                    args,
+                },
+                None,
+            );
+        }
+    }
+
+    (
+        CliInvocation {
+            program: agent.executable.clone(),
+            args,
+        },
+        Some(prompt.to_string()),
+    )
+}
+
 pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, String> {
     if !agent.enabled {
         return Err(format!("CLI Agent「{}」已禁用", agent.display_name));
@@ -332,16 +474,30 @@ pub fn run_cli_agent(agent: &CliAgentConfig, prompt: &str) -> Result<String, Str
             agent.display_name
         ));
     }
-    let inv = build_cli_command(agent, prompt);
+    let (inv, stdin_prompt) =
+        build_cli_command_for_platform(agent, prompt, cfg!(target_os = "windows"));
     let mut cmd = Command::new(&inv.program);
     suppress_windows_console(&mut cmd);
-    cmd.args(&inv.args);
+    cmd.args(&inv.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin_prompt.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     if let Ok(joined_path) = env::join_paths(cli_search_dirs()) {
         cmd.env("PATH", joined_path);
     }
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("启动 `{}` 失败：{e}", inv.program))?;
+    if let Some(prompt_text) = stdin_prompt
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(prompt_text.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("等待 `{}` 退出失败：{e}", inv.program))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -374,12 +530,16 @@ where
             agent.display_name
         ));
     }
-    let inv = build_cli_command(agent, prompt);
+    let (inv, stdin_prompt) =
+        build_cli_command_for_platform(agent, prompt, cfg!(target_os = "windows"));
     let mut cmd = Command::new(&inv.program);
     suppress_windows_console(&mut cmd);
     cmd.args(&inv.args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if stdin_prompt.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     if let Ok(joined_path) = env::join_paths(cli_search_dirs()) {
         cmd.env("PATH", joined_path);
     }
@@ -387,6 +547,13 @@ where
         .spawn()
         .map_err(|e| format!("启动 `{}` 失败：{e}", inv.program))?;
 
+    if let Some(prompt_text) = stdin_prompt
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(prompt_text.as_bytes());
+    }
+
+    let stdout_opt = child.stdout.take();
     let stderr_handle = child.stderr.take().map(|mut err_pipe| {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -395,47 +562,72 @@ where
         })
     });
 
+    let child_arc = Arc::new(Mutex::new(child));
+    let done = Arc::new(AtomicBool::new(false));
     let mut splitter = ThinkTagSplitter::new();
-    let mut emitted_any = false;
-    if let Some(mut stdout) = child.stdout.take() {
-        let mut read_buf = [0u8; 1024];
-        let mut utf8_pending: Vec<u8> = Vec::new();
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                splitter.finish(&mut |c| on_chunk(c));
-                return Ok(());
+    let mut read_err: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        let child_watch = Arc::clone(&child_arc);
+        let done_watch = Arc::clone(&done);
+        let watcher = scope.spawn(move || {
+            while !done_watch.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut c) = child_watch.lock() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            match stdout.read(&mut read_buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    utf8_pending.extend_from_slice(&read_buf[..n]);
-                    let text = drain_valid_utf8(&mut utf8_pending);
-                    if !text.is_empty() {
-                        emitted_any = true;
-                        splitter.push(&text, &mut on_chunk);
+        });
+
+        if let Some(mut stdout) = stdout_opt {
+            let mut read_buf = [0u8; 1024];
+            let mut utf8_pending: Vec<u8> = Vec::new();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut c) = child_arc.lock() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+                match stdout.read(&mut read_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        utf8_pending.extend_from_slice(&read_buf[..n]);
+                        let text = drain_valid_utf8(&mut utf8_pending);
+                        if !text.is_empty() {
+                            splitter.push(&text, &mut on_chunk);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if let Ok(mut c) = child_arc.lock() {
+                            let _ = c.kill();
+                        }
+                        read_err = Some(format!("读取 `{}` 输出失败：{e}", inv.program));
+                        break;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("读取 `{}` 输出失败：{e}", inv.program));
+            }
+            if !cancel.load(Ordering::Relaxed) && !utf8_pending.is_empty() {
+                let tail = String::from_utf8_lossy(&utf8_pending).into_owned();
+                if !tail.is_empty() {
+                    splitter.push(&tail, &mut on_chunk);
                 }
             }
         }
-        if !utf8_pending.is_empty() {
-            let tail = String::from_utf8_lossy(&utf8_pending).into_owned();
-            if !tail.is_empty() {
-                emitted_any = true;
-                splitter.push(&tail, &mut on_chunk);
-            }
-        }
-    }
+
+        done.store(true, Ordering::Release);
+        let _ = watcher.join();
+    });
+
     splitter.finish(&mut on_chunk);
 
-    let status = child
+    let status = child_arc
+        .lock()
+        .map_err(|_| format!("锁定 `{}` 进程句柄失败", inv.program))?
         .wait()
         .map_err(|e| format!("等待 `{}` 退出失败：{e}", inv.program))?;
     let stderr_text = stderr_handle
@@ -445,7 +637,10 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    if !status.success() && !emitted_any {
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    if !status.success() {
         let detail = stderr_text.trim();
         return Err(if detail.is_empty() {
             format!("`{}` 退出码异常：{:?}", inv.program, status.code())
@@ -457,28 +652,31 @@ where
 }
 
 fn drain_valid_utf8(buf: &mut Vec<u8>) -> String {
-    match std::str::from_utf8(buf) {
-        Ok(s) => {
-            let out = s.to_string();
-            buf.clear();
-            out
-        }
-        Err(err) => {
-            let valid_up_to = err.valid_up_to();
-            if valid_up_to > 0 {
-                let out = std::str::from_utf8(&buf[..valid_up_to])
-                    .unwrap_or("")
-                    .to_string();
-                buf.drain(..valid_up_to);
-                out
-            } else if let Some(invalid_len) = err.error_len() {
-                buf.drain(..invalid_len);
-                "\u{FFFD}".to_string()
-            } else {
-                String::new()
+    let mut out = String::new();
+    while !buf.is_empty() {
+        match std::str::from_utf8(buf) {
+            Ok(s) => {
+                out.push_str(s);
+                buf.clear();
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(s) = std::str::from_utf8(&buf[..valid_up_to]) {
+                        out.push_str(s);
+                    }
+                    buf.drain(..valid_up_to);
+                } else if let Some(invalid_len) = err.error_len() {
+                    buf.drain(..invalid_len);
+                    out.push('\u{FFFD}');
+                } else {
+                    break;
+                }
             }
         }
     }
+    out
 }
 
 /// Streams a prepared HTTP LLM request via `curl -N` (SSE), emitting real-time thinking & content
@@ -499,6 +697,9 @@ where
             "缺少 API 密钥（环境变量 {env_var} 未设置），请在设置中填写 API 密钥"
         ));
     }
+
+    let body_file = TempBodyFile::create(&req.body_json)?;
+    let data_arg = body_file.curl_data_binary_arg();
 
     let mut curl_cfg = String::new();
     for (k, v) in &req.headers {
@@ -529,7 +730,7 @@ where
             "-K",
             "-",
             "--data-binary",
-            &req.body_json,
+            &data_arg,
             &req.url,
         ])
         .stdin(Stdio::piped())
@@ -544,6 +745,7 @@ where
             .map_err(|e| format!("写入请求配置失败：{e}"))?;
     }
 
+    let stdout_opt = child.stdout.take();
     let stderr_handle = child.stderr.take().map(|mut err_pipe| {
         std::thread::spawn(move || {
             let mut s = String::new();
@@ -552,85 +754,155 @@ where
         })
     });
 
+    let child_arc = Arc::new(Mutex::new(child));
+    let done = Arc::new(AtomicBool::new(false));
+
     let mut splitter = ThinkTagSplitter::new();
     let mut http_status: Option<u16> = None;
     let mut saw_sse_data = false;
     let mut emitted_any = false;
     let mut sse_error: Option<String> = None;
     let mut non_sse_body = String::new();
+    let mut sse_data_lines: Vec<String> = Vec::new();
+    let mut read_err: Option<String> = None;
 
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                splitter.finish(&mut on_chunk);
-                return Ok(());
-            }
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let trimmed_end = line.trim_end_matches(['\r', '\n']);
-                    if let Some(code_str) = trimmed_end.strip_prefix(STATUS_SENTINEL) {
-                        if let Ok(code) = code_str.trim().parse::<u16>()
-                            && (100..=599).contains(&code)
-                        {
-                            http_status = Some(code);
-                        }
-                        continue;
-                    }
-                    if let Some(data_payload) = trimmed_end.strip_prefix("data:").map(str::trim) {
-                        saw_sse_data = true;
-                        if data_payload.is_empty() || data_payload == "[DONE]" {
-                            continue;
-                        }
-                        match parse_sse_data_line(protocol, data_payload, emitted_any) {
-                            Ok(chunks) => {
-                                for chunk in chunks {
-                                    emitted_any = true;
-                                    match chunk {
-                                        AiStreamChunk::Thinking(t) => {
-                                            if !t.is_empty() {
-                                                on_chunk(AiStreamChunk::Thinking(t));
-                                            }
-                                        }
-                                        AiStreamChunk::Content(c) => {
-                                            if !c.is_empty() {
-                                                splitter.push(&c, &mut on_chunk);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                sse_error = Some(err);
+    let dispatch_sse_event = |data_lines: &mut Vec<String>,
+                              emitted_any: &mut bool,
+                              sse_error: &mut Option<String>,
+                              splitter: &mut ThinkTagSplitter,
+                              on_chunk: &mut F| {
+        if data_lines.is_empty() {
+            return;
+        }
+        let payload = data_lines.join("\n");
+        data_lines.clear();
+        let trimmed = payload.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return;
+        }
+        match parse_sse_data_line(protocol, trimmed, *emitted_any) {
+            Ok(chunks) => {
+                for chunk in chunks {
+                    *emitted_any = true;
+                    match chunk {
+                        AiStreamChunk::Thinking(t) => {
+                            if !t.is_empty() {
+                                on_chunk(AiStreamChunk::Thinking(t));
                             }
                         }
-                    } else if !trimmed_end.is_empty()
-                        && !trimmed_end.starts_with("event:")
-                        && !trimmed_end.starts_with("id:")
-                        && !trimmed_end.starts_with("retry:")
-                        && !trimmed_end.starts_with(':')
-                    {
-                        non_sse_body.push_str(trimmed_end);
-                        non_sse_body.push('\n');
+                        AiStreamChunk::Content(c) => {
+                            if !c.is_empty() {
+                                splitter.push(&c, on_chunk);
+                            }
+                        }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("读取流式响应失败：{e}"));
+            }
+            Err(err) => {
+                *sse_error = Some(err);
+            }
+        }
+    };
+
+    std::thread::scope(|scope| {
+        let child_watch = Arc::clone(&child_arc);
+        let done_watch = Arc::clone(&done);
+        let watcher = scope.spawn(move || {
+            while !done_watch.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut c) = child_watch.lock() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+        if let Some(stdout) = stdout_opt {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    if let Ok(mut c) = child_arc.lock() {
+                        let _ = c.kill();
+                    }
+                    break;
+                }
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => {
+                        // Flush any trailing SSE event without a final blank line.
+                        dispatch_sse_event(
+                            &mut sse_data_lines,
+                            &mut emitted_any,
+                            &mut sse_error,
+                            &mut splitter,
+                            &mut on_chunk,
+                        );
+                        break;
+                    }
+                    Ok(_) => {
+                        let trimmed_end = line.trim_end_matches(['\r', '\n']);
+                        if let Some(code_str) = trimmed_end.strip_prefix(STATUS_SENTINEL) {
+                            dispatch_sse_event(
+                                &mut sse_data_lines,
+                                &mut emitted_any,
+                                &mut sse_error,
+                                &mut splitter,
+                                &mut on_chunk,
+                            );
+                            if let Ok(code) = code_str.trim().parse::<u16>()
+                                && (100..=599).contains(&code)
+                            {
+                                http_status = Some(code);
+                            }
+                            continue;
+                        }
+                        if trimmed_end.is_empty() {
+                            dispatch_sse_event(
+                                &mut sse_data_lines,
+                                &mut emitted_any,
+                                &mut sse_error,
+                                &mut splitter,
+                                &mut on_chunk,
+                            );
+                            continue;
+                        }
+                        if let Some(rest) = trimmed_end.strip_prefix("data:") {
+                            saw_sse_data = true;
+                            let data_part = rest.strip_prefix(' ').unwrap_or(rest);
+                            sse_data_lines.push(data_part.to_string());
+                        } else if !trimmed_end.starts_with("event:")
+                            && !trimmed_end.starts_with("id:")
+                            && !trimmed_end.starts_with("retry:")
+                            && !trimmed_end.starts_with(':')
+                        {
+                            non_sse_body.push_str(trimmed_end);
+                            non_sse_body.push('\n');
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        if let Ok(mut c) = child_arc.lock() {
+                            let _ = c.kill();
+                        }
+                        read_err = Some(format!("读取流式响应失败：{e}"));
+                        break;
+                    }
                 }
             }
         }
-    }
+
+        done.store(true, Ordering::Release);
+        let _ = watcher.join();
+    });
+
     splitter.finish(&mut on_chunk);
 
-    let status = child
+    let status = child_arc
+        .lock()
+        .map_err(|_| "锁定 curl 进程句柄失败".to_string())?
         .wait()
         .map_err(|e| format!("等待 curl 响应失败：{e}"))?;
     let stderr_text = stderr_handle
@@ -640,13 +912,22 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    if let Some(ref err) = sse_error
-        && !emitted_any
-    {
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    if let Some(ref err) = sse_error {
         return Err(err.clone());
     }
-    if !status.success() && !emitted_any {
+    if !status.success() {
         return Err(format!("HTTP 请求失败：{}", stderr_text.trim()));
+    }
+    if let Some(code) = http_status
+        && code >= 400
+    {
+        if !saw_sse_data && !non_sse_body.trim().is_empty() {
+            parse_http_response_parts_with_status(protocol, http_status, &non_sse_body)?;
+        }
+        return Err(format_http_error(protocol, code, sse_error.as_deref()));
     }
 
     // Fallback: gateway returned an error JSON or ignored `stream: true` and returned a full JSON.
@@ -664,13 +945,6 @@ where
             fb_split.finish(&mut on_chunk);
         }
         return Ok(());
-    }
-
-    if let Some(code) = http_status
-        && code >= 400
-        && !emitted_any
-    {
-        return Err(format_http_error(protocol, code, sse_error.as_deref()));
     }
 
     if !emitted_any {
@@ -975,6 +1249,9 @@ pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<
             "缺少 API 密钥（环境变量 {env_var} 未设置），请在设置中填写 API 密钥"
         ));
     }
+    let body_file = TempBodyFile::create(&req.body_json)?;
+    let data_arg = body_file.curl_data_binary_arg();
+
     let mut curl_cfg = String::new();
     for (k, v) in &req.headers {
         curl_cfg.push_str(&format!(
@@ -1002,7 +1279,7 @@ pub fn run_http_request(protocol: ApiProtocol, req: &HttpChatRequest) -> Result<
             "-K",
             "-",
             "--data-binary",
-            &req.body_json,
+            &data_arg,
             &req.url,
         ])
         .stdin(Stdio::piped())
@@ -1787,5 +2064,69 @@ mod tests {
             gem_req.body_json,
             r#"{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"First question\n\nFollow-up detail"}]},{"role":"model","parts":[{"text":"Tool call"}]},{"role":"user","parts":[{"text":"Tool result"}]}]}"#
         );
+    }
+
+    #[test]
+    fn temp_body_file_writes_private_file_and_cleans_up_on_drop() {
+        let payload = r#"{"hello":"wirefin","secret":"not-on-argv"}"#;
+        let path = {
+            let guard = TempBodyFile::create(payload).expect("create temp body file");
+            let p = guard.path().to_path_buf();
+            assert_eq!(guard.curl_data_binary_arg(), format!("@{}", p.display()));
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), payload);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn windows_cmd_multiline_prompt_uses_stdin() {
+        let claude = CliAgentConfig {
+            id: "claude".to_string(),
+            kind: CliAgentKind::ClaudeCode,
+            display_name: "Claude Code".to_string(),
+            executable: r"C:\Users\alice\AppData\Roaming\npm\claude.cmd".to_string(),
+            extra_args: Vec::new(),
+            selected_model: None,
+            enabled: true,
+        };
+        let (inv, stdin_prompt) = build_cli_command_for_platform(&claude, "line1\nline2", true);
+        assert_eq!(inv.args, vec!["-p"]);
+        assert_eq!(stdin_prompt.as_deref(), Some("line1\nline2"));
+
+        let (inv_unix, stdin_unix) = build_cli_command_for_platform(&claude, "line1\nline2", false);
+        assert_eq!(inv_unix.args, vec!["-p", "line1\nline2"]);
+        assert!(stdin_unix.is_none());
+
+        let codex = CliAgentConfig {
+            id: "codex".to_string(),
+            kind: CliAgentKind::Codex,
+            display_name: "Codex".to_string(),
+            executable: r"C:\npm\codex.cmd".to_string(),
+            extra_args: Vec::new(),
+            selected_model: None,
+            enabled: true,
+        };
+        let (cinv, cstdin) = build_cli_command_for_platform(&codex, "line1\nline2", true);
+        assert_eq!(cinv.args, vec!["exec", "-"]);
+        assert_eq!(cstdin.as_deref(), Some("line1\nline2"));
+    }
+
+    #[test]
+    fn drain_valid_utf8_drains_all_complete_sequences_and_replaces_bad_bytes() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice("你好".as_bytes());
+        buf.push(0xFF); // invalid byte
+        buf.extend_from_slice("世界".as_bytes());
+        buf.push(0xE4); // incomplete 3-byte UTF-8 prefix
+        let out = drain_valid_utf8(&mut buf);
+        assert_eq!(out, "你好\u{FFFD}世界");
+        assert_eq!(buf, vec![0xE4]);
     }
 }

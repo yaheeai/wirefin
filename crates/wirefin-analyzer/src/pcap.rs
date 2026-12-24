@@ -6,6 +6,7 @@ use wirefin_core::{CoreError, LinkType, PacketId, ProcessInfo, RawPacket};
 
 const PCAPNG_BLOCK_SHB: u32 = 0x0A0D_0D0A;
 const PCAPNG_BLOCK_IDB: u32 = 0x0000_0001;
+const PCAPNG_BLOCK_SPB: u32 = 0x0000_0003;
 const PCAPNG_BLOCK_EPB: u32 = 0x0000_0006;
 /// Standard PCAPNG Decryption Secrets Block (DSB).
 const PCAPNG_BLOCK_DSB: u32 = 0x0000_000A;
@@ -142,7 +143,7 @@ fn read_pcap(bytes: &[u8], le: bool, nanos: bool) -> Result<Vec<RawPacket>, Core
 fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
     let mut pos = 0usize;
     let mut le = true;
-    let mut interfaces: Vec<(LinkType, u64)> = Vec::new(); // (link_type, ts_scale_ns)
+    let mut interfaces: Vec<(LinkType, u64, u64, i64)> = Vec::new(); // (link_type, ts_num_ns, ts_den, ts_offset_s)
     let mut pending_proc: Option<ProcessInfo> = None;
     let mut out = Vec::new();
     let mut tls_keylog_secrets = Vec::new();
@@ -184,8 +185,8 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
             PCAPNG_BLOCK_IDB => {
                 if body.len() >= 8 {
                     let link_code = read_u16(body, 0, le)? as u32;
-                    let ts_scale_ns = parse_idb_ts_scale(&body[8..], le);
-                    interfaces.push((LinkType::from_dlt(link_code), ts_scale_ns));
+                    let (ts_num, ts_den, ts_offset_s) = parse_idb_ts_meta(&body[8..], le);
+                    interfaces.push((LinkType::from_dlt(link_code), ts_num, ts_den, ts_offset_s));
                 }
             }
             PCAPNG_BLOCK_WIREFIN_PROC => {
@@ -204,6 +205,28 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                     }
                 }
             }
+            PCAPNG_BLOCK_SPB => {
+                if body.len() < 4 {
+                    return Err(CoreError::InvalidPacket("truncated pcapng SPB".to_string()));
+                }
+                let orig_len = read_u32(body, 0, le)?;
+                let cap_len = (orig_len as usize).min(body.len() - 4);
+                let (link_type, _, _, _) =
+                    interfaces
+                        .first()
+                        .copied()
+                        .unwrap_or((LinkType::Ethernet, 1_000, 1, 0));
+                out.push(RawPacket {
+                    id: PacketId(next_id),
+                    timestamp_ns: 0,
+                    link_type,
+                    wire_len: orig_len,
+                    data: Arc::from(&body[4..4 + cap_len]),
+                    process: pending_proc.take(),
+                    iface: None,
+                });
+                next_id += 1;
+            }
             PCAPNG_BLOCK_EPB => {
                 if body.len() < 20 {
                     return Err(CoreError::InvalidPacket("truncated pcapng EPB".to_string()));
@@ -219,12 +242,21 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                         actual: body.len(),
                     });
                 }
-                let (link_type, ts_scale_ns) = interfaces
+                let (link_type, ts_num, ts_den, ts_offset_s) = interfaces
                     .get(iface_id)
                     .copied()
-                    .unwrap_or((LinkType::Ethernet, 1_000));
+                    .unwrap_or((LinkType::Ethernet, 1_000, 1, 0));
                 let raw_ts = (ts_high << 32) | ts_low;
-                let timestamp_ns = raw_ts.saturating_mul(ts_scale_ns);
+                let scaled_ns = if ts_den == 1 {
+                    raw_ts.saturating_mul(ts_num)
+                } else {
+                    (((raw_ts as u128) * (ts_num as u128)) / (ts_den as u128)).min(u64::MAX as u128)
+                        as u64
+                };
+                let offset_ns = (ts_offset_s as i128).saturating_mul(1_000_000_000);
+                let timestamp_ns = (scaled_ns as i128)
+                    .saturating_add(offset_ns)
+                    .clamp(0, u64::MAX as i128) as u64;
 
                 out.push(RawPacket {
                     id: PacketId(next_id),
@@ -249,7 +281,12 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
     })
 }
 
-fn parse_idb_ts_scale(opts: &[u8], le: bool) -> u64 {
+/// Parses IDB timestamp options: `(num_ns, den, offset_seconds)` so that
+/// `timestamp_ns = raw_ts * num_ns / den + offset_seconds * 1e9`.
+fn parse_idb_ts_meta(opts: &[u8], le: bool) -> (u64, u64, i64) {
+    let mut num_ns = 1_000u64; // default: microseconds (10^-6 s)
+    let mut den = 1u64;
+    let mut offset_s = 0i64;
     let mut pos = 0usize;
     while pos + 4 <= opts.len() {
         let Ok(code) = read_u16(opts, pos, le) else {
@@ -264,16 +301,34 @@ fn parse_idb_ts_scale(opts: &[u8], le: bool) -> u64 {
         }
         if code == 9 && len == 1 && pos < opts.len() {
             let val = opts[pos];
-            // Only power-of-10 resolution supported here (default microsecond = 6).
-            if val & 0x80 == 0 && val <= 9 {
-                let exp = 9u32.saturating_sub(val as u32);
-                return 10u64.pow(exp);
+            if val & 0x80 == 0 {
+                // Decimal power: 10^-val seconds
+                if val <= 9 {
+                    num_ns = 10u64.pow(9u32 - val as u32);
+                    den = 1;
+                } else {
+                    num_ns = 1;
+                    den = 10u64.saturating_pow((val as u32).saturating_sub(9));
+                }
+            } else {
+                // Binary power: 2^-(val & 0x7f) seconds
+                let shift = (val & 0x7f) as u32;
+                num_ns = 1_000_000_000u64;
+                den = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
             }
+        } else if code == 14 && len == 8 && pos + 8 <= opts.len() {
+            // Option 14: if_tsoffset (signed 64-bit seconds)
+            let b = &opts[pos..pos + 8];
+            offset_s = if le {
+                i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            } else {
+                i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+            };
         }
         let padded = (len as usize + 3) & !3;
         pos = pos.saturating_add(padded);
     }
-    1_000 // default: microseconds
+    (num_ns, den, offset_s)
 }
 
 fn parse_wirefin_proc_block(body: &[u8]) -> Option<ProcessInfo> {
@@ -302,6 +357,13 @@ fn parse_wirefin_proc_block(body: &[u8]) -> Option<ProcessInfo> {
 /// Wirefin `ProcessInfo` custom blocks so Wireshark remains compatible and Wirefin
 /// preserves process attribution on reload.
 pub fn write_pcapng(packets: &[RawPacket]) -> Vec<u8> {
+    write_pcapng_with_dsb(packets, None)
+}
+
+/// Writes packets into standard `.pcapng` (nanosecond resolution), emitting one IDB per distinct
+/// `LinkType` and optionally embedding a Decryption Secrets Block (`TLSK`) immediately after
+/// the IDB(s) and before the EPB blocks so single-pass readers (`tshark -r`) decrypt all frames.
+pub fn write_pcapng_with_dsb(packets: &[RawPacket], tls_keylog: Option<&str>) -> Vec<u8> {
     let mut buf = Vec::new();
 
     // 1. SHB
@@ -312,25 +374,50 @@ pub fn write_pcapng(packets: &[RawPacket]) -> Vec<u8> {
     shb_body.extend_from_slice(&(-1i64).to_le_bytes()); // Unspecified section length
     push_block(&mut buf, PCAPNG_BLOCK_SHB, &shb_body);
 
-    // 2. IDB (single interface with nanosecond resolution option 9 = 9)
-    let link = packets
-        .first()
-        .map(|p| p.link_type)
-        .unwrap_or(LinkType::Ethernet);
-    let mut idb_body = Vec::new();
-    idb_body.extend_from_slice(&(link.to_dlt() as u16).to_le_bytes());
-    idb_body.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    idb_body.extend_from_slice(&65535u32.to_le_bytes()); // snaplen
-    // option if_tsresol (9): length 1, value 9 (10^-9 s), padded to 4 bytes
-    idb_body.extend_from_slice(&9u16.to_le_bytes());
-    idb_body.extend_from_slice(&1u16.to_le_bytes());
-    idb_body.extend_from_slice(&[9u8, 0, 0, 0]);
-    // option endofopt (0)
-    idb_body.extend_from_slice(&[0, 0, 0, 0]);
-    push_block(&mut buf, PCAPNG_BLOCK_IDB, &idb_body);
-
-    // 3. Packets (+ optional ProcessInfo custom block)
+    // 2. IDBs (one per distinct LinkType in order; default Ethernet if empty)
+    let mut link_types: Vec<LinkType> = Vec::new();
     for pkt in packets {
+        if !link_types.contains(&pkt.link_type) {
+            link_types.push(pkt.link_type);
+        }
+    }
+    if link_types.is_empty() {
+        link_types.push(LinkType::Ethernet);
+    }
+    for link in &link_types {
+        let mut idb_body = Vec::new();
+        idb_body.extend_from_slice(&(link.to_dlt() as u16).to_le_bytes());
+        idb_body.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        idb_body.extend_from_slice(&65535u32.to_le_bytes()); // snaplen
+        // option if_tsresol (9): length 1, value 9 (10^-9 s), padded to 4 bytes
+        idb_body.extend_from_slice(&9u16.to_le_bytes());
+        idb_body.extend_from_slice(&1u16.to_le_bytes());
+        idb_body.extend_from_slice(&[9u8, 0, 0, 0]);
+        // option endofopt (0)
+        idb_body.extend_from_slice(&[0, 0, 0, 0]);
+        push_block(&mut buf, PCAPNG_BLOCK_IDB, &idb_body);
+    }
+
+    // 3. Optional DSB placed BEFORE EPB blocks for single-pass readers (e.g. tshark -r).
+    if let Some(keylog) = tls_keylog
+        && !keylog.trim().is_empty()
+    {
+        let raw = keylog.as_bytes();
+        let mut body = Vec::with_capacity(8 + raw.len() + 4);
+        body.extend_from_slice(&DSB_SECRETS_TYPE_TLS_KEYLOG.to_le_bytes());
+        body.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        body.extend_from_slice(raw);
+        let pad = (4 - (raw.len() % 4)) % 4;
+        body.resize(body.len() + pad, 0);
+        push_block(&mut buf, PCAPNG_BLOCK_DSB, &body);
+    }
+
+    // 4. Packets (+ optional ProcessInfo custom block)
+    for pkt in packets {
+        let iface_id = link_types
+            .iter()
+            .position(|lt| *lt == pkt.link_type)
+            .unwrap_or(0) as u32;
         if let Some(ref proc) = pkt.process {
             let name_bytes = proc.name.as_bytes();
             let name_len = name_bytes.len().min(u16::MAX as usize);
@@ -344,7 +431,7 @@ pub fn write_pcapng(packets: &[RawPacket]) -> Vec<u8> {
         }
 
         let mut epb_body = Vec::with_capacity(20 + pkt.data.len() + 4);
-        epb_body.extend_from_slice(&0u32.to_le_bytes()); // interface ID 0
+        epb_body.extend_from_slice(&iface_id.to_le_bytes());
         epb_body.extend_from_slice(&((pkt.timestamp_ns >> 32) as u32).to_le_bytes());
         epb_body.extend_from_slice(&(pkt.timestamp_ns as u32).to_le_bytes());
         epb_body.extend_from_slice(&(pkt.data.len() as u32).to_le_bytes());
@@ -355,25 +442,6 @@ pub fn write_pcapng(packets: &[RawPacket]) -> Vec<u8> {
     }
 
     buf
-}
-
-/// Writes packets into standard `.pcapng` (nanosecond resolution), optionally embedding a
-/// standard Decryption Secrets Block (`TLSK`) for TLS/TLCP keylog material.
-pub fn write_pcapng_with_dsb(packets: &[RawPacket], tls_keylog: Option<&str>) -> Vec<u8> {
-    let mut out = write_pcapng(packets);
-    if let Some(keylog) = tls_keylog
-        && !keylog.trim().is_empty()
-    {
-        let raw = keylog.as_bytes();
-        let mut body = Vec::with_capacity(8 + raw.len() + 4);
-        body.extend_from_slice(&DSB_SECRETS_TYPE_TLS_KEYLOG.to_le_bytes());
-        body.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        body.extend_from_slice(raw);
-        let pad = (4 - (raw.len() % 4)) % 4;
-        body.resize(body.len() + pad, 0);
-        push_block(&mut out, PCAPNG_BLOCK_DSB, &body);
-    }
-    out
 }
 
 fn push_block(out: &mut Vec<u8>, block_type: u32, body: &[u8]) {

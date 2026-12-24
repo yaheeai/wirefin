@@ -10,23 +10,49 @@ use crate::config::{
 };
 use crate::json::{JsonVal, parse_json};
 
-/// Returns the default user config path (`$XDG_CONFIG_HOME/wirefin/ai_settings.json`
-/// or `$HOME/.config/wirefin/ai_settings.json`).
+/// Returns the default user config path:
+/// - `$XDG_CONFIG_HOME/wirefin/ai_settings.json` when `XDG_CONFIG_HOME` is set
+/// - Windows: `%APPDATA%\wirefin\ai_settings.json` or `%USERPROFILE%\.config\wirefin\ai_settings.json`
+/// - Unix: `$HOME/.config/wirefin/ai_settings.json`
 pub fn default_settings_path() -> Option<PathBuf> {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("wirefin").join("ai_settings.json"));
+    default_settings_path_from(
+        env::var("XDG_CONFIG_HOME").ok().as_deref(),
+        env::var("HOME").ok().as_deref(),
+        env::var("APPDATA").ok().as_deref(),
+        env::var("USERPROFILE").ok().as_deref(),
+        cfg!(target_os = "windows"),
+    )
+}
+
+fn default_settings_path_from(
+    xdg: Option<&str>,
+    home: Option<&str>,
+    appdata: Option<&str>,
+    userprofile: Option<&str>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if let Some(x) = xdg.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(x).join("wirefin").join("ai_settings.json"));
     }
-    env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".config")
-                .join("wirefin")
-                .join("ai_settings.json")
-        })
+    if is_windows {
+        if let Some(ad) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(ad).join("wirefin").join("ai_settings.json"));
+        }
+        if let Some(up) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(
+                PathBuf::from(up)
+                    .join(".config")
+                    .join("wirefin")
+                    .join("ai_settings.json"),
+            );
+        }
+    }
+    home.map(str::trim).filter(|s| !s.is_empty()).map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("wirefin")
+            .join("ai_settings.json")
+    })
 }
 
 /// Loads `AiSettings` from the given JSON file path.
@@ -489,5 +515,55 @@ fn get_str_vec(obj: &[(String, JsonVal)], key: &str) -> Vec<String> {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_windows_and_unix_settings_paths() {
+        let win_appdata = default_settings_path_from(
+            None,
+            None,
+            Some(r"C:\Users\alice\AppData\Roaming"),
+            Some(r"C:\Users\alice"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            win_appdata,
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming")
+                .join("wirefin")
+                .join("ai_settings.json")
+        );
+
+        let win_profile =
+            default_settings_path_from(None, None, None, Some(r"C:\Users\alice"), true).unwrap();
+        assert_eq!(
+            win_profile,
+            PathBuf::from(r"C:\Users\alice")
+                .join(".config")
+                .join("wirefin")
+                .join("ai_settings.json")
+        );
+
+        let xdg = default_settings_path_from(
+            Some("/tmp/xdg"),
+            Some("/home/alice"),
+            Some(r"C:\AppData"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(xdg, PathBuf::from("/tmp/xdg/wirefin/ai_settings.json"));
+
+        let unix =
+            default_settings_path_from(None, Some("/home/alice"), None, None, false).unwrap();
+        assert_eq!(
+            unix,
+            PathBuf::from("/home/alice/.config/wirefin/ai_settings.json")
+        );
     }
 }

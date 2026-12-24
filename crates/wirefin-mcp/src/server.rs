@@ -248,7 +248,7 @@ impl McpServer {
         Ok(())
     }
 
-    /// Processes a single JSON-RPC 2.0 request line. Returns `None` for notifications.
+    /// Processes a single JSON-RPC 2.0 request line (or batch array). Returns `None` for notifications.
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
         let req = match parse_json(line) {
             Ok(v) => v,
@@ -260,6 +260,44 @@ impl McpServer {
                 ));
             }
         };
+        match req {
+            JsonValue::Array(items) => {
+                if items.is_empty() {
+                    return Some(json_rpc_error(
+                        "null",
+                        -32600,
+                        "invalid request: empty batch",
+                    ));
+                }
+                let mut replies = Vec::new();
+                for item in items {
+                    if let Some(reply) = self.handle_json_value(&item) {
+                        replies.push(reply);
+                    }
+                }
+                if replies.is_empty() {
+                    None
+                } else {
+                    Some(format!("[{}]", replies.join(",")))
+                }
+            }
+            JsonValue::Object(_) => self.handle_json_value(&req),
+            _ => Some(json_rpc_error(
+                "null",
+                -32600,
+                "invalid request: expected JSON object",
+            )),
+        }
+    }
+
+    fn handle_json_value(&mut self, req: &JsonValue) -> Option<String> {
+        if req.as_object().is_none() {
+            return Some(json_rpc_error(
+                "null",
+                -32600,
+                "invalid request: expected JSON object",
+            ));
+        }
         let id = req.get("id").map(JsonValue::to_json);
         let method = req.get("method").and_then(JsonValue::as_str).unwrap_or("");
         let params = req.get("params");
@@ -270,6 +308,9 @@ impl McpServer {
         match method {
             "initialize" => Some(format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"wirefin-mcp\",\"version\":\"0.1.0\"}}}}}}"
+            )),
+            "ping" => Some(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{}}}}"
             )),
             "tools/list" => Some(format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{id_str},\"result\":{{\"tools\":{}}}}}",
@@ -589,7 +630,13 @@ impl McpServer {
             .and_then(|a| a.get("hide_pure_ack"))
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        let max_packets = parse_bounded_limit(args, "max_packets", DEFAULT_TIMELINE_PACKETS, 1000);
+        let max_packets = parse_bounded_limit_with_alias(
+            args,
+            "max_packets",
+            "limit",
+            DEFAULT_TIMELINE_PACKETS,
+            1000,
+        );
 
         let mut out = build_flow_digest(flow, &self.redactor);
 
@@ -744,6 +791,9 @@ impl McpServer {
             .and_then(JsonValue::as_str)
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
+        let flow_id_filter = args
+            .and_then(|a| a.get("flow_id"))
+            .and_then(JsonValue::as_u64);
         let only_errors = args
             .and_then(|a| a.get("only_errors"))
             .and_then(JsonValue::as_bool)
@@ -753,6 +803,11 @@ impl McpServer {
         let mut matches = Vec::new();
 
         'outer: for flow in &self.flows {
+            if let Some(target_fid) = flow_id_filter
+                && flow.id.0 != target_fid
+            {
+                continue;
+            }
             if let Some(ref proto) = protocol_filter
                 && !flow_matches_protocol(flow, proto)
             {
@@ -1180,8 +1235,13 @@ impl McpServer {
             .and_then(JsonValue::as_str)
             .unwrap_or("text")
             .to_ascii_lowercase();
-        let max_chars =
-            parse_bounded_limit(args, "max_chars", DEFAULT_STREAM_CHARS, MAX_STREAM_CHARS);
+        let max_chars = parse_bounded_limit_with_alias(
+            args,
+            "max_chars",
+            "max_bytes",
+            DEFAULT_STREAM_CHARS,
+            MAX_STREAM_CHARS,
+        );
 
         let result = match format.as_str() {
             "json" => {
@@ -1866,7 +1926,7 @@ impl McpServer {
         args: Option<&JsonValue>,
     ) -> Result<(&FlowChain, &DecodedPacket), String> {
         let pkt_id = args
-            .and_then(|a| a.get("packet_id"))
+            .and_then(|a| a.get("packet_id").or_else(|| a.get("frame")))
             .and_then(JsonValue::as_u64)
             .ok_or_else(|| "missing required integer argument: packet_id".to_string())?;
         for flow in &self.flows {
@@ -2003,6 +2063,19 @@ fn tx_severity_label(s: TxSeverity) -> &'static str {
 
 fn parse_bounded_limit(args: Option<&JsonValue>, key: &str, default: usize, max: usize) -> usize {
     args.and_then(|a| a.get(key))
+        .and_then(JsonValue::as_u64)
+        .map(|n| (n as usize).clamp(1, max))
+        .unwrap_or(default)
+}
+
+fn parse_bounded_limit_with_alias(
+    args: Option<&JsonValue>,
+    key: &str,
+    alias: &str,
+    default: usize,
+    max: usize,
+) -> usize {
+    args.and_then(|a| a.get(key).or_else(|| a.get(alias)))
         .and_then(JsonValue::as_u64)
         .map(|n| (n as usize).clamp(1, max))
         .unwrap_or(default)
@@ -2340,11 +2413,12 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "search_payloads",
-            "description": "Search across all flows' decoded L7 transactions, headers, SQL/Redis/Protobuf/JSON payloads, and packet summaries",
+            "description": "Search across all flows' (or a specific flow's) decoded L7 transactions, headers, SQL/Redis/Protobuf/JSON payloads, and packet summaries",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
+                    "flow_id": { "type": "integer" },
                     "protocol": { "type": "string" },
                     "only_errors": { "type": "boolean" },
                     "limit": { "type": "integer" }
@@ -2481,4 +2555,88 @@ fn tools_list_json(include_live_capture: bool) -> String {
         ]);
     }
     Value::Array(tools).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_ping_batch_and_invalid_json_rpc_frames() {
+        let mut server = McpServer::new();
+
+        let ping = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#)
+            .expect("ping returns response");
+        assert!(ping.contains(r#""id":7"#));
+        assert!(ping.contains(r#""result":{}"#));
+
+        let non_obj = server.handle_line("42").expect("non-object returns -32600");
+        assert!(non_obj.contains("-32600"));
+
+        let empty_batch = server
+            .handle_line("[]")
+            .expect("empty batch returns -32600");
+        assert!(empty_batch.contains("-32600"));
+
+        let batch = server
+            .handle_line(r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"ping"}]"#)
+            .expect("batch returns array");
+        assert!(batch.starts_with('[') && batch.ends_with(']'));
+        assert!(batch.contains(r#""id":1"#));
+        assert!(batch.contains(r#""id":2"#));
+    }
+
+    #[test]
+    fn accepts_tool_parameter_aliases_and_search_flow_id() {
+        let mut server = McpServer::new();
+        let packets = wirefin_analyzer::build_demo_packets();
+        server.load_packets("demo", &packets);
+        assert!(!server.flows.is_empty());
+
+        let first_flow_id = server.flows[0].id.0;
+        let first_pkt_id = server.flows[0].stages[0].packets[0].frame_no;
+
+        // `frame` alias for `packet_id`
+        let layers = server
+            .call_tool_direct(
+                "get_packet_layers",
+                &format!(r#"{{"frame":{first_pkt_id}}}"#),
+            )
+            .expect("frame alias should work");
+        assert!(layers.contains(&format!("Packet #{first_pkt_id}")));
+
+        // `limit` alias for `max_packets`
+        let timeline = server
+            .call_tool_direct(
+                "get_flow_timeline",
+                &format!(r#"{{"flow_id":{first_flow_id},"limit":1}}"#),
+            )
+            .expect("limit alias should work");
+        assert!(timeline.contains(&format!("Flow #{first_flow_id}")));
+
+        // `max_bytes` alias for `max_chars`
+        let stream = server
+            .call_tool_direct(
+                "follow_stream",
+                &format!(r#"{{"flow_id":{first_flow_id},"max_bytes":256}}"#),
+            )
+            .expect("max_bytes alias should work");
+        assert!(stream.contains(&format!("Flow #{first_flow_id}")));
+
+        // `flow_id` filter in `search_payloads`
+        let search_out = server
+            .call_tool_direct(
+                "search_payloads",
+                &format!(r#"{{"query":"a","flow_id":{first_flow_id},"limit":5}}"#),
+            )
+            .expect("search_payloads flow_id filter should work");
+        let parsed: Value = serde_json::from_str(&search_out).unwrap();
+        for item in parsed.as_array().unwrap() {
+            assert_eq!(
+                item.get("flow_id").and_then(Value::as_u64),
+                Some(first_flow_id)
+            );
+        }
+    }
 }

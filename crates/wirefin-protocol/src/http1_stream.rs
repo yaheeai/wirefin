@@ -42,9 +42,19 @@ pub fn parse_http1_messages(
     is_request_stream: bool,
     default_scheme: &str,
 ) -> Vec<HttpMessage> {
+    parse_http1_messages_with_methods(stream, is_request_stream, default_scheme, &[])
+}
+
+fn parse_http1_messages_with_methods(
+    stream: &ReassembledStream,
+    is_request_stream: bool,
+    default_scheme: &str,
+    request_methods: &[Option<&str>],
+) -> Vec<HttpMessage> {
     let data = &stream.bytes;
     let mut messages = Vec::new();
     let mut cursor = 0usize;
+    let mut req_method_idx = 0usize;
 
     while cursor < data.len() {
         // Skip optional stray CRLF padding between pipelined messages.
@@ -142,31 +152,43 @@ pub fn parse_http1_messages(
 
         let body_start = cursor + body_offset;
         let remaining = &data[body_start..];
+        let is_interim_response = !is_request_stream
+            && status.is_some_and(|code| (100..200).contains(&code) && code != 101);
         let is_bodiless_response = !is_request_stream
             && status.is_some_and(|code| (100..200).contains(&code) || matches!(code, 204 | 304));
+        let paired_req_is_head = !is_request_stream
+            && !is_interim_response
+            && request_methods
+                .get(req_method_idx)
+                .and_then(|m| *m)
+                .is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
         let is_head_request = is_request_stream
             && method
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
 
-        let (raw_body, body_consumed, was_chunked) = if is_bodiless_response || is_head_request {
-            (Vec::new(), 0usize, false)
-        } else if is_chunked {
-            let (decoded, consumed) = decode_chunked_body(remaining);
-            (decoded, consumed, true)
-        } else if let Some(len) = content_length {
-            let actual = len.min(remaining.len());
-            (remaining[..actual].to_vec(), actual, false)
-        } else if !is_request_stream {
-            // Response without Content-Length or chunked: read until next HTTP/1.x message or EOF.
-            let next_msg = find_next_http1_boundary(remaining).unwrap_or(remaining.len());
-            (remaining[..next_msg].to_vec(), next_msg, false)
-        } else {
-            (Vec::new(), 0usize, false)
-        };
+        let (raw_body, body_consumed, was_chunked) =
+            if is_bodiless_response || is_head_request || paired_req_is_head {
+                (Vec::new(), 0usize, false)
+            } else if is_chunked {
+                let (decoded, consumed) = decode_chunked_body(remaining);
+                (decoded, consumed, true)
+            } else if let Some(len) = content_length {
+                let actual = len.min(remaining.len());
+                (remaining[..actual].to_vec(), actual, false)
+            } else if !is_request_stream {
+                // Response without Content-Length or chunked: read until next HTTP/1.x message or EOF.
+                let next_msg = find_next_http1_boundary(remaining).unwrap_or(remaining.len());
+                (remaining[..next_msg].to_vec(), next_msg, false)
+            } else {
+                (Vec::new(), 0usize, false)
+            };
 
         let msg_end = body_start + body_consumed;
         cursor = msg_end;
+        if !is_request_stream && !is_interim_response {
+            req_method_idx += 1;
+        }
 
         let raw_body_len = raw_body.len();
         let (decoded_body_bytes, decompression_error) =
@@ -211,8 +233,15 @@ pub fn dissect_http1_streams(
     inbound: &ReassembledStream,
     default_scheme: &str,
 ) -> Vec<HttpTransaction> {
-    let mut reqs = parse_http1_messages(outbound, true, default_scheme).into_iter();
-    let mut resps = parse_http1_messages(inbound, false, default_scheme).into_iter();
+    let req_msgs = parse_http1_messages(outbound, true, default_scheme);
+    let req_methods: Vec<Option<&str>> = req_msgs.iter().map(|r| r.method.as_deref()).collect();
+    let resp_msgs = parse_http1_messages_with_methods(inbound, false, default_scheme, &req_methods);
+
+    let mut reqs = req_msgs.into_iter();
+    let mut resps = resp_msgs.into_iter().filter(|r| {
+        !r.status
+            .is_some_and(|code| (100..200).contains(&code) && code != 101)
+    });
 
     let mut transactions = Vec::new();
     let mut index = 0usize;
@@ -485,5 +514,65 @@ mod tests {
         let r = txns[0].response.as_ref().unwrap();
         assert_eq!(r.version, HttpVersion::Http10);
         assert_eq!(r.decoded_body_bytes, b"plain body");
+    }
+
+    #[test]
+    fn pairs_100_continue_and_head_requests_without_desync() {
+        let reqs = make_stream(
+            Direction::Outbound,
+            b"POST /up HTTP/1.1\r\nHost: ex\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhiGET /next HTTP/1.1\r\nHost: ex\r\n\r\n",
+            100,
+        );
+        let resps = make_stream(
+            Direction::Inbound,
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext",
+            200,
+        );
+        let txns = dissect_http1_streams(&reqs, &resps, "http");
+        assert_eq!(txns.len(), 2);
+        assert_eq!(txns[0].response.as_ref().unwrap().status, Some(200));
+        assert_eq!(txns[0].response.as_ref().unwrap().decoded_body_bytes, b"ok");
+        assert_eq!(
+            txns[1].request.as_ref().unwrap().path.as_deref(),
+            Some("/next")
+        );
+        assert_eq!(
+            txns[1].response.as_ref().unwrap().decoded_body_bytes,
+            b"next"
+        );
+
+        // HEAD followed by GET
+        let reqs2 = make_stream(
+            Direction::Outbound,
+            b"HEAD /a HTTP/1.1\r\nHost: ex\r\n\r\nGET /b HTTP/1.1\r\nHost: ex\r\n\r\n",
+            100,
+        );
+        let resps2 = make_stream(
+            Direction::Inbound,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody",
+            200,
+        );
+        let txns2 = dissect_http1_streams(&reqs2, &resps2, "http");
+        assert_eq!(txns2.len(), 2);
+        assert_eq!(
+            txns2[0].request.as_ref().unwrap().method.as_deref(),
+            Some("HEAD")
+        );
+        assert!(
+            txns2[0]
+                .response
+                .as_ref()
+                .unwrap()
+                .decoded_body_bytes
+                .is_empty()
+        );
+        assert_eq!(
+            txns2[1].request.as_ref().unwrap().path.as_deref(),
+            Some("/b")
+        );
+        assert_eq!(
+            txns2[1].response.as_ref().unwrap().decoded_body_bytes,
+            b"body"
+        );
     }
 }

@@ -563,11 +563,6 @@ fn parse_command_response(
                     idx,
                 );
             }
-            if row_frame.payload.first() == Some(&0x00) && row_frame.payload.len() >= 7 {
-                // CLIENT_DEPRECATE_EOF OK terminator
-                idx += 1;
-                break;
-            }
             total_rows += 1;
             if rows.len() < MAX_RESULTSET_ROWS {
                 let vals = parse_text_result_row(&row_frame.payload, columns.len());
@@ -625,7 +620,13 @@ fn parse_command_response(
 }
 
 fn is_eof_packet(payload: &[u8]) -> bool {
-    payload.first() == Some(&0xfe) && payload.len() < 9
+    if payload.first() != Some(&0xfe) {
+        return false;
+    }
+    // Classic EOF packet is 5 bytes (or < 9 bytes).
+    // With CLIENT_DEPRECATE_EOF + CLIENT_SESSION_TRACK, an OK-with-0xFE packet can be >= 9 bytes:
+    // [0xFE][affected_rows lenenc][last_insert_id lenenc][status_flags u16][warnings u16][info/session_track].
+    payload.len() < 9 || (payload.len() >= 7 && matches!(payload.get(3), Some(0x00..=0x3f)))
 }
 
 fn parse_mysql_frames(data: &[u8]) -> Vec<MysqlFrame> {
@@ -1010,5 +1011,27 @@ mod tests {
         assert_eq!(txs[3].status_text, "ERR 1062");
         assert_eq!(txs[3].severity, TxSeverity::Error);
         assert!(txs[3].error_detail.as_deref().unwrap().contains("23000"));
+    }
+
+    #[test]
+    fn resultset_does_not_truncate_on_leading_empty_string_row() {
+        let mut out = Vec::new();
+        out.extend_from_slice(&frame(0, b"\x03SELECT a, b FROM t"));
+
+        let mut inc = Vec::new();
+        inc.extend_from_slice(&frame(1, &[2])); // 2 columns
+        inc.extend_from_slice(&build_col_def(2, "a"));
+        inc.extend_from_slice(&build_col_def(3, "b"));
+        inc.extend_from_slice(&frame(4, &[0xfe, 0, 0, 2, 0])); // EOF
+        // Row starting with empty string "" (0x00) and total length >= 7 bytes
+        let mut row1 = vec![0x00];
+        row1.push(7);
+        row1.extend_from_slice(b"payload");
+        inc.extend_from_slice(&frame(5, &row1));
+        inc.extend_from_slice(&frame(6, &[0xfe, 0, 0, 2, 0])); // EOF
+
+        let txs = dissect_mysql_streams(&make_stream(&out, 100), &make_stream(&inc, 200));
+        assert_eq!(txs.len(), 1);
+        assert_eq!(txs[0].status_text, "1 rows");
     }
 }

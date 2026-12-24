@@ -221,7 +221,7 @@ fn list_pid_sockets(pid: c_int) -> Vec<(u8, u16, u16)> {
                 SIZEOF_SOCKET_FDINFO as c_int,
             )
         };
-        if (n as usize) < SIZEOF_SOCKET_FDINFO {
+        if n <= 0 || (n as usize) < SIZEOF_SOCKET_FDINFO {
             continue;
         }
         let kind = read_i32_ne(&sock_buf, OFF_SOI_KIND);
@@ -311,10 +311,20 @@ fn extract_ports(frame: &[u8], link_type: LinkType) -> Option<(u8, u16, u16)> {
             if frame.len() < 14 {
                 return None;
             }
-            let eth_type = u16::from_be_bytes([frame[12], frame[13]]);
+            let mut offset = 14usize;
+            let mut eth_type = u16::from_be_bytes([frame[12], frame[13]]);
+            let mut vlan_depth = 0;
+            while matches!(eth_type, 0x8100 | 0x88A8) && vlan_depth < 4 {
+                if frame.len() < offset + 4 {
+                    return None;
+                }
+                eth_type = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
+                offset += 4;
+                vlan_depth += 1;
+            }
             match eth_type {
-                0x0800 => (14, false),
-                0x86dd => (14, true),
+                0x0800 => (offset, false),
+                0x86dd => (offset, true),
                 _ => return None,
             }
         }
@@ -322,10 +332,68 @@ fn extract_ports(frame: &[u8], link_type: LinkType) -> Option<(u8, u16, u16)> {
             if frame.len() < 4 {
                 return None;
             }
-            let af = u32::from_ne_bytes([frame[0], frame[1], frame[2], frame[3]]);
-            match af {
+            let af_le = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let af_be = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            if af_le == 2 || af_be == 2 {
+                (4, false)
+            } else if matches!(af_le, 10 | 23 | 24 | 28 | 30)
+                || matches!(af_be, 10 | 23 | 24 | 28 | 30)
+            {
+                (4, true)
+            } else {
+                return None;
+            }
+        }
+        LinkType::Loop => {
+            if frame.len() < 4 {
+                return None;
+            }
+            let af_be = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            match af_be {
                 2 => (4, false),
                 24 | 28 | 30 => (4, true),
+                _ => return None,
+            }
+        }
+        LinkType::LinuxSll => {
+            if frame.len() < 16 {
+                return None;
+            }
+            let mut offset = 16usize;
+            let mut eth_type = u16::from_be_bytes([frame[14], frame[15]]);
+            let mut vlan_depth = 0;
+            while matches!(eth_type, 0x8100 | 0x88A8) && vlan_depth < 4 {
+                if frame.len() < offset + 4 {
+                    return None;
+                }
+                eth_type = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
+                offset += 4;
+                vlan_depth += 1;
+            }
+            match eth_type {
+                0x0800 => (offset, false),
+                0x86dd => (offset, true),
+                _ => return None,
+            }
+        }
+        LinkType::LinuxSll2 => {
+            if frame.len() < 20 {
+                return None;
+            }
+            let mut offset = 20usize;
+            let mut eth_type = u16::from_be_bytes([frame[0], frame[1]]);
+            let mut vlan_depth = 0;
+            while matches!(eth_type, 0x8100 | 0x88A8) && vlan_depth < 4 {
+                if frame.len() < offset + 4 {
+                    return None;
+                }
+                eth_type = u16::from_be_bytes([frame[offset + 2], frame[offset + 3]]);
+                offset += 4;
+                vlan_depth += 1;
+            }
+            match eth_type {
+                0x0800 => (offset, false),
+                0x86dd => (offset, true),
                 _ => return None,
             }
         }

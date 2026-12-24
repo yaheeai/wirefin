@@ -198,7 +198,7 @@ fn is_flexible_version(api_key: i16, api_version: i16) -> bool {
         15 => api_version >= 5, // DescribeGroups
         16 => api_version >= 3, // ListGroups
         17 => false,            // SaslHandshake never uses flexible header v2
-        18 => false,            // ApiVersions response always uses header v0
+        18 => api_version >= 3, // ApiVersions v3+ uses flexible request header v2 (response always uses v0)
         19 => api_version >= 5, // CreateTopics
         20 => api_version >= 4, // DeleteTopics
         22 => api_version >= 2, // InitProducerId
@@ -1649,5 +1649,12 @@ mod tests {
         );
         assert_eq!(txs[1].operation, "SaslHandshake");
         assert_eq!(txs[1].target, "SCRAM-SHA-256");
+    }
+
+    #[test]
+    fn api_versions_v3_request_uses_flexible_header() {
+        assert!(!is_flexible_version(18, 2));
+        assert!(is_flexible_version(18, 3));
+        assert!(is_flexible_version(18, 4));
     }
 }

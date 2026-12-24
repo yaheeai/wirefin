@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -17,6 +17,7 @@ pub const DEFAULT_HTTP_PORT: u16 = 17890;
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -188,11 +189,35 @@ fn accept_loop(
     running: Arc<AtomicBool>,
     request_count: Arc<AtomicU64>,
 ) {
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let auth_token = auth_token.map(Arc::<str>::from);
+
     while !stop_flag.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _peer)) => {
+            Ok((mut stream, _peer)) => {
                 request_count.fetch_add(1, Ordering::Relaxed);
-                let _ = handle_connection(stream, &server, auth_token.as_deref());
+                let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CONNECTIONS {
+                    active_workers.fetch_sub(1, Ordering::AcqRel);
+                    let _ = write_json_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &json!({ "error": "too many concurrent HTTP MCP connections" }).to_string(),
+                        None,
+                        None,
+                    );
+                    continue;
+                }
+                let server_c = Arc::clone(&server);
+                let token_c = auth_token.clone();
+                let workers_c = Arc::clone(&active_workers);
+                let _ = thread::Builder::new()
+                    .name("wirefin-mcp-http-worker".to_string())
+                    .spawn(move || {
+                        let _ = handle_connection(stream, &server_c, token_c.as_deref());
+                        workers_c.fetch_sub(1, Ordering::AcqRel);
+                    });
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -346,7 +371,7 @@ fn read_chunked_body(reader: &mut impl BufRead) -> Result<Vec<u8>, ParseError> {
 
 fn is_valid_loopback_host_header(host: &str) -> bool {
     let trimmed = host.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('@') {
         return false;
     }
     let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
@@ -361,31 +386,39 @@ fn is_valid_loopback_host_header(host: &str) -> bool {
                 return false;
             }
         }
-        format!("[{inside}]")
+        inside
+    } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip.is_loopback();
     } else if let Some((h, port_str)) = trimmed.rsplit_once(':') {
         if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
             return false;
         }
-        h.to_string()
+        h
     } else {
-        trimmed.to_string()
+        trimmed
     };
 
-    host_only.eq_ignore_ascii_case("127.0.0.1")
-        || host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "[::1]"
+    if host_only.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_only.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn is_valid_loopback_origin(origin: &str) -> bool {
-    let lower = origin.trim().to_ascii_lowercase();
-    for prefix in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
-        if let Some(rest) = lower.strip_prefix(prefix)
-            && (rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
-        {
-            return true;
-        }
+    let trimmed = origin.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    // Strictly forbid userinfo (`@`), paths, queries, fragments, or trailing garbage.
+    if rest.is_empty() || rest.contains(['@', '/', '?', '#']) {
+        return false;
     }
-    false
+    is_valid_loopback_host_header(rest)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -765,4 +798,41 @@ fn write_empty_response(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_header_accepts_any_loopback_ip_and_rejects_external() {
+        assert!(is_valid_loopback_host_header("127.0.0.1"));
+        assert!(is_valid_loopback_host_header("127.0.0.1:17890"));
+        assert!(is_valid_loopback_host_header("127.0.0.2:17890"));
+        assert!(is_valid_loopback_host_header("127.0.0.2"));
+        assert!(is_valid_loopback_host_header("localhost:17890"));
+        assert!(is_valid_loopback_host_header("[::1]:17890"));
+        assert!(is_valid_loopback_host_header("[::1]"));
+        assert!(is_valid_loopback_host_header("::1"));
+
+        assert!(!is_valid_loopback_host_header("evil.com"));
+        assert!(!is_valid_loopback_host_header("127.0.0.1:80@evil.com"));
+        assert!(!is_valid_loopback_host_header("localhost:notaport"));
+        assert!(!is_valid_loopback_host_header("192.168.1.1:17890"));
+    }
+
+    #[test]
+    fn origin_header_strictly_blocks_userinfo_and_suffix_bypasses() {
+        assert!(is_valid_loopback_origin("http://127.0.0.1:17890"));
+        assert!(is_valid_loopback_origin("https://127.0.0.1"));
+        assert!(is_valid_loopback_origin("http://127.0.0.2:8080"));
+        assert!(is_valid_loopback_origin("http://localhost:3000"));
+        assert!(is_valid_loopback_origin("http://[::1]:17890"));
+
+        assert!(!is_valid_loopback_origin("http://127.0.0.1:80@evil.com"));
+        assert!(!is_valid_loopback_origin("http://localhost:evil.com"));
+        assert!(!is_valid_loopback_origin("http://127.0.0.1/evil"));
+        assert!(!is_valid_loopback_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_valid_loopback_origin("https://evil.com"));
+    }
 }

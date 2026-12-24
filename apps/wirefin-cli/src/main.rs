@@ -385,7 +385,9 @@ fn run_inspect(
     }
 
     if protocol.is_none() && !errors_only && sort == "time" {
-        print!("{}", format_flow_report(&server.flows));
+        let limited = &server.flows[..server.flows.len().min(limit)];
+        let report = format_flow_report(limited);
+        print!("{}", server.redactor.redact_text(&report));
         return Ok(());
     }
 
@@ -565,7 +567,9 @@ fn run_search(
     if as_json {
         println!("{out}");
     } else if let Ok(val) = serde_json::from_str::<Value>(&out)
-        && let Some(matches) = val.get("matches").and_then(Value::as_array)
+        && let Some(matches) = val
+            .as_array()
+            .or_else(|| val.get("matches").and_then(Value::as_array))
     {
         if matches.is_empty() {
             println!("No payload matches for '{query}'.");
@@ -756,6 +760,8 @@ fn parse_loopback_addr(raw: &str) -> Result<(String, u16), Box<dyn std::error::E
             None => return Err("invalid port suffix after ]".into()),
         };
         (h.to_string(), p)
+    } else if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        (trimmed.to_string(), DEFAULT_HTTP_PORT)
     } else if let Some((h, ps)) = trimmed.rsplit_once(':') {
         (h.to_string(), ps.parse::<u16>()?)
     } else if let Ok(p) = trimmed.parse::<u16>() {
@@ -957,4 +963,26 @@ fn run_mcp_action(action: McpAction) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loopback_addr_accepts_bare_ipv6() {
+        assert_eq!(
+            parse_loopback_addr("::1").unwrap(),
+            ("::1".to_string(), DEFAULT_HTTP_PORT)
+        );
+        assert_eq!(
+            parse_loopback_addr("[::1]:18000").unwrap(),
+            ("::1".to_string(), 18000)
+        );
+        assert_eq!(
+            parse_loopback_addr("127.0.0.1:9000").unwrap(),
+            ("127.0.0.1".to_string(), 9000)
+        );
+        assert!(parse_loopback_addr("0.0.0.0:17890").is_err());
+    }
 }

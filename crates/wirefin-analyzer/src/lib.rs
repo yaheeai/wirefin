@@ -168,6 +168,65 @@ mod tests {
     }
 
     #[test]
+    fn pcapng_mixed_link_types_and_dsb_before_epb() {
+        let p_eth = eth_ipv4_tcp(
+            1,
+            1_700_000_000_000_000_000,
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            50000,
+            443,
+            1,
+            TcpFlags::SYN,
+            b"",
+        );
+        let mut p_raw = p_eth.clone();
+        p_raw.id = PacketId(2);
+        p_raw.link_type = LinkType::RawIp;
+        p_raw.data = Arc::from(&p_eth.data[14..]);
+        p_raw.wire_len = p_raw.data.len() as u32;
+
+        let encoded = write_pcapng_with_dsb(&[p_eth, p_raw], Some("CLIENT_RANDOM aa bb\n"));
+
+        // Verify block ordering: SHB -> IDB -> IDB -> DSB -> EPB -> EPB
+        let mut pos = 0usize;
+        let mut block_types = Vec::new();
+        while pos + 12 <= encoded.len() {
+            let btype = u32::from_le_bytes([
+                encoded[pos],
+                encoded[pos + 1],
+                encoded[pos + 2],
+                encoded[pos + 3],
+            ]);
+            let blen = u32::from_le_bytes([
+                encoded[pos + 4],
+                encoded[pos + 5],
+                encoded[pos + 6],
+                encoded[pos + 7],
+            ]) as usize;
+            block_types.push(btype);
+            pos += blen;
+        }
+        assert_eq!(
+            block_types,
+            vec![
+                0x0A0D_0D0A, // SHB
+                0x0000_0001, // IDB (Ethernet)
+                0x0000_0001, // IDB (RawIp)
+                0x0000_000A, // DSB (before EPBs!)
+                0x0000_0006, // EPB 1
+                0x0000_0006, // EPB 2
+            ]
+        );
+
+        let cap = read_capture_with_secrets(&encoded).expect("round-trip mixed link types");
+        assert_eq!(cap.packets.len(), 2);
+        assert_eq!(cap.packets[0].link_type, LinkType::Ethernet);
+        assert_eq!(cap.packets[1].link_type, LinkType::RawIp);
+        assert_eq!(cap.tls_keylog_secrets.len(), 1);
+    }
+
+    #[test]
     fn detects_http_keep_alive_pair_and_reset_during_second_request() {
         let c = [10, 0, 0, 2];
         let s = [10, 0, 0, 10];
