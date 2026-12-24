@@ -80,7 +80,15 @@ Download the latest archive for your platform from **[GitHub Releases](https://g
   > ```
   > For live capture without `sudo` on macOS, install BPF permissions (`ChmodBPF` or `wirefin` in-app setup guide).
 - **Windows (`x86_64`)**: Run `Wirefin-v*-windows-x86_64-setup.exe` for one-click installation (Start Menu, desktop shortcut, automatic `PATH` for `wirefin` CLI, and `.pcap`/`.pcapng` file association), or extract the portable `wirefin-v*-x86_64-pc-windows-msvc.zip`.
+  > **Windows Live Capture Requirement (Npcap)**
+  > Offline `.pcap` / `.pcapng` inspection requires **no driver**. For live packet capture, install **[Npcap](https://npcap.com/#download)** once (skip if Wireshark or Nmap is already installed). Wirefin loads native `<System32>\Npcap\wpcap.dll` directly—default installation works out of the box without WinPcap API-compatible mode; leave *"Restrict Npcap driver's access to Administrators only"* unchecked if you want non-admin live capture.
 - **Linux (`amd64` & `arm64`)**: Install `wirefin-v*-linux-<arch>.deb` (`sudo apt install ./wirefin-*.deb`) on Debian/Ubuntu/Kylin/UOS, or extract the portable `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz`.
+  > **Linux Non-Root Live Capture (`setcap`)**
+  > Offline `.pcap` / `.pcapng` inspection works out of the box. For live capture without `sudo`, ensure `libpcap` is installed (handled automatically by the `.deb` package) and grant `CAP_NET_RAW` + `CAP_NET_ADMIN` once:
+  > ```bash
+  > sudo setcap cap_net_raw,cap_net_admin=eip /usr/bin/wirefin-desktop /usr/bin/wirefin
+  > ```
+  > *(Replace the paths with your extracted binary locations when using the portable `.tar.gz`.)*
 
 ### Option 2: Build from Source
 

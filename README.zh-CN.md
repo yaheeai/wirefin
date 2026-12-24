@@ -80,7 +80,15 @@
   > ```
   > 若需在 macOS 上免 `sudo` 实时抓包，按应用内引导配置 `ChmodBPF` 持久化权限即可。
 - **Windows（`x86_64`）**：运行 `Wirefin-v*-windows-x86_64-setup.exe` 一键安装（含开始菜单/桌面图标、自动将 `wirefin` CLI 写入 `PATH` 及 `.pcap`/`.pcapng` 关联），或解压绿色便携版 `wirefin-v*-x86_64-pc-windows-msvc.zip`。
+  > **Windows 实时抓包说明（Npcap 驱动）**
+  > 离线打开和分析 `.pcap` / `.pcapng` **无需安装任何驱动**。如需实时抓包，请单独安装一次 **[Npcap](https://npcap.com/#download)**（若电脑已装过 Wireshark 或 Nmap 则直接可用，无需重装）。Wirefin 会直接加载原生 `<System32>\Npcap\wpcap.dll`，默认一路下一步即可生效，无需勾选 WinPcap 兼容模式；若希望普通用户免管理员权限抓包，请确保**未勾选** *“Restrict Npcap driver's access to Administrators only”*。
 - **Linux（`amd64` 与 `arm64`）**：Debian / Ubuntu / 银河麒麟 / 统信 UOS 可直接安装 `wirefin-v*-linux-<arch>.deb`（`sudo apt install ./wirefin-*.deb`），其他发行版可使用便携版 `wirefin-v*-<arch>-unknown-linux-gnu.tar.gz`。
+  > **Linux 普通用户免 `sudo` 实时抓包（`setcap`）**
+  > 离线分析 `.pcap` / `.pcapng` 开箱即用。如需免 `sudo` 实时抓包，请确认系统已安装 `libpcap`（`.deb` 安装包会自动处理依赖），并一次性授予抓包能力：
+  > ```bash
+  > sudo setcap cap_net_raw,cap_net_admin=eip /usr/bin/wirefin-desktop /usr/bin/wirefin
+  > ```
+  > *（若使用便携 `.tar.gz`，将上述路径替换为解压后的实际二进制路径即可。）*
 
 ### 方式二：从源码构建
 
@@ -162,7 +170,7 @@ wirefin expert fixtures/demo.pcapng [--severity error] [--json]
 # 追踪单条会话重组流（json / text / hex）
 wirefin follow fixtures/demo.pcapng 2 --format json
 
-# 列出可用网卡 & macOS 原生实时抓包（需 BPF 权限 / ChmodBPF）
+# 列出可用网卡 & 实时抓包（macOS BPF / Windows Npcap / Linux libpcap）
 wirefin interfaces
 wirefin capture --iface en0 --duration 10 --out live.pcapng
 ```
