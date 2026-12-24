@@ -219,6 +219,8 @@
   "用 3-5 条要点简明总结这次网络交互的完整过程和结果。": "Summarize this network interaction in 3-5 concise bullet points.",
   "已脱敏": "Redacted",
   "未脱敏": "Unredacted",
+  "取证中…": "Inspecting…",
+  "执行中…": "Running…",
   "↳ 读取会话摘要": "↳ Load flow digest",
   "快速开始": "Quick Start",
   "已复制 AI 回复": "Copied AI response",

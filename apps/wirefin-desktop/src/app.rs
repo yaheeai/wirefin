@@ -143,6 +143,17 @@ enum AiChatRole {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct AiToolStep {
+    round: usize,
+    name: String,
+    args_preview: String,
+    #[serde(default)]
+    result_summary: Option<String>,
+    #[serde(default)]
+    is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct AiChatMessage {
     role: AiChatRole,
     meta: String,
@@ -150,6 +161,10 @@ struct AiChatMessage {
     thinking: String,
     #[serde(default)]
     thinking_ms: Option<u64>,
+    #[serde(default)]
+    tool_steps: Vec<AiToolStep>,
+    #[serde(default)]
+    created_at: Option<u64>,
     text: String,
 }
 
@@ -159,6 +174,7 @@ struct AiStreamState {
     content: String,
     thinking_started_at: Option<Instant>,
     thinking_ms: Option<u64>,
+    tool_steps: Vec<AiToolStep>,
     done: bool,
     error: Option<String>,
     dirty: bool,
@@ -862,7 +878,10 @@ pub(crate) struct WirefinApp {
     ai_stream: Arc<Mutex<AiStreamState>>,
     ai_stream_msg_idx: Option<usize>,
     ai_cancel: Arc<AtomicBool>,
-    ai_collapsed_thinking: BTreeSet<usize>,
+    /// Explicit per-message expand/collapse overrides for thinking & tool execution sections.
+    /// Absent entries auto-expand while actively streaming and auto-collapse once the reply finishes.
+    ai_thinking_override: HashMap<usize, bool>,
+    ai_tools_override: HashMap<usize, bool>,
     ai_chat_scroll: ScrollHandle,
     ai_in_flight: bool,
     ai_prov_name_input: Entity<InputState>,
@@ -1338,7 +1357,8 @@ impl WirefinApp {
             ai_stream: Arc::new(Mutex::new(AiStreamState::default())),
             ai_stream_msg_idx: None,
             ai_cancel: Arc::new(AtomicBool::new(false)),
-            ai_collapsed_thinking: BTreeSet::new(),
+            ai_thinking_override: HashMap::new(),
+            ai_tools_override: HashMap::new(),
             ai_chat_scroll: ScrollHandle::new(),
             ai_in_flight: false,
             ai_prov_name_input,
@@ -2050,25 +2070,30 @@ impl WirefinApp {
                 st.thinking.clone(),
                 st.content.clone(),
                 st.thinking_ms,
+                st.tool_steps.clone(),
                 st.done,
                 st.error.clone(),
             )
         };
 
-        let (thinking, content, thinking_ms, done, error) = snapshot;
-        if let Some(idx) = self.ai_stream_msg_idx
+        let (thinking, content, thinking_ms, tool_steps, done, error) = snapshot;
+        let finished_idx = self.ai_stream_msg_idx;
+        if let Some(idx) = finished_idx
             && let Some(msg) = self.ai_messages.get_mut(idx)
         {
             if done
                 && let Some(ref err) = error
                 && content.trim().is_empty()
                 && thinking.trim().is_empty()
+                && tool_steps.is_empty()
             {
                 msg.role = AiChatRole::Error;
                 msg.text = err.clone();
+                msg.created_at = Some(now_unix_secs());
             } else {
                 msg.thinking = thinking;
                 msg.thinking_ms = thinking_ms;
+                msg.tool_steps = tool_steps;
                 msg.text = if done
                     && let Some(ref err) = error
                     && !err.trim().is_empty()
@@ -2081,10 +2106,18 @@ impl WirefinApp {
                 } else {
                     content
                 };
+                if done {
+                    msg.created_at = Some(now_unix_secs());
+                }
             }
         }
         self.ai_chat_scroll.scroll_to_bottom();
         if done {
+            if let Some(idx) = finished_idx {
+                // Auto-collapse both thinking and tool execution sections once the reply finishes.
+                self.ai_thinking_override.remove(&idx);
+                self.ai_tools_override.remove(&idx);
+            }
             self.ai_in_flight = false;
             self.ai_stream_msg_idx = None;
             self.sync_active_ai_session();
@@ -2160,7 +2193,8 @@ impl WirefinApp {
         }
         self.sync_active_ai_session();
         self.ai_messages.clear();
-        self.ai_collapsed_thinking.clear();
+        self.ai_thinking_override.clear();
+        self.ai_tools_override.clear();
         self.active_ai_session_id = None;
         self.ai_active_target = self.ai_settings.resolve_default_target();
         self.ai_history_open = false;
@@ -2182,7 +2216,8 @@ impl WirefinApp {
             .cloned()
         {
             self.ai_messages = session.messages;
-            self.ai_collapsed_thinking.clear();
+            self.ai_thinking_override.clear();
+            self.ai_tools_override.clear();
             self.active_ai_session_id = Some(session.id);
         }
         self.ai_history_open = false;
@@ -2199,7 +2234,8 @@ impl WirefinApp {
             }
             self.active_ai_session_id = None;
             self.ai_messages.clear();
-            self.ai_collapsed_thinking.clear();
+            self.ai_thinking_override.clear();
+            self.ai_tools_override.clear();
         }
         save_ai_sessions(&self.ai_sessions);
         cx.notify();
@@ -2856,6 +2892,8 @@ impl WirefinApp {
                 meta: crate::i18n::tr("提示").to_string(),
                 thinking: String::new(),
                 thinking_ms: None,
+                tool_steps: Vec::new(),
+                created_at: Some(now_unix_secs()),
                 text: crate::i18n::tr("请先输入排障问题，或直接点击上方快捷提问胶囊。").to_string(),
             });
             cx.notify();
@@ -2897,6 +2935,8 @@ impl WirefinApp {
             },
             thinking: String::new(),
             thinking_ms: None,
+            tool_steps: Vec::new(),
+            created_at: Some(now_unix_secs()),
             text: q.clone(),
         });
         self.sync_active_ai_session();
@@ -2919,6 +2959,8 @@ impl WirefinApp {
                     meta,
                     thinking: String::new(),
                     thinking_ms: None,
+                    tool_steps: Vec::new(),
+                    created_at: None,
                     text: String::new(),
                 });
                 this.ai_stream_msg_idx = Some(this.ai_messages.len().saturating_sub(1));
@@ -2941,6 +2983,8 @@ impl WirefinApp {
                         meta: crate::i18n::tr("CLI 未就绪").to_string(),
                         thinking: String::new(),
                         thinking_ms: None,
+                        tool_steps: Vec::new(),
+                        created_at: Some(now_unix_secs()),
                         text: crate::i18n::tr(
                             "未检测到已启用的本机 AI CLI，请在设置中扫描或启用。",
                         )
@@ -3029,6 +3073,8 @@ impl WirefinApp {
                         meta: crate::i18n::tr("模型未配置").to_string(),
                         thinking: String::new(),
                         thinking_ms: None,
+                        tool_steps: Vec::new(),
+                        created_at: Some(now_unix_secs()),
                         text: crate::i18n::tr(
                             "当前所选服务商不可用，请点击「去配置」测试连通服务商或切换模型。",
                         )
@@ -3160,36 +3206,40 @@ impl WirefinApp {
                             )
                         };
                         for call in &calls {
-                            if let Ok(mut st) = stream.lock() {
-                                let started =
-                                    *st.thinking_started_at.get_or_insert_with(Instant::now);
-                                if !st.thinking.is_empty() && !st.thinking.ends_with('\n') {
-                                    st.thinking.push('\n');
-                                }
-                                st.thinking.push_str(&format!(
-                                    "[取证下钻 #{}] 调用 {}({})",
-                                    round + 1,
-                                    call.name,
-                                    clip_string_chars(&call.arguments_json, 140)
-                                ));
-                                st.thinking_ms = Some(started.elapsed().as_millis() as u64);
+                            let step_idx = if let Ok(mut st) = stream.lock() {
+                                let idx = st.tool_steps.len();
+                                st.tool_steps.push(AiToolStep {
+                                    round: round + 1,
+                                    name: call.name.clone(),
+                                    args_preview: clip_string_chars(&call.arguments_json, 120),
+                                    result_summary: None,
+                                    is_error: false,
+                                });
                                 st.dirty = true;
-                            }
+                                Some(idx)
+                            } else {
+                                None
+                            };
 
                             let tool_out =
                                 mcp_server.call_tool_direct(&call.name, &call.arguments_json);
                             match tool_out {
                                 Ok(text) => {
+                                    let char_count = text.chars().count();
                                     let clipped = clip_string_chars(&text, 7_500);
                                     results_block.push_str(&format!(
                                         "\n<wirefin_tool_result name=\"{}\">\n{}\n</wirefin_tool_result>\n",
                                         call.name, clipped
                                     ));
-                                    if let Ok(mut st) = stream.lock() {
-                                        st.thinking.push_str(&format!(
-                                            " → 获取 {} 字符\n",
-                                            text.chars().count()
-                                        ));
+                                    if let Ok(mut st) = stream.lock()
+                                        && let Some(idx) = step_idx
+                                        && let Some(step) = st.tool_steps.get_mut(idx)
+                                    {
+                                        step.result_summary = Some(if char_count >= 1000 {
+                                            format!("{:.1}K chars", char_count as f64 / 1000.0)
+                                        } else {
+                                            format!("{char_count} chars")
+                                        });
                                         st.dirty = true;
                                     }
                                 }
@@ -3198,8 +3248,12 @@ impl WirefinApp {
                                         "\n<wirefin_tool_result name=\"{}\" error=\"true\">{}</wirefin_tool_result>\n",
                                         call.name, err
                                     ));
-                                    if let Ok(mut st) = stream.lock() {
-                                        st.thinking.push_str(&format!(" → 失败: {err}\n"));
+                                    if let Ok(mut st) = stream.lock()
+                                        && let Some(idx) = step_idx
+                                        && let Some(step) = st.tool_steps.get_mut(idx)
+                                    {
+                                        step.result_summary = Some(clip_string_chars(&err, 80));
+                                        step.is_error = true;
                                         st.dirty = true;
                                     }
                                 }
@@ -3238,6 +3292,8 @@ impl WirefinApp {
                     meta: crate::i18n::tr("未配置可用模型或 CLI").to_string(),
                     thinking: String::new(),
                     thinking_ms: None,
+                    tool_steps: Vec::new(),
+                    created_at: Some(now_unix_secs()),
                     text: crate::i18n::tr(
                         "请先在设置中添加并「测试连接」API 服务商，或在「Agent CLI」中启用本机 CLI。",
                     )
@@ -12202,6 +12258,8 @@ impl WirefinApp {
                             meta: "Wirefin".to_string(),
                             thinking: String::new(),
                             thinking_ms: None,
+                            tool_steps: Vec::new(),
+                            created_at: Some(now_unix_secs()),
                             text: this.t("ai.hint.no_context").to_string(),
                         });
                         let handle = this.ai_prompt_input.read(cx).focus_handle(cx);
@@ -12334,175 +12392,146 @@ impl WirefinApp {
                         let is_this_streaming =
                             self.ai_in_flight && self.ai_stream_msg_idx == Some(mi);
                         let has_thinking = !msg.thinking.trim().is_empty();
+                        let has_tools = !msg.tool_steps.is_empty();
                         let has_content = !msg.text.trim().is_empty();
-                        let is_thinking_now = is_this_streaming && has_thinking && !has_content;
-                        let is_collapsed = self.ai_collapsed_thinking.contains(&mi);
+                        let has_running_tool =
+                            msg.tool_steps.iter().any(|s| s.result_summary.is_none());
+                        let is_thinking_now =
+                            is_this_streaming && has_thinking && !has_content && !has_running_tool;
+                        // Auto-expanded ONLY while actively thinking / running tools; auto-collapsed once answer streams or completes.
+                        let think_expanded = self
+                            .ai_thinking_override
+                            .get(&mi)
+                            .copied()
+                            .unwrap_or(is_thinking_now);
+                        let tools_expanded = self
+                            .ai_tools_override
+                            .get(&mi)
+                            .copied()
+                            .unwrap_or(is_this_streaming && (has_running_tool || !has_content));
                         let copy_plain = markdown_to_plain_text(&msg.text);
+                        let msg_ts = msg.created_at.or_else(|| {
+                            self.active_ai_session_id.and_then(|sid| {
+                                self.ai_sessions
+                                    .iter()
+                                    .find(|s| s.id == sid)
+                                    .map(|s| s.updated_at)
+                            })
+                        });
 
-                        let mut msg_col = v_flex().w_full().gap(tokens::SPACE_2).child(
+                        let mut msg_col = v_flex().w_full().gap(tokens::SPACE_1_5).child(
                             h_flex()
                                 .w_full()
-                                .justify_between()
                                 .items_center()
-                                .gap(tokens::SPACE_2)
+                                .gap(tokens::SPACE_1_5)
+                                .child(wf_icon_colored(
+                                    IconName::Sparkles,
+                                    tokens::ICON_XS,
+                                    pal.violet,
+                                ))
                                 .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(tokens::SPACE_1_5)
-                                        .items_center()
-                                        .child(wf_icon_colored(
-                                            IconName::Sparkles,
-                                            tokens::ICON_XS,
-                                            pal.violet,
-                                        ))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(tokens::FONT_CAPTION)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(pal.muted)
-                                                .child(SharedString::from(msg.meta.clone())),
-                                        )
-                                        .when(is_this_streaming, |el| {
-                                            el.child(pill_badge(
-                                                if is_thinking_now {
-                                                    self.t("ai.thinking.streaming")
-                                                } else if has_content {
-                                                    self.t("ai.stream.generating")
-                                                } else {
-                                                    self.t("ai.stream.connecting")
-                                                },
-                                                pal.violet,
-                                                pal.violet_bg,
-                                                pal.violet_bd,
-                                            ))
-                                        }),
+                                    div()
+                                        .truncate()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(msg.meta.clone())),
                                 )
-                                .when(has_content, |el| {
-                                    el.child(
-                                        Clipboard::new(("ai-copy-msg", mi))
-                                            .value(SharedString::from(copy_plain))
-                                            .label(self.t("ai.msg.copy"))
-                                            .tooltip(self.t("ai.msg.copy_tip")),
-                                    )
+                                .when(is_this_streaming, |el| {
+                                    el.child(pill_badge(
+                                        if has_running_tool {
+                                            crate::i18n::tr("取证中…")
+                                        } else if is_thinking_now {
+                                            self.t("ai.thinking.streaming")
+                                        } else if has_content {
+                                            self.t("ai.stream.generating")
+                                        } else {
+                                            self.t("ai.stream.connecting")
+                                        },
+                                        pal.violet,
+                                        pal.violet_bg,
+                                        pal.violet_bd,
+                                    ))
                                 }),
                         );
 
-                        // Collapsible Chain-of-Thought panel (expanded by default so reasoning is immediately visible)
+                        // Borderless inline disclosure for Chain-of-Thought (Antigravity-style: no heavy outer box)
                         if has_thinking {
                             let think_title = if is_thinking_now {
                                 if let Some(ms) = msg.thinking_ms {
-                                    format!(
-                                        "{} ({:.1}s)",
-                                        self.t("ai.thinking.streaming"),
+                                    crate::tr_fmt!(
+                                        "正在思考 · {:.1}s",
+                                        "Thinking · {:.1}s",
                                         ms as f64 / 1000.0
                                     )
                                 } else {
                                     self.t("ai.thinking.streaming").to_string()
                                 }
                             } else if let Some(ms) = msg.thinking_ms {
-                                format!(
-                                    "{} · {:.1}s",
-                                    self.t("ai.thinking.title"),
+                                crate::tr_fmt!(
+                                    "思考过程 · {:.1}s",
+                                    "Thought for {:.1}s",
                                     ms as f64 / 1000.0
                                 )
                             } else {
                                 self.t("ai.thinking.title").to_string()
                             };
 
-                            let think_copy = msg.thinking.clone();
-                            let mut think_box = v_flex()
-                                .w_full()
-                                .rounded(tokens::RADIUS_MD)
-                                .border_1()
-                                .border_color(if is_thinking_now {
-                                    pal.violet_bd
-                                } else {
-                                    pal.border
-                                })
-                                .bg(pal.shell)
-                                .overflow_hidden()
-                                .child(
-                                    h_flex()
-                                        .id(("ai-think-toggle", mi))
-                                        .w_full()
-                                        .px(tokens::SPACE_3)
-                                        .py(tokens::SPACE_1_5)
-                                        .gap(tokens::SPACE_1_5)
-                                        .items_center()
-                                        .justify_between()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(pal.surface_hover))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            if !this.ai_collapsed_thinking.remove(&mi) {
-                                                this.ai_collapsed_thinking.insert(mi);
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            h_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap(tokens::SPACE_1_5)
-                                                .items_center()
-                                                .child(wf_icon_colored(
-                                                    IconName::Brain,
-                                                    tokens::ICON_XS,
-                                                    if is_thinking_now {
-                                                        pal.violet
-                                                    } else {
-                                                        pal.muted
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(tokens::FONT_CAPTION)
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(if is_thinking_now {
-                                                            pal.violet
-                                                        } else {
-                                                            pal.muted
-                                                        })
-                                                        .child(SharedString::from(think_title)),
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .flex_shrink_0()
-                                                .gap(tokens::SPACE_1)
-                                                .items_center()
-                                                .child(
-                                                    Clipboard::new(("ai-copy-think", mi))
-                                                        .value(SharedString::from(think_copy))
-                                                        .tooltip(
-                                                            self.t("ai.msg.copy_thinking_tip"),
-                                                        ),
-                                                )
-                                                .child(wf_icon_colored(
-                                                    if is_collapsed {
-                                                        IconName::ChevronRight
-                                                    } else {
-                                                        IconName::ChevronDown
-                                                    },
-                                                    tokens::ICON_XS,
-                                                    pal.muted,
-                                                )),
-                                        ),
-                                );
+                            let next_think_state = !think_expanded;
+                            let mut think_section = v_flex().w_full().gap(tokens::SPACE_1).child(
+                                h_flex()
+                                    .id(("ai-think-toggle", mi))
+                                    .py(tokens::SPACE_0_5)
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_color(if is_thinking_now {
+                                        pal.violet
+                                    } else {
+                                        pal.muted
+                                    })
+                                    .hover(|s| s.text_color(pal.fg))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.ai_thinking_override.insert(mi, next_think_state);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(SharedString::from(think_title)),
+                                    )
+                                    .child(wf_icon_colored(
+                                        if think_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        tokens::ICON_XS,
+                                        if is_thinking_now {
+                                            pal.violet
+                                        } else {
+                                            pal.faint
+                                        },
+                                    )),
+                            );
 
-                            if !is_collapsed {
-                                think_box = think_box.child(
+                            if think_expanded {
+                                think_section = think_section.child(
                                     div()
                                         .id(("ai-think-body", mi))
                                         .w_full()
-                                        .max_h(px(220.))
+                                        .max_h(px(240.))
                                         .overflow_y_scroll()
-                                        .px(tokens::SPACE_3)
-                                        .py(tokens::SPACE_2)
-                                        .border_t_1()
-                                        .border_color(pal.border)
+                                        .ml(tokens::SPACE_1)
+                                        .pl(tokens::SPACE_3)
+                                        .py(tokens::SPACE_0_5)
+                                        .border_l_2()
+                                        .border_color(if is_thinking_now {
+                                            pal.violet_bd
+                                        } else {
+                                            pal.border
+                                        })
                                         .child(
                                             TextView::markdown(
                                                 ("ai-think-md", mi),
@@ -12515,11 +12544,152 @@ impl WirefinApp {
                                             .w_full()
                                             .text_size(tokens::FONT_COMPACT)
                                             .text_color(pal.muted)
-                                            .line_height(rems(1.45)),
+                                            .line_height(rems(1.48)),
                                         ),
                                 );
                             }
-                            msg_col = msg_col.child(think_box);
+                            msg_col = msg_col.child(think_section);
+                        }
+
+                        // Borderless inline disclosure for local forensic tool execution steps
+                        if has_tools {
+                            let step_count = msg.tool_steps.len();
+                            let active_tool_name = msg
+                                .tool_steps
+                                .iter()
+                                .rev()
+                                .find(|s| s.result_summary.is_none())
+                                .map(|s| s.name.as_str());
+                            let tools_title = if let Some(running) = active_tool_name {
+                                crate::tr_fmt!("正在执行 · {running}…", "Running {running}…")
+                            } else {
+                                crate::tr_fmt!(
+                                    "已执行 {step_count} 步取证",
+                                    "Ran {step_count} forensic step(s)"
+                                )
+                            };
+
+                            let next_tools_state = !tools_expanded;
+                            let mut tools_section = v_flex().w_full().gap(tokens::SPACE_1).child(
+                                h_flex()
+                                    .id(("ai-tools-toggle", mi))
+                                    .py(tokens::SPACE_0_5)
+                                    .gap(tokens::SPACE_1)
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_color(if has_running_tool {
+                                        pal.violet
+                                    } else {
+                                        pal.muted
+                                    })
+                                    .hover(|s| s.text_color(pal.fg))
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.ai_tools_override.insert(mi, next_tools_state);
+                                        cx.notify();
+                                    }))
+                                    .child(wf_icon_colored(
+                                        IconName::Activity,
+                                        tokens::ICON_XS,
+                                        if has_running_tool {
+                                            pal.violet
+                                        } else {
+                                            pal.faint
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(SharedString::from(tools_title)),
+                                    )
+                                    .child(wf_icon_colored(
+                                        if tools_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        },
+                                        tokens::ICON_XS,
+                                        if has_running_tool {
+                                            pal.violet
+                                        } else {
+                                            pal.faint
+                                        },
+                                    )),
+                            );
+
+                            if tools_expanded {
+                                let mut steps_col = v_flex()
+                                    .w_full()
+                                    .ml(tokens::SPACE_1)
+                                    .pl(tokens::SPACE_3)
+                                    .py(tokens::SPACE_0_5)
+                                    .gap(tokens::SPACE_1)
+                                    .border_l_2()
+                                    .border_color(if has_running_tool {
+                                        pal.violet_bd
+                                    } else {
+                                        pal.border
+                                    });
+                                for step in &msg.tool_steps {
+                                    let dot_col = if step.result_summary.is_none() {
+                                        pal.violet
+                                    } else if step.is_error {
+                                        pal.red
+                                    } else {
+                                        pal.green
+                                    };
+                                    let args_clean = if step.args_preview == "{}" {
+                                        String::new()
+                                    } else {
+                                        step.args_preview.clone()
+                                    };
+                                    let res_txt = step
+                                        .result_summary
+                                        .clone()
+                                        .unwrap_or_else(|| crate::i18n::tr("执行中…").to_string());
+                                    steps_col = steps_col.child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap(tokens::SPACE_1_5)
+                                            .items_center()
+                                            .child(status_dot(dot_col))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono.clone())
+                                                    .text_size(tokens::FONT_CAPTION)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(pal.muted)
+                                                    .child(SharedString::from(step.name.clone())),
+                                            )
+                                            .when(!args_clean.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(mono.clone())
+                                                        .text_size(tokens::FONT_MICRO)
+                                                        .text_color(pal.faint)
+                                                        .child(SharedString::from(args_clean)),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(tokens::FONT_MICRO)
+                                                    .text_color(if step.is_error {
+                                                        pal.red
+                                                    } else {
+                                                        pal.faint
+                                                    })
+                                                    .child(SharedString::from(res_txt)),
+                                            ),
+                                    );
+                                }
+                                tools_section = tools_section.child(steps_col);
+                            }
+                            msg_col = msg_col.child(tools_section);
                         }
 
                         // Main rendered response (rich Markdown, native text selection, code block copy)
@@ -12542,22 +12712,40 @@ impl WirefinApp {
                             .text_color(pal.fg)
                             .line_height(rems(1.5));
                             msg_col = msg_col.child(div().w_full().min_w_0().child(md_view));
-                        } else if is_this_streaming && !has_thinking {
-                            msg_col = msg_col.child(
-                                h_flex()
-                                    .px(tokens::SPACE_3)
-                                    .py(tokens::SPACE_2)
+
+                            // Compact bottom footer action bar (Copy icon + relative timestamp, Figure 3 style)
+                            if !is_this_streaming {
+                                let mut footer = h_flex()
+                                    .w_full()
+                                    .pt(tokens::SPACE_0_5)
                                     .gap(tokens::SPACE_2)
                                     .items_center()
-                                    .rounded(tokens::RADIUS_MD)
-                                    .border_1()
-                                    .border_color(pal.violet_bd)
-                                    .bg(pal.violet_bg)
+                                    .child(
+                                        Clipboard::new(("ai-copy-msg", mi))
+                                            .value(SharedString::from(copy_plain))
+                                            .tooltip(self.t("ai.msg.copy_tip")),
+                                    );
+                                if let Some(ts) = msg_ts {
+                                    footer = footer.child(
+                                        div()
+                                            .text_size(tokens::FONT_CAPTION)
+                                            .text_color(pal.faint)
+                                            .child(SharedString::from(format_session_age(ts))),
+                                    );
+                                }
+                                msg_col = msg_col.child(footer);
+                            }
+                        } else if is_this_streaming && !has_thinking && !has_tools {
+                            msg_col = msg_col.child(
+                                h_flex()
+                                    .py(tokens::SPACE_1)
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
                                     .child(status_dot(pal.violet))
                                     .child(
                                         div()
                                             .text_size(tokens::FONT_COMPACT)
-                                            .text_color(pal.violet)
+                                            .text_color(pal.muted)
                                             .child(self.t("ai.stream.connecting")),
                                     ),
                             );
