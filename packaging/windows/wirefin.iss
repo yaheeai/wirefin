@@ -50,7 +50,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "addtopath"; Description: "Add wirefin CLI to PATH (recommended for terminal & MCP clients)"; GroupDescription: "System Integration"
-Name: "associatepcap"; Description: "Associate .pcap and .pcapng files with Wirefin"; GroupDescription: "System Integration"
+Name: "associatepcap"; Description: "Associate .pcap, .pcapng, and .cap files with Wirefin"; GroupDescription: "System Integration"
 
 [Files]
 Source: "{#MySourceDir}\wirefin-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -68,20 +68,34 @@ Name: "{autodesktop}\Wirefin"; Filename: "{app}\wirefin-desktop.exe"; Tasks: des
 ; User PATH integration
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
-; .pcapng and .pcap file associations (HKCU works without admin privileges)
-Root: HKCU; Subkey: "Software\Classes\.pcapng"; ValueType: string; ValueName: ""; ValueData: "Wirefin.CaptureFile"; Flags: uninsdeletevalue; Tasks: associatepcap
-Root: HKCU; Subkey: "Software\Classes\.pcap"; ValueType: string; ValueName: ""; ValueData: "Wirefin.CaptureFile"; Flags: uninsdeletevalue; Tasks: associatepcap
-Root: HKCU; Subkey: "Software\Classes\Wirefin.CaptureFile"; ValueType: string; ValueName: ""; ValueData: "Wirefin Packet Capture"; Flags: uninsdeletekey; Tasks: associatepcap
-Root: HKCU; Subkey: "Software\Classes\Wirefin.CaptureFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\wirefin-desktop.exe,0"; Tasks: associatepcap
-Root: HKCU; Subkey: "Software\Classes\Wirefin.CaptureFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\wirefin-desktop.exe"" ""%1"""; Tasks: associatepcap
+; Always register Wirefin in Windows "Open with" (Applications + OpenWithProgids) so right-click
+; "Open with -> Wirefin" passes "%1" cleanly whether installed per-user or for all users (HKA).
+Root: HKA; Subkey: "Software\Classes\Applications\wirefin-desktop.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Wirefin"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\wirefin-desktop.exe\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\wirefin-desktop.exe,0"
+Root: HKA; Subkey: "Software\Classes\Applications\wirefin-desktop.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\wirefin-desktop.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\Applications\wirefin-desktop.exe\SupportedTypes"; ValueType: string; ValueName: ".pcap"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\wirefin-desktop.exe\SupportedTypes"; ValueType: string; ValueName: ".pcapng"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\wirefin-desktop.exe\SupportedTypes"; ValueType: string; ValueName: ".cap"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Wirefin.CaptureFile"; ValueType: string; ValueName: ""; ValueData: "Wirefin Packet Capture"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Wirefin.CaptureFile\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\wirefin-desktop.exe,0"
+Root: HKA; Subkey: "Software\Classes\Wirefin.CaptureFile\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\wirefin-desktop.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.pcap\OpenWithProgids"; ValueType: string; ValueName: "Wirefin.CaptureFile"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.pcapng\OpenWithProgids"; ValueType: string; ValueName: "Wirefin.CaptureFile"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.cap\OpenWithProgids"; ValueType: string; ValueName: "Wirefin.CaptureFile"; ValueData: ""; Flags: uninsdeletevalue
+
+; Optional default file associations for .pcapng, .pcap, and .cap
+Root: HKA; Subkey: "Software\Classes\.pcapng"; ValueType: string; ValueName: ""; ValueData: "Wirefin.CaptureFile"; Flags: uninsdeletevalue; Tasks: associatepcap
+Root: HKA; Subkey: "Software\Classes\.pcap"; ValueType: string; ValueName: ""; ValueData: "Wirefin.CaptureFile"; Flags: uninsdeletevalue; Tasks: associatepcap
+Root: HKA; Subkey: "Software\Classes\.cap"; ValueType: string; ValueName: ""; ValueData: "Wirefin.CaptureFile"; Flags: uninsdeletevalue; Tasks: associatepcap
 
 [Run]
-; Interactive install: optional launch checkbox (checked by default)
-Filename: "{app}\wirefin-desktop.exe"; Description: "{cm:LaunchProgram,Wirefin}"; Flags: nowait postinstall skipifsilent
+; Interactive install: launch as original unelevated user (`runasoriginaluser`) so Windows UIPI
+; does not block drag-and-drop from File Explorer when Setup ran elevated for All Users.
+Filename: "{app}\wirefin-desktop.exe"; Description: "{cm:LaunchProgram,Wirefin}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; Interactive install only (when Npcap is not yet detected): offer link to official Npcap download page
 Filename: "https://npcap.com/#download"; Description: "Download Npcap driver (required for Windows live packet capture)"; Flags: shellexec postinstall unchecked skipifsilent; Check: NeedsNpcap
-; Silent in-app self-update (/SILENT): always relaunch updated Wirefin automatically
-Filename: "{app}\wirefin-desktop.exe"; Flags: nowait skipifnotsilent
+; Silent in-app self-update (/SILENT): always relaunch updated Wirefin as original user
+Filename: "{app}\wirefin-desktop.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
 [Code]
 function NeedsNpcap(): boolean;

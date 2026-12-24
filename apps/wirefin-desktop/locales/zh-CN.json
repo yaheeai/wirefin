@@ -289,5 +289,7 @@
   "layout.drop.bottom": "下方分屏",
   "layout.drop.swap": "交换位置",
   "layout.reset_done": "已重置窗口布局",
-  "filter.autocomplete.hint": "↑↓ 选择 · Tab/Enter 补全 · Esc 关闭"
+  "filter.autocomplete.hint": "↑↓ 选择 · Tab/Enter 补全 · Esc 关闭",
+  "drop.release_to_open": "松手即可打开抓包文件",
+  "drop.supported_formats": "支持 .pcap / .pcapng / .cap"
 }

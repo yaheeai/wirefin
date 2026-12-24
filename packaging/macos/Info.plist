@@ -36,17 +36,87 @@
       <key>CFBundleTypeExtensions</key>
       <array>
         <string>pcap</string>
-        <string>pcapng</string>
         <string>cap</string>
       </array>
       <key>CFBundleTypeIconFile</key>
       <string>wirefin.icns</string>
       <key>CFBundleTypeName</key>
-      <string>Network Packet Capture</string>
+      <string>Libpcap Packet Capture</string>
       <key>CFBundleTypeRole</key>
       <string>Viewer</string>
       <key>LSHandlerRank</key>
       <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>org.tcpdump.pcap</string>
+        <string>com.wireshark.pcap</string>
+        <string>dev.wirefin.pcap</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeExtensions</key>
+      <array>
+        <string>pcapng</string>
+      </array>
+      <key>CFBundleTypeIconFile</key>
+      <string>wirefin.icns</string>
+      <key>CFBundleTypeName</key>
+      <string>PCAP Next Generation Capture</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>org.wireshark.pcapng</string>
+        <string>dev.wirefin.pcapng</string>
+      </array>
+    </dict>
+  </array>
+  <key>UTImportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeDescription</key>
+      <string>Libpcap Packet Capture</string>
+      <key>UTTypeIdentifier</key>
+      <string>org.tcpdump.pcap</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>pcap</string>
+          <string>cap</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>application/vnd.tcpdump.pcap</string>
+        </array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeConformsTo</key>
+      <array>
+        <string>public.data</string>
+      </array>
+      <key>UTTypeDescription</key>
+      <string>PCAP Next Generation Capture</string>
+      <key>UTTypeIdentifier</key>
+      <string>org.wireshark.pcapng</string>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array>
+          <string>pcapng</string>
+        </array>
+        <key>public.mime-type</key>
+        <array>
+          <string>application/x-pcapng</string>
+        </array>
+      </dict>
     </dict>
   </array>
 </dict>

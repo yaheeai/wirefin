@@ -289,5 +289,7 @@
   "layout.drop.bottom": "Split Bottom",
   "layout.drop.swap": "Swap Pane",
   "layout.reset_done": "Workspace layout reset",
-  "filter.autocomplete.hint": "↑↓ Select · Tab/Enter Accept · Esc Dismiss"
+  "filter.autocomplete.hint": "↑↓ Select · Tab/Enter Accept · Esc Dismiss",
+  "drop.release_to_open": "Drop to open capture file",
+  "drop.supported_formats": "Supports .pcap / .pcapng / .cap"
 }

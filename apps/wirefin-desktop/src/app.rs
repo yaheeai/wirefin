@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,10 +20,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyView, App, ClipboardItem, Context, Div, DragMoveEvent, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Overflow, PathPromptOptions, Pixels, Point, Render, ScrollHandle,
-    SharedString, StyleRefinement, WeakEntity, Window, deferred, div, point, px, relative, rems,
+    AnyElement, AnyView, App, ClipboardItem, Context, DispatchPhase, Div, DragMoveEvent, Entity,
+    ExternalPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow, PathPromptOptions, Pixels,
+    Point, Render, ScrollHandle, SharedString, StyleRefinement, WeakEntity, Window, canvas,
+    deferred, div, point, px, relative, rems,
 };
 use serde::{Deserialize, Serialize};
 use wirefin_ai::{
@@ -97,7 +99,8 @@ use crate::ui_kit::modal::{
 use crate::ui_kit::panel::pane_header;
 use crate::ui_kit::platform_shortcut;
 use crate::ui_tokens::{
-    UiPalette, apply_wirefin_theme, layer_badge_colors, proto_badge_colors, tokens, ui_palette,
+    UiPalette, apply_wirefin_theme, layer_badge_colors, modal_backdrop, proto_badge_colors, tokens,
+    ui_palette,
 };
 use crate::updater::{
     AUTO_UPDATE_CHECK_INTERVAL, UpdatePhase, UpdateReleaseInfo, check_for_update_blocking,
@@ -568,10 +571,12 @@ impl Render for FloatDragOverlay {
 }
 
 /// Top-level window wrapper that isolates GPU-cached `WirefinApp` from high-frequency
-/// floating-window drag overlays.
+/// floating-window drag overlays and provides unconditional window-wide external file drop
+/// handling across macOS, Windows, and Linux.
 pub(crate) struct WirefinShell {
     app: Entity<WirefinApp>,
     float_overlay: Entity<FloatDragOverlay>,
+    external_file_drag: Option<Vec<PathBuf>>,
 }
 
 impl WirefinShell {
@@ -587,7 +592,19 @@ impl WirefinShell {
         float_overlay.update(cx, |ov, _| {
             ov.app = weak_app;
         });
-        Self { app, float_overlay }
+        Self {
+            app,
+            float_overlay,
+            external_file_drag: None,
+        }
+    }
+
+    pub(crate) fn open_capture_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.external_file_drag = None;
+        self.app.update(cx, |app, cx| {
+            app.load_capture_path(path, cx);
+        });
+        cx.notify();
     }
 }
 
@@ -598,12 +615,150 @@ impl Focusable for WirefinShell {
 }
 
 impl Render for WirefinShell {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() && self.external_file_drag.is_some() {
+            self.external_file_drag = None;
+        }
+        let is_dark = cx.theme().mode.is_dark();
+        let pal = ui_palette(is_dark);
+        let lang = i18n::current_lang();
+        let shell_entity = cx.entity().clone();
+        let drop_preview_name = self.external_file_drag.as_ref().and_then(|paths| {
+            paths.first().map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
+            })
+        });
+
         div()
+            .id("wirefin-shell")
             .relative()
             .size_full()
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                    let paths = event.drag(cx).paths().to_vec();
+                    if !paths.is_empty() && this.external_file_drag.as_ref() != Some(&paths) {
+                        this.external_file_drag = Some(paths);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_file_drop_exit(cx.listener(|this, _: &FileDropEvent, _window, cx| {
+                if this.external_file_drag.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.external_file_drag = None;
+                if let Some(first) = paths.paths().first() {
+                    let path_str = first.to_string_lossy().into_owned();
+                    this.open_capture_path(&path_str, cx);
+                }
+            }))
             .child(AnyView::from(self.app.clone()).cached(StyleRefinement::default().size_full()))
             .child(self.float_overlay.clone())
+            .when_some(drop_preview_name, |this, file_name| {
+                this.child(
+                    v_flex()
+                        .absolute()
+                        .inset_0()
+                        .items_center()
+                        .justify_center()
+                        .bg(modal_backdrop(is_dark))
+                        .p(tokens::SPACE_6)
+                        .child(
+                            v_flex()
+                                .max_w(px(420.))
+                                .w_full()
+                                .p(tokens::SPACE_6)
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .rounded(tokens::RADIUS_MODAL)
+                                .border_2()
+                                .border_color(pal.primary)
+                                .bg(pal.surface)
+                                .shadow_lg()
+                                .child(
+                                    div()
+                                        .p(tokens::SPACE_3)
+                                        .rounded(tokens::RADIUS_LG)
+                                        .bg(pal.primary_bg)
+                                        .child(wf_icon_colored(
+                                            IconName::FolderOpen,
+                                            tokens::ICON_LG,
+                                            pal.primary,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_SUBHEAD)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg)
+                                        .child(SharedString::from(i18n::t(
+                                            lang,
+                                            "drop.release_to_open",
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_size(tokens::FONT_BODY)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.primary)
+                                        .child(SharedString::from(file_name)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(i18n::t(
+                                            lang,
+                                            "drop.supported_formats",
+                                        ))),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                // Unconditional Bubble-phase fallback for external OS file drops:
+                // GPUI 0.3.0's `Div::on_drop` checks `hitbox.is_hovered(window)`, which
+                // returns `false` whenever the last input before dragging was a keystroke
+                // (e.g. Alt+Tab to File Explorer) or when releasing over an `.occlude()` child.
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let shell = shell_entity.clone();
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && ev.button == MouseButton::Left
+                                && cx.has_active_drag()
+                            {
+                                let pending = shell.update(cx, |this, cx| {
+                                    let paths = this.external_file_drag.take();
+                                    if paths.is_some() {
+                                        cx.notify();
+                                    }
+                                    paths
+                                });
+                                if let Some(paths) = pending {
+                                    if let Some(first) = paths.first() {
+                                        let path_str = first.to_string_lossy().into_owned();
+                                        shell.update(cx, |this, cx| {
+                                            this.open_capture_path(&path_str, cx);
+                                        });
+                                    }
+                                    cx.stop_active_drag(window);
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
     }
 }
 
@@ -3134,7 +3289,15 @@ impl WirefinApp {
     }
 
     fn load_capture_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.capture_running {
+            self.stop_live_capture(cx);
+        }
         self.open_menu = None;
+        self.ai_model_picker_open = false;
+        self.ai_history_open = false;
+        self.iface_picker_open = false;
+        self.settings_open = false;
+        self.update_modal_open = false;
         match fs::read(path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| read_capture_with_secrets(&bytes).map_err(|e| e.to_string()))
@@ -19913,12 +20076,6 @@ impl WirefinApp {
             .justify_center()
             .p_6()
             .bg(pal.workspace)
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                if let Some(first) = paths.paths().first() {
-                    let path_str = first.to_string_lossy().to_string();
-                    this.load_capture_path(&path_str, cx);
-                }
-            }))
             .child(
                 v_flex()
                     .w_full()
@@ -20113,12 +20270,6 @@ impl Render for WirefinApp {
                     }
                 }),
             )
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                if let Some(first) = paths.paths().first() {
-                    let path_str = first.to_string_lossy().to_string();
-                    this.load_capture_path(&path_str, cx);
-                }
-            }))
             .child(self.render_title_bar(cx))
             .when(!is_empty_start, |this| {
                 this.child(self.render_display_filter_bar(search_focused, cx))
