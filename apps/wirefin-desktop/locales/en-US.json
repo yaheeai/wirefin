@@ -108,6 +108,12 @@
   "view.section.capture": "Capture View & Actions",
   "view.time_mode.title": "Timeline Timestamp Format",
   "view.time_mode.prefix": "Current: ",
+  "view.layer_fields.title": "Default Protocol Layer Fields",
+  "view.layer_fields.desc": "For layers with >7 fields, show core & anomaly fields first or expand all details by default",
+  "view.layer_fields.collapsed": "Collapsed",
+  "view.layer_fields.expanded": "Expanded",
+  "view.layer_fields.status_collapsed": "Secondary protocol layer fields set to collapsed by default",
+  "view.layer_fields.status_expanded": "Secondary protocol layer fields set to expanded by default",
 
   "lang.title": "Language",
   "lang.desc": "Choose the Wirefin interface language or automatically follow your OS language.",

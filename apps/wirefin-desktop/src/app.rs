@@ -864,7 +864,7 @@ pub(crate) struct WirefinApp {
     collapsed_stages: BTreeSet<StageId>,
     /// 单包抽屉中用户手动切换展开/折叠的层（按当前选中包的 LayerLevel 维度记录，避免内存随包数膨胀）。
     toggled_layers: BTreeSet<LayerLevel>,
-    expanded_layer_fields: BTreeSet<LayerLevel>,
+    toggled_layer_fields: BTreeSet<LayerLevel>,
     selection: SelectionState,
     ai_open: bool,
     ai_settings: AiSettings,
@@ -1348,7 +1348,7 @@ impl WirefinApp {
             pinned_flows: BTreeSet::new(),
             collapsed_stages: BTreeSet::new(),
             toggled_layers: BTreeSet::new(),
-            expanded_layer_fields: BTreeSet::new(),
+            toggled_layer_fields: BTreeSet::new(),
             selection,
             ai_open: false,
             ai_settings: initial_ai_settings,
@@ -4189,10 +4189,31 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn toggle_layer_fields(&mut self, level: LayerLevel, cx: &mut Context<Self>) {
-        if !self.expanded_layer_fields.remove(&level) {
-            self.expanded_layer_fields.insert(level);
+    fn are_layer_fields_expanded(&self, level: LayerLevel) -> bool {
+        let default_expanded = self.app_settings.expand_secondary_layer_fields;
+        if self.toggled_layer_fields.contains(&level) {
+            !default_expanded
+        } else {
+            default_expanded
         }
+    }
+
+    fn toggle_layer_fields(&mut self, level: LayerLevel, cx: &mut Context<Self>) {
+        if !self.toggled_layer_fields.remove(&level) {
+            self.toggled_layer_fields.insert(level);
+        }
+        cx.notify();
+    }
+
+    fn set_expand_secondary_layer_fields(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.app_settings.expand_secondary_layer_fields = expanded;
+        self.toggled_layer_fields.clear();
+        let _ = self.app_settings.save();
+        self.update_status = if expanded {
+            self.t("view.layer_fields.status_expanded").to_string()
+        } else {
+            self.t("view.layer_fields.status_collapsed").to_string()
+        };
         cx.notify();
     }
 
@@ -6070,6 +6091,66 @@ impl WirefinApp {
                                         this.time_mode = next_time_mode(this.time_mode);
                                         cx.notify();
                                     })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(12.))
+                            .gap_3()
+                            .justify_between()
+                            .items_center()
+                            .rounded(tokens::RADIUS_LG)
+                            .border_1()
+                            .border_color(pal.border)
+                            .bg(pal.surface)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.fg)
+                                            .child(self.t("view.layer_fields.title")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(pal.muted)
+                                            .child(self.t("view.layer_fields.desc")),
+                                    ),
+                            )
+                            .child(
+                                segmented_track(pal)
+                                    .flex_shrink_0()
+                                    .child(
+                                        segmented_item(
+                                            "view-layer-fields-collapsed",
+                                            self.t("view.layer_fields.collapsed"),
+                                            !self.app_settings.expand_secondary_layer_fields,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _window, cx| {
+                                                this.set_expand_secondary_layer_fields(false, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segmented_item(
+                                            "view-layer-fields-expanded",
+                                            self.t("view.layer_fields.expanded"),
+                                            self.app_settings.expand_secondary_layer_fields,
+                                            pal,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _window, cx| {
+                                                this.set_expand_secondary_layer_fields(true, cx);
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -11083,9 +11164,8 @@ impl WirefinApp {
                     let f = &layer.fields[fi];
                     matches!(f.source, ByteSource::Frame) && focus_range == Some(f.byte_range)
                 });
-                let details_expanded = !has_secondary
-                    || secondary_has_focus
-                    || self.expanded_layer_fields.contains(&level);
+                let details_expanded =
+                    !has_secondary || secondary_has_focus || self.are_layer_fields_expanded(level);
                 let visible_indices: Vec<usize> = if details_expanded {
                     (0..layer.fields.len()).collect()
                 } else {

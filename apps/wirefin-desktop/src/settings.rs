@@ -85,6 +85,9 @@ pub struct AppSettings {
     pub ai_floating: bool,
     #[serde(default)]
     pub ai_float_rect: FloatingRect,
+    /// Whether secondary/detail fields inside tall protocol layers (>7 fields) are expanded by default.
+    #[serde(default)]
+    pub expand_secondary_layer_fields: bool,
 }
 
 impl Default for AppSettings {
@@ -98,6 +101,7 @@ impl Default for AppSettings {
             workspace_layout: None,
             ai_floating: false,
             ai_float_rect: FloatingRect::default(),
+            expand_secondary_layer_fields: false,
         }
     }
 }
@@ -201,6 +205,7 @@ mod tests {
             workspace_layout: Some(LayoutNode::default_workspace()),
             ai_floating: true,
             ai_float_rect: FloatingRect::default(),
+            expand_secondary_layer_fields: true,
         };
         let raw = serde_json::to_string(&s).unwrap();
         let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
@@ -213,6 +218,7 @@ mod tests {
         assert_eq!(parsed.decryption.tls_keylog_path, "/tmp/tls.log");
         assert!(!parsed.decryption.tlcp_share_tls_keylog);
         assert_eq!(parsed.decryption.tlcp_sm2_keys.len(), 1);
+        assert!(parsed.expand_secondary_layer_fields);
     }
 
     #[test]
@@ -225,5 +231,6 @@ mod tests {
         assert!(parsed.auto_check_updates);
         assert!(parsed.decryption.tlcp_share_tls_keylog);
         assert!(parsed.decryption.tlcp_sm2_keys.is_empty());
+        assert!(!parsed.expand_secondary_layer_fields);
     }
 }

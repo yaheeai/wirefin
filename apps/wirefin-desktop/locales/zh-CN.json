@@ -108,6 +108,12 @@
   "view.section.capture": "抓包视图与样本操作",
   "view.time_mode.title": "时间轴显示格式",
   "view.time_mode.prefix": "当前：",
+  "view.layer_fields.title": "协议分层默认字段",
+  "view.layer_fields.desc": "单层超过 7 项字段时，默认仅展示核心与异常字段，或直接展开全部次要字段",
+  "view.layer_fields.collapsed": "默认收起",
+  "view.layer_fields.expanded": "默认展开",
+  "view.layer_fields.status_collapsed": "协议分层次要字段已设为默认收起",
+  "view.layer_fields.status_expanded": "协议分层次要字段已设为默认展开",
 
   "lang.title": "语言",
   "lang.desc": "选择 Wirefin 桌面端界面显示语言，或自动跟随操作系统语言。",
