@@ -1340,9 +1340,24 @@ mod tests {
                     "size": 30000000
                 },
                 {
+                    "name": "Wirefin-0.3.0-macos-x86_64.dmg",
+                    "browser_download_url": "https://example.com/Wirefin-0.3.0-macos-x86_64.dmg",
+                    "size": 30500000
+                },
+                {
+                    "name": "Wirefin-0.3.0-windows-x86_64-setup.exe",
+                    "browser_download_url": "https://example.com/Wirefin-0.3.0-windows-x86_64-setup.exe",
+                    "size": 27000000
+                },
+                {
                     "name": "Wirefin-0.3.0-linux-x86_64.AppImage",
                     "browser_download_url": "https://example.com/Wirefin-0.3.0-linux-x86_64.AppImage",
                     "size": 28000000
+                },
+                {
+                    "name": "Wirefin-0.3.0-linux-arm64.deb",
+                    "browser_download_url": "https://example.com/Wirefin-0.3.0-linux-arm64.deb",
+                    "size": 27500000
                 }
             ]
         }"#;
