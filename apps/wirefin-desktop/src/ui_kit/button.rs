@@ -1,12 +1,14 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::*;
-use gpui_kit::{Div, ElementId, FontWeight, Hsla, SharedString, Stateful, div};
+use gpui_kit::{Div, ElementId, FontWeight, Hsla, MouseButton, SharedString, Stateful, div};
 
 use crate::ui_kit::icon::wf_icon;
 use crate::ui_tokens::{UiPalette, tokens};
 
 /// Standard square `26×26` toolbar icon button (`RADIUS_MD`, `ICON_SM` 14px).
+/// Uses `.occlude()` + `prevent_default` on left mouse down so clicks inside `TitleBar`'s
+/// `WindowControlArea::Drag` region are never swallowed as `HTCAPTION` on Windows.
 pub fn toolbar_icon_btn(
     id: impl Into<ElementId>,
     icon: IconName,
@@ -22,6 +24,11 @@ pub fn toolbar_icon_btn(
         .justify_center()
         .rounded(tokens::RADIUS_MD)
         .cursor_pointer()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
         .text_color(if active { pal.fg } else { pal.muted })
         .when(active, |el| el.bg(pal.surface_hover))
         .hover(move |s| s.bg(pal.surface_hover).text_color(pal.fg))
@@ -29,6 +36,8 @@ pub fn toolbar_icon_btn(
 }
 
 /// Standard `26px`-tall toolbar pill button with icon + label (`RADIUS_MD`, `FONT_COMPACT`).
+/// Uses `.occlude()` + `prevent_default` on left mouse down so clicks inside `TitleBar`'s
+/// `WindowControlArea::Drag` region are never swallowed as `HTCAPTION` on Windows.
 pub fn toolbar_pill_btn(
     id: impl Into<ElementId>,
     icon: IconName,
@@ -50,6 +59,11 @@ pub fn toolbar_pill_btn(
         .border_color(if active { accent_bd } else { pal.border })
         .bg(if active { accent_bg } else { pal.surface })
         .cursor_pointer()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
         .text_size(tokens::FONT_COMPACT)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(accent_fg)

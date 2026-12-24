@@ -77,10 +77,18 @@ Root: HKCU; Subkey: "Software\Classes\Wirefin.CaptureFile\shell\open\command"; V
 [Run]
 ; Interactive install: optional launch checkbox (checked by default)
 Filename: "{app}\wirefin-desktop.exe"; Description: "{cm:LaunchProgram,Wirefin}"; Flags: nowait postinstall skipifsilent
+; Interactive install only (when Npcap is not yet detected): offer link to official Npcap download page
+Filename: "https://npcap.com/#download"; Description: "Download Npcap driver (required for Windows live packet capture)"; Flags: shellexec postinstall unchecked skipifsilent; Check: NeedsNpcap
 ; Silent in-app self-update (/SILENT): always relaunch updated Wirefin automatically
 Filename: "{app}\wirefin-desktop.exe"; Flags: nowait skipifnotsilent
 
 [Code]
+function NeedsNpcap(): boolean;
+begin
+  Result := (not FileExists(ExpandConstant('{sys}\Npcap\wpcap.dll'))) and
+            (not FileExists(ExpandConstant('{sys}\wpcap.dll')));
+end;
+
 function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;

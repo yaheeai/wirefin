@@ -4396,7 +4396,7 @@ impl WirefinApp {
                     .mx(tokens::SPACE_1)
                     .bg(pal.border),
             )
-            .child(self.app_menu_bar.clone());
+            .child(div().occlude().child(self.app_menu_bar.clone()));
 
         let update_pill = match &self.update_phase {
             UpdatePhase::Available(release) => Some((
@@ -4452,6 +4452,7 @@ impl WirefinApp {
                     .pr(tokens::SPACE_3)
                     .gap(tokens::SPACE_1)
                     .items_center()
+                    .occlude()
                     .when_some(
                         update_pill,
                         |el, (icon, label, active, fg, bg, bd, start_dl)| {
