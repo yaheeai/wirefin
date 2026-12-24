@@ -14,6 +14,7 @@ pub mod postgres;
 pub mod protobuf;
 pub mod reassembly;
 pub mod redis;
+pub mod sip;
 pub mod transaction;
 pub mod websocket;
 
@@ -52,9 +53,14 @@ pub use postgres::{dissect_postgres_streams, looks_like_postgres, looks_like_pos
 pub use protobuf::{decode_protobuf_payload, decode_protobuf_to_json};
 pub use reassembly::{
     MAX_REASSEMBLED_STREAM_BYTES, TcpFlowStreams, TcpSegmentInput, extract_tcp_segment_info,
-    reassemble_directional_tcp, reassemble_tcp_flow,
+    extract_udp_payload_range, reassemble_directional_tcp, reassemble_flow_streams,
+    reassemble_tcp_flow, reassemble_udp_flow,
 };
 pub use redis::{dissect_redis_streams, looks_like_redis, looks_like_redis_packet};
+pub use sip::{
+    SdpMedia, SdpSession, SipDissector, dissect_sip_streams, looks_like_sip, looks_like_sip_packet,
+    parse_sdp,
+};
 pub use transaction::{
     ProtocolKind, ProtocolMessageSide, ProtocolTransaction, TxSeverity, truncate_preview,
 };
@@ -149,7 +155,20 @@ pub fn dissect_protocol_streams(
         };
     }
 
-    // 3. MySQL Wire Protocol
+    // 3. SIP (RFC 3261 + SDP RFC 4566 / GB/T 28181) — works over UDP datagrams and TCP/TLS streams
+    if looks_like_sip(&outbound.bytes, &inbound.bytes) {
+        let transactions = dissect_sip_streams(outbound, inbound);
+        if !transactions.is_empty() {
+            return StreamDissectOutput {
+                detected_protocol: Some(ProtocolKind::Sip),
+                transactions,
+                http_transactions: Vec::new(),
+                h2_frames: Vec::new(),
+            };
+        }
+    }
+
+    // 4. MySQL Wire Protocol
     if looks_like_mysql(&outbound.bytes, &inbound.bytes) {
         let transactions = dissect_mysql_streams(outbound, inbound);
         if !transactions.is_empty() {
@@ -279,6 +298,9 @@ pub fn parse_packet(
 
     let (summary, payload_preview, curl, l7_meta) = if let Some(out) = l7_out {
         lower.layers_bottom_up.push(out.layer);
+        for extra in out.extra_layers {
+            lower.layers_bottom_up.push(extra);
+        }
         (out.summary, out.payload_preview, out.curl, out.meta)
     } else {
         let s = match (lower.transport, lower.tcp_flags, lower.src, lower.dst) {
@@ -306,7 +328,9 @@ pub fn parse_packet(
     // Flip outer-to-inner dissection into strictly top-down `L7 -> L4 -> L3 -> L2 -> L1`.
     lower.layers_bottom_up.reverse();
 
-    let direction = if lower.tcp_flags.is_some_and(|f| f.rst()) || l7_meta.tls_alert_fatal.is_some()
+    let direction = if lower.tcp_flags.is_some_and(|f| f.rst())
+        || l7_meta.tls_alert_fatal.is_some()
+        || l7_meta.sip_status.is_some_and(|s| s >= 500 || s == 408)
     {
         Direction::Error
     } else {

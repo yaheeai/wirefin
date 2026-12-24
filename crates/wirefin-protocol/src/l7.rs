@@ -36,6 +36,16 @@ pub struct L7Meta {
     pub http_path: Option<String>,
     pub http_host: Option<String>,
     pub http_status: Option<u16>,
+    pub sip_method: Option<String>,
+    pub sip_uri: Option<String>,
+    pub sip_host: Option<String>,
+    pub sip_status: Option<u16>,
+    pub sip_reason: Option<String>,
+    pub sip_call_id: Option<String>,
+    pub sip_cseq_num: Option<u32>,
+    pub sip_cseq_method: Option<String>,
+    pub sip_via_branch: Option<String>,
+    pub sip_has_sdp: bool,
 }
 
 /// Output produced by an L7 dissector.
@@ -44,6 +54,7 @@ pub struct L7Output {
     pub proto: AppProto,
     pub summary: String,
     pub layer: LayerNode,
+    pub extra_layers: Vec<LayerNode>,
     pub payload_preview: Option<String>,
     pub curl: Option<String>,
     pub meta: L7Meta,
@@ -55,15 +66,16 @@ pub trait ProtocolDissector {
     fn dissect(&self, ctx: &DissectContext<'_>) -> Option<L7Output>;
 }
 
-/// Runs built-in L7 dissectors in deterministic order (`DNS -> TLS -> HTTP/1.1 -> Enterprise TCP L7`).
+/// Runs built-in L7 dissectors in deterministic order (`DNS -> TLS -> HTTP/1.1 -> SIP -> Enterprise TCP L7`).
 pub fn dissect_builtin_l7(ctx: &DissectContext<'_>) -> Option<L7Output> {
     if ctx.payload_range.is_empty() {
         return None;
     }
-    let dissectors: [&dyn ProtocolDissector; 4] = [
+    let dissectors: [&dyn ProtocolDissector; 5] = [
         &DnsDissector,
         &TlsDissector,
         &Http1Dissector,
+        &crate::sip::SipDissector,
         &EnterpriseTcpL7Dissector,
     ];
     for dissector in dissectors {
@@ -230,6 +242,7 @@ impl ProtocolDissector for DnsDissector {
                 fields,
             },
             payload_preview: Some(summary),
+            extra_layers: Vec::new(),
             curl: None,
             meta: L7Meta {
                 dns_txid: Some(txid),
@@ -430,6 +443,7 @@ impl ProtocolDissector for TlsDissector {
                 fields,
             },
             payload_preview: Some(summary),
+            extra_layers: Vec::new(),
             curl: None,
             meta,
         })
@@ -811,6 +825,7 @@ impl ProtocolDissector for Http1Dissector {
                 fields,
             },
             payload_preview: Some(preview),
+            extra_layers: Vec::new(),
             curl,
             meta,
         })
@@ -869,6 +884,7 @@ impl ProtocolDissector for EnterpriseTcpL7Dissector {
                     }],
                 },
                 payload_preview: None,
+                extra_layers: Vec::new(),
                 curl: None,
                 meta: L7Meta::default(),
             });
@@ -969,6 +985,7 @@ fn make_enterprise_l7(
             }],
         },
         payload_preview: preview,
+        extra_layers: Vec::new(),
         curl: None,
         meta: L7Meta::default(),
     }

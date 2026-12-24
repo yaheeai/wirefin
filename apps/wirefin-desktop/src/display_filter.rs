@@ -13,7 +13,7 @@
 //! - Boolean combinators: `&&` / `and`, `||` / `or`, unary `!` / `not`
 
 use std::net::IpAddr;
-use wirefin_core::{AppProto, Direction, FlowChain, TransportProto};
+use wirefin_core::{AppProto, Direction, FlowChain, LayerLevel, TransportProto};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayFilterStatus {
@@ -33,6 +33,9 @@ pub enum FilterExpr {
     Port(PortField, CmpOp, u16),
     FrameLen(CmpOp, u32),
     HttpStatus(CmpOp, u16),
+    SipStatus(CmpOp, u16),
+    SipMethod(EqOp, String),
+    SipCallId(String),
     TcpReset(bool),
     TcpSyn(bool),
     TcpFin(bool),
@@ -48,6 +51,8 @@ pub enum ProtoFilter {
     Https,
     Tls,
     Dns,
+    Sip,
+    Sdp,
     WebSocket,
     Grpc,
     Redis,
@@ -131,6 +136,8 @@ impl FilterExpr {
                 ProtoFilter::Https => matches!(flow.app_proto, AppProto::Https),
                 ProtoFilter::Tls => matches!(flow.app_proto, AppProto::Tls | AppProto::Https),
                 ProtoFilter::Dns => matches!(flow.app_proto, AppProto::Dns),
+                ProtoFilter::Sip => matches!(flow.app_proto, AppProto::Sip),
+                ProtoFilter::Sdp => flow_has_sdp(flow),
                 ProtoFilter::WebSocket => matches!(flow.app_proto, AppProto::WebSocket),
                 ProtoFilter::Grpc => matches!(flow.app_proto, AppProto::Grpc),
                 ProtoFilter::Redis => matches!(flow.app_proto, AppProto::Redis),
@@ -205,6 +212,54 @@ impl FilterExpr {
                 }
                 found.map(|c| op.eval_u16(c, *target)).unwrap_or(false)
             }
+            Self::SipStatus(op, target) => {
+                let mut saw_any = false;
+                for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
+                    if let Some(code) = extract_sip_status_from_packet(pkt) {
+                        saw_any = true;
+                        if op.eval_u16(code, *target) {
+                            return true;
+                        }
+                    }
+                }
+                if !saw_any && flow.app_proto == AppProto::Sip {
+                    if let Some(flag) = flow.flag_text.as_deref()
+                        && let Some(code) = extract_sip_status_from_text(flag)
+                    {
+                        return op.eval_u16(code, *target);
+                    }
+                }
+                false
+            }
+            Self::SipMethod(op, expected) => {
+                let matched = flow
+                    .stages
+                    .iter()
+                    .flat_map(|s| s.packets.iter())
+                    .any(|pkt| {
+                        extract_sip_method_from_packet(pkt)
+                            .is_some_and(|m| m.eq_ignore_ascii_case(expected))
+                    });
+                match op {
+                    EqOp::Eq => matched,
+                    EqOp::Ne => flow.app_proto == AppProto::Sip && !matched,
+                }
+            }
+            Self::SipCallId(needle) => {
+                flow.stages
+                    .iter()
+                    .flat_map(|s| s.packets.iter())
+                    .any(|pkt| {
+                        pkt.layers.iter().any(|l| {
+                            l.level == LayerLevel::L7
+                                && l.title.starts_with("SIP")
+                                && l.fields.iter().any(|f| {
+                                    f.name.eq_ignore_ascii_case("Call-ID")
+                                        && f.value.to_ascii_lowercase().contains(needle)
+                                })
+                        })
+                    })
+            }
             Self::TcpReset(want) => {
                 let has_rst = flow
                     .flag_text
@@ -259,6 +314,84 @@ impl FilterExpr {
     }
 }
 
+fn flow_has_sdp(flow: &FlowChain) -> bool {
+    flow.stages
+        .iter()
+        .flat_map(|s| s.packets.iter())
+        .any(|pkt| {
+            pkt.layers
+                .iter()
+                .any(|l| l.level == LayerLevel::L7 && l.title.starts_with("SDP"))
+                || pkt.summary.contains("SDP:")
+        })
+}
+
+fn extract_sip_status_from_packet(pkt: &wirefin_core::DecodedPacket) -> Option<u16> {
+    for layer in &pkt.layers {
+        if layer.level == LayerLevel::L7 && layer.title.starts_with("SIP") {
+            for field in &layer.fields {
+                if field.name == "Status"
+                    && let Ok(code) = field.value.trim().parse::<u16>()
+                    && (100..=699).contains(&code)
+                {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    extract_sip_status_from_text(&pkt.summary)
+}
+
+fn extract_sip_status_from_text(text: &str) -> Option<u16> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("sip/2.0 ") {
+        let tok = lower[pos + "sip/2.0 ".len()..].split_whitespace().next()?;
+        if tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            let code = tok.parse::<u16>().ok()?;
+            if (100..=699).contains(&code) {
+                return Some(code);
+            }
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("sip ") {
+        let tok = rest.split_whitespace().next()?;
+        if tok.len() == 3 && tok.bytes().all(|b| b.is_ascii_digit()) {
+            let code = tok.parse::<u16>().ok()?;
+            if (100..=699).contains(&code) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn extract_sip_method_from_packet(pkt: &wirefin_core::DecodedPacket) -> Option<&str> {
+    for layer in &pkt.layers {
+        if layer.level == LayerLevel::L7 && layer.title.starts_with("SIP") {
+            for field in &layer.fields {
+                if field.name == "Method" {
+                    let v = field.value.trim();
+                    if !v.is_empty() {
+                        return Some(v);
+                    }
+                }
+                if field.name.eq_ignore_ascii_case("CSeq")
+                    && let Some(m) = field.value.split_whitespace().nth(1)
+                {
+                    return Some(m);
+                }
+            }
+        }
+    }
+    if let Some(rest) = pkt.summary.strip_prefix("SIP ") {
+        let first = rest.split_whitespace().next()?;
+        if first.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn extract_http_status(text: &str) -> Option<u16> {
     let lower = text.to_ascii_lowercase();
     if let Some(pos) = lower.find("http/1.") {
@@ -297,6 +430,9 @@ fn looks_like_filter(input: &str) -> bool {
             | "https"
             | "tls"
             | "dns"
+            | "sip"
+            | "sips"
+            | "sdp"
             | "ws"
             | "websocket"
             | "grpc"
@@ -321,8 +457,8 @@ fn looks_like_filter(input: &str) -> bool {
         return true;
     }
     let prefixes = [
-        "ip.", "tcp.", "udp.", "frame.", "http.", "dns.", "tls.", "port ", "port>", "port<",
-        "port=", "host ", "sni ", "service ", "proc ", "process ", "!",
+        "ip.", "tcp.", "udp.", "frame.", "http.", "dns.", "tls.", "sip.", "sdp.", "port ", "port>",
+        "port<", "port=", "host ", "sni ", "service ", "proc ", "process ", "!",
     ];
     prefixes.iter().any(|p| lower.starts_with(p))
 }
@@ -428,6 +564,8 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         "https" => return Ok(FilterExpr::Proto(ProtoFilter::Https)),
         "tls" => return Ok(FilterExpr::Proto(ProtoFilter::Tls)),
         "dns" => return Ok(FilterExpr::Proto(ProtoFilter::Dns)),
+        "sip" | "sips" => return Ok(FilterExpr::Proto(ProtoFilter::Sip)),
+        "sdp" => return Ok(FilterExpr::Proto(ProtoFilter::Sdp)),
         "ws" | "websocket" => return Ok(FilterExpr::Proto(ProtoFilter::WebSocket)),
         "grpc" => return Ok(FilterExpr::Proto(ProtoFilter::Grpc)),
         "redis" => return Ok(FilterExpr::Proto(ProtoFilter::Redis)),
@@ -457,6 +595,7 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
                 Ok(FilterExpr::TextContains(TextField::Host, val))
             }
             "proc" | "process" => Ok(FilterExpr::TextContains(TextField::Process, val)),
+            "sip.call_id" | "sip.call-id" => Ok(FilterExpr::SipCallId(val)),
             _ => Err(format!("不支持的字段：{field}")),
         };
     }
@@ -524,6 +663,22 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
                 .map_err(|_| format!("无效 HTTP 状态码：{val}"))?;
             Ok(FilterExpr::HttpStatus(op, code))
         }
+        "sip.status" | "sip.status_code" | "sip.response.code" => {
+            let code: u16 = val.parse().map_err(|_| format!("无效 SIP 状态码：{val}"))?;
+            Ok(FilterExpr::SipStatus(op, code))
+        }
+        "sip.method" => {
+            let eq_op = match op {
+                CmpOp::Eq => EqOp::Eq,
+                CmpOp::Ne => EqOp::Ne,
+                _ => return Err(format!("{field} 仅支持 == / !=")),
+            };
+            Ok(FilterExpr::SipMethod(eq_op, val.to_ascii_uppercase()))
+        }
+        "sip.call_id" | "sip.call-id" => match op {
+            CmpOp::Eq => Ok(FilterExpr::SipCallId(val.to_ascii_lowercase())),
+            _ => Err(format!("{field} 仅支持 == 或 contains")),
+        },
         "tcp.flags.reset" | "tcp.flags.rst" => {
             let b = parse_flag_bool(val)?;
             let want = match op {
@@ -591,6 +746,9 @@ enum FieldKind {
     Port,
     UdpPort,
     HttpStatus,
+    SipStatus,
+    SipMethod,
+    SipCallId,
     FrameLen,
     TextHost,
     TextProc,
@@ -679,6 +837,24 @@ const FIELD_SPECS: &[FieldSpec] = &[
         starter: false,
     },
     FieldSpec {
+        name: "sip.method",
+        desc: "SIP 请求方法",
+        kind: FieldKind::SipMethod,
+        starter: false,
+    },
+    FieldSpec {
+        name: "sip.status",
+        desc: "SIP 状态码",
+        kind: FieldKind::SipStatus,
+        starter: false,
+    },
+    FieldSpec {
+        name: "sip.call_id",
+        desc: "SIP 会话 Call-ID",
+        kind: FieldKind::SipCallId,
+        starter: false,
+    },
+    FieldSpec {
         name: "host",
         desc: "域名 / SNI 包含",
         kind: FieldKind::TextHost,
@@ -757,6 +933,18 @@ const FIELD_SPECS: &[FieldSpec] = &[
         starter: true,
     },
     FieldSpec {
+        name: "sip",
+        desc: "仅 SIP 信令流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "sdp",
+        desc: "含 SDP 媒体描述的流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
         name: "tcp",
         desc: "仅 TCP 流量",
         kind: FieldKind::BareProto,
@@ -797,8 +985,12 @@ fn is_operator(tok: &str) -> bool {
 
 fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
     match kind {
-        FieldKind::Ip => &[("==", "等于"), ("!=", "不等于")],
-        FieldKind::Port | FieldKind::UdpPort | FieldKind::HttpStatus | FieldKind::FrameLen => &[
+        FieldKind::Ip | FieldKind::SipMethod => &[("==", "等于"), ("!=", "不等于")],
+        FieldKind::Port
+        | FieldKind::UdpPort
+        | FieldKind::HttpStatus
+        | FieldKind::SipStatus
+        | FieldKind::FrameLen => &[
             ("==", "等于"),
             ("!=", "不等于"),
             (">=", "大于等于"),
@@ -806,6 +998,7 @@ fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
             (">", "大于"),
             ("<", "小于"),
         ],
+        FieldKind::SipCallId => &[("contains", "包含子串"), ("==", "等于")],
         FieldKind::TextHost | FieldKind::TextProc => &[("contains", "包含子串")],
         FieldKind::BareProto | FieldKind::BareFlag => &[],
     }
@@ -818,11 +1011,18 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
             ("80", "HTTP"),
             ("8080", "代理 / Web"),
             ("8443", "HTTPS 备用"),
+            ("5060", "SIP"),
             ("22", "SSH"),
             ("3306", "MySQL"),
             ("6379", "Redis"),
         ],
-        FieldKind::UdpPort => &[("53", "DNS"), ("443", "QUIC / HTTP3"), ("123", "NTP")],
+        FieldKind::UdpPort => &[
+            ("53", "DNS"),
+            ("5060", "SIP 默认端口"),
+            ("5088", "SIP 自定义端口"),
+            ("443", "QUIC / HTTP3"),
+            ("123", "NTP"),
+        ],
         FieldKind::HttpStatus => &[
             ("200", "OK"),
             ("301", "重定向"),
@@ -832,6 +1032,23 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
             ("500", "服务器错误"),
             ("502", "网关错误"),
         ],
+        FieldKind::SipStatus => &[
+            ("200", "OK"),
+            ("180", "振铃 (Ringing)"),
+            ("401", "鉴权挑战"),
+            ("404", "未找到"),
+            ("486", "忙线 (Busy)"),
+            ("503", "服务不可用"),
+        ],
+        FieldKind::SipMethod => &[
+            ("INVITE", "发起呼叫"),
+            ("REGISTER", "终端注册"),
+            ("BYE", "挂断会话"),
+            ("OPTIONS", "心跳探测"),
+            ("MESSAGE", "即时消息 / 国标信令"),
+            ("ACK", "确认应答"),
+        ],
+        FieldKind::SipCallId => &[("\"call-\"", "按 Call-ID 串联会话")],
         FieldKind::FrameLen => &[("1000", ">1KB 大包"), ("1400", "接近 MTU"), ("64", "小包")],
         FieldKind::Ip => &[
             ("127.0.0.1", "本机回环"),
@@ -1151,5 +1368,34 @@ mod tests {
             parse_display_filter("proc contains 浏览器 or host contains 日本語"),
             DisplayFilterStatus::Expr(_)
         ));
+    }
+
+    #[test]
+    fn parses_and_suggests_sip_and_sdp_display_filters() {
+        assert!(matches!(
+            parse_display_filter("sip"),
+            DisplayFilterStatus::Expr(FilterExpr::Proto(ProtoFilter::Sip))
+        ));
+        assert!(matches!(
+            parse_display_filter("sdp"),
+            DisplayFilterStatus::Expr(FilterExpr::Proto(ProtoFilter::Sdp))
+        ));
+        assert!(matches!(
+            parse_display_filter("sip && udp.port == 5088 && sip.method == INVITE"),
+            DisplayFilterStatus::Expr(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("sip.status >= 400 || sip.call_id contains abc123"),
+            DisplayFilterStatus::Expr(_)
+        ));
+
+        let s_sip = suggest_completions("sip.");
+        assert!(s_sip.iter().any(|s| s.label == "sip.method"));
+        assert!(s_sip.iter().any(|s| s.label == "sip.status"));
+        assert!(s_sip.iter().any(|s| s.label == "sip.call_id"));
+
+        let s_method = suggest_completions("sip.method == ");
+        assert!(s_method.iter().any(|s| s.label == "INVITE"));
+        assert!(s_method.iter().any(|s| s.label == "REGISTER"));
     }
 }

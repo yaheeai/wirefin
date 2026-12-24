@@ -42,7 +42,7 @@ enum Commands {
         /// 以结构化 JSON 格式输出（便于脚本/jq/AI 消费）
         #[arg(long)]
         json: bool,
-        /// 仅筛选指定协议（http/https/grpc/ws/redis/mysql/pg/kafka/oracle/dns）
+        /// 仅筛选指定协议（http/https/grpc/ws/sip/sdp/redis/mysql/pg/kafka/oracle/dns）
         #[arg(long)]
         protocol: Option<String>,
         /// 仅显示存在异常/断口的会话
@@ -58,14 +58,14 @@ enum Commands {
         #[arg(long)]
         no_redact: bool,
     },
-    /// 提取并展示拆包后的协议事务（HTTP/1.1、HTTP/2、gRPC、WebSocket、Redis、MySQL、PostgreSQL、Kafka、Oracle）。
+    /// 提取并展示拆包后的协议事务（HTTP/1.1、HTTP/2、gRPC、WebSocket、SIP/SDP、Redis、MySQL、PostgreSQL、Kafka、Oracle）。
     Txs {
         /// 输入的 .pcap 或 .pcapng 文件路径
         path: PathBuf,
         /// 指定单条会话 ID（省略则遍历全部匹配会话）
         #[arg(long)]
         flow: Option<u64>,
-        /// 按协议筛选（http/grpc/ws/redis/mysql/pg/kafka/oracle）
+        /// 按协议筛选（http/grpc/ws/sip/sdp/redis/mysql/pg/kafka/oracle）
         #[arg(long)]
         protocol: Option<String>,
         /// 仅显示异常/报错事务

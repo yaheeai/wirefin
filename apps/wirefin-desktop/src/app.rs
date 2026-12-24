@@ -69,8 +69,8 @@ use crate::expert_info::{
 };
 use crate::flow_dissect::{
     FlowDeepAnalysis, PacketPayloadInspect, PacketTxRole, analyze_flow_deep,
-    find_correlated_dns_flow, find_flows_using_dns, is_pure_tcp_ack, packet_endpoints,
-    summarize_flow_meta,
+    find_correlated_dns_flow, find_correlated_sip_flows, find_flows_using_dns, is_pure_tcp_ack,
+    packet_endpoints, summarize_flow_meta,
 };
 use crate::i18n::{self, LanguagePreference, UiLang};
 use crate::layout_tree::{
@@ -7290,13 +7290,20 @@ impl WirefinApp {
         let excluded_hosts: Vec<String> = self.filter.excluded_hosts.iter().cloned().collect();
         let only_hosts: Vec<String> = self.filter.only_hosts.iter().cloned().collect();
 
-        // Cross-flow DNS correlation set for the currently selected flow
+        // Cross-flow DNS & SIP Call-ID correlation set for the currently selected flow
         let (linked_dns_id, linked_flow_ids): (Option<FlowId>, BTreeSet<FlowId>) =
             if let Some(cur) = self.current_flow() {
                 if cur.app_proto == AppProto::Dns {
                     (
                         None,
                         find_flows_using_dns(&self.flows, cur).into_iter().collect(),
+                    )
+                } else if cur.app_proto == AppProto::Sip {
+                    (
+                        find_correlated_dns_flow(&self.flows, cur),
+                        find_correlated_sip_flows(&self.flows, cur)
+                            .into_iter()
+                            .collect(),
                     )
                 } else {
                     (find_correlated_dns_flow(&self.flows, cur), BTreeSet::new())
@@ -8046,7 +8053,27 @@ impl WirefinApp {
                                     };
                                 },
                                 cx,
-                            )),
+                            ))
+                            .when(
+                                self.flows.iter().any(|f| f.app_proto == AppProto::Sip)
+                                    || self.filter.proto_filter == Some(AppProto::Sip),
+                                |row| {
+                                    row.child(self.filter_pill(
+                                        "f-sip",
+                                        "SIP",
+                                        self.filter.proto_filter == Some(AppProto::Sip),
+                                        |f| {
+                                            f.proto_filter =
+                                                if f.proto_filter == Some(AppProto::Sip) {
+                                                    None
+                                                } else {
+                                                    Some(AppProto::Sip)
+                                                };
+                                        },
+                                        cx,
+                                    ))
+                                },
+                            ),
                     )
                     .child(
                         segmented_track(pal)

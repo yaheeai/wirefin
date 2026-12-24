@@ -101,6 +101,48 @@ fn redact_tokens_in_line(line: &str) -> String {
             }
         }
 
+        // SDP SRTP inline keying material (`a=crypto:... inline:<base64key>`).
+        if bytes[i..].len() >= 7
+            && line[i..].is_char_boundary(7)
+            && line[i..i + 7].eq_ignore_ascii_case("inline:")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let key_start = i + 7;
+            let mut key_end = key_start;
+            while key_end < bytes.len()
+                && !bytes[key_end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[key_end],
+                    b'"' | b'\'' | b'|' | b';' | b',' | b'}' | b']'
+                )
+            {
+                key_end += 1;
+            }
+            if key_end > key_start {
+                out.push_str(&line[i..key_start]);
+                out.push_str("[REDACTED]");
+                i = key_end;
+                continue;
+            }
+        }
+
+        // SIP Digest auth response proof (`response="<hex>"`) if present outside redacted headers.
+        if bytes[i..].len() >= 10
+            && line[i..].is_char_boundary(10)
+            && line[i..i + 10].eq_ignore_ascii_case("response=\"")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let val_start = i + 10;
+            if let Some(rel_end) = line[val_start..].find('"')
+                && rel_end >= 8
+            {
+                out.push_str(&line[i..val_start]);
+                out.push_str("[REDACTED]\"");
+                i = val_start + rel_end + 1;
+                continue;
+            }
+        }
+
         // Inline JWT starting with `eyJ` anywhere (URL query, JSON string, key=value, etc.).
         if bytes[i..].starts_with(b"eyJ")
             && (i == 0 || !is_jwt_char(bytes[i - 1]))
@@ -178,5 +220,22 @@ mod tests {
         let out_jj = r.redact_text(&json_jwt);
         assert!(!out_jj.contains("eyJhbGci"));
         assert!(out_jj.contains(r#"{"token":"[REDACTED_JWT]"}"#));
+
+        // SIP Digest auth & SDP SRTP inline keying material
+        let sip_auth = "Authorization: Digest username=\"1002\", realm=\"pbx.local\", nonce=\"abc123\", response=\"deadbeef0123456789abcdef01234567\"";
+        let out_sip = r.redact_text(sip_auth);
+        assert!(!out_sip.contains("deadbeef"));
+        assert!(out_sip.contains("Authorization: [REDACTED]"));
+
+        let sdp_crypto = "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^20";
+        let out_sdp = r.redact_text(sdp_crypto);
+        assert!(!out_sdp.contains("WVNfX19"));
+        assert!(out_sdp.contains("inline:[REDACTED]|2^20"));
+
+        let inline_digest =
+            "Digest username=\"alice\", response=\"0123456789abcdef0123456789abcdef\"";
+        let out_digest = r.redact_text(inline_digest);
+        assert!(!out_digest.contains("0123456789abcdef"));
+        assert!(out_digest.contains("response=\"[REDACTED]\""));
     }
 }

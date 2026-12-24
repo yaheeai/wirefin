@@ -273,6 +273,7 @@ pub fn proto_badge_colors(proto: AppProto, dark: bool) -> (Hsla, Hsla, Hsla) {
         AppProto::Https | AppProto::Tls => 262. / 360.,
         AppProto::Http1 => 205. / 360.,
         AppProto::Dns => 36. / 360.,
+        AppProto::Sip => 142. / 360.,
         AppProto::WebSocket => 312. / 360.,
         AppProto::Grpc => 176. / 360.,
         AppProto::Redis => 4. / 360.,

@@ -98,6 +98,7 @@ mod tests {
             retransmit_count: 0,
             out_of_order_count: 0,
             gap_count: 0,
+            is_datagram: false,
         }
     }
 
@@ -874,5 +875,118 @@ mod tests {
         assert!(!after.contains("mcp-wirefin"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_tools_dissect_udp_5088_sip_sdp_and_correlate_call_ids() {
+        use std::sync::Arc;
+        use wirefin_core::{LinkType, PacketId, RawPacket};
+
+        let make_udp_raw =
+            |id: u64, ts_ms: u64, sip: [u8; 4], dip: [u8; 4], sp: u16, dp: u16, payload: &[u8]| {
+                let mut frame = Vec::new();
+                frame.extend_from_slice(&[0xaa; 6]);
+                frame.extend_from_slice(&[0xbb; 6]);
+                frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                let ip_len = (20 + 8 + payload.len()) as u16;
+                frame.push(0x45);
+                frame.push(0x00);
+                frame.extend_from_slice(&ip_len.to_be_bytes());
+                frame.extend_from_slice(&[0, 1, 0, 0, 64, 17, 0, 0]);
+                frame.extend_from_slice(&sip);
+                frame.extend_from_slice(&dip);
+                frame.extend_from_slice(&sp.to_be_bytes());
+                frame.extend_from_slice(&dp.to_be_bytes());
+                frame.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+                frame.extend_from_slice(&0u16.to_be_bytes());
+                frame.extend_from_slice(payload);
+                RawPacket {
+                    id: PacketId(id),
+                    timestamp_ns: 1_700_000_000_000_000_000 + ts_ms * 1_000_000,
+                    link_type: LinkType::Ethernet,
+                    wire_len: frame.len() as u32,
+                    data: Arc::from(frame),
+                    process: None,
+                    iface: None,
+                }
+            };
+
+        let sdp = "v=0\r\no=uac 1 1 IN IP4 10.0.0.10\r\ns=Talk\r\nc=IN IP4 10.0.0.10\r\nt=0 0\r\nm=audio 49170 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:SECRETKEYMATERIAL123456\r\n";
+        let inv1 = format!(
+            "INVITE sip:1002@pbx.local:5088 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.10:5088;branch=z9hG4bKmcp1\r\nFrom: <sip:1001@pbx.local>;tag=1\r\nTo: <sip:1002@pbx.local>\r\nCall-ID: mcp-call-5088@pbx.local\r\nCSeq: 1 INVITE\r\nAuthorization: Digest username=\"1001\", response=\"deadbeefdeadbeefdeadbeefdeadbeef\"\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        );
+        let err503 = "SIP/2.0 503 Service Unavailable\r\nVia: SIP/2.0/UDP 10.0.0.10:5088;branch=z9hG4bKmcp1\r\nFrom: <sip:1001@pbx.local>;tag=1\r\nTo: <sip:1002@pbx.local>;tag=2\r\nCall-ID: mcp-call-5088@pbx.local\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+        let leg2 = "INVITE sip:1002@10.0.0.20:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bKmcp2\r\nFrom: <sip:1001@pbx.local>;tag=1\r\nTo: <sip:1002@pbx.local>\r\nCall-ID: mcp-call-5088@pbx.local\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+
+        let mut srv = McpServer::new();
+        srv.load_packets(
+            "sip-5088.pcapng",
+            &[
+                make_udp_raw(
+                    1,
+                    0,
+                    [10, 0, 0, 10],
+                    [10, 0, 0, 2],
+                    5088,
+                    5088,
+                    inv1.as_bytes(),
+                ),
+                make_udp_raw(
+                    2,
+                    25,
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 10],
+                    5088,
+                    5088,
+                    err503.as_bytes(),
+                ),
+                make_udp_raw(
+                    3,
+                    40,
+                    [10, 0, 0, 2],
+                    [10, 0, 0, 20],
+                    5088,
+                    5060,
+                    leg2.as_bytes(),
+                ),
+            ],
+        );
+
+        let flows_json = srv
+            .call_tool_direct("list_flows", r#"{"protocol":"sip"}"#)
+            .expect("list_flows sip");
+        assert!(flows_json.contains("INVITE sip:1002@pbx.local:5088"));
+
+        let sdp_flows = srv
+            .call_tool_direct("list_flows", r#"{"protocol":"sdp"}"#)
+            .expect("list_flows sdp");
+        assert!(sdp_flows.contains("pbx.local"));
+
+        let txs_json = srv
+            .call_tool_direct("get_flow_transactions", r#"{"flow_id":1}"#)
+            .expect("get_flow_transactions");
+        assert!(txs_json.contains("\"protocol\": \"SIP\""));
+        assert!(txs_json.contains("503 Service Unavailable"));
+        assert!(txs_json.contains("PCMU"));
+        assert!(!txs_json.contains("deadbeefdeadbeef"));
+        assert!(!txs_json.contains("SECRETKEYMATERIAL123456"));
+
+        let expert_json = srv
+            .call_tool_direct("get_expert_findings", r#"{"protocol":"sip"}"#)
+            .expect("get_expert_findings");
+        assert!(expert_json.contains("503 Service Unavailable"));
+
+        let corr_json = srv
+            .call_tool_direct("get_dns_correlations", r#"{"flow_id":1}"#)
+            .expect("get_dns_correlations");
+        assert!(corr_json.contains("mcp-call-5088@pbx.local"));
+        assert!(corr_json.contains("\"flow_id\": 2"));
+
+        let stream_txt = srv
+            .call_tool_direct("follow_stream", r#"{"flow_id":1,"format":"text"}"#)
+            .expect("follow_stream");
+        assert!(stream_txt.contains("INVITE sip:1002@pbx.local:5088"));
+        assert!(!stream_txt.contains("SECRETKEYMATERIAL123456"));
     }
 }

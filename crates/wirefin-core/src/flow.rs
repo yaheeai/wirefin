@@ -39,6 +39,7 @@ pub enum AppProto {
     Postgres,
     Kafka,
     Oracle,
+    Sip,
     Tcp,
     Udp,
     Unknown,
@@ -58,6 +59,7 @@ impl AppProto {
             Self::Postgres => "PG",
             Self::Kafka => "Kafka",
             Self::Oracle => "Oracle",
+            Self::Sip => "SIP",
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
             Self::Unknown => "OTHER",
@@ -125,6 +127,7 @@ pub enum StageKind {
     TcpHandshake,
     TlsHandshake,
     HttpExchange { index: u32 },
+    SipExchange { index: u32 },
     DataTransfer,
     ConnectionClose,
 }
@@ -140,6 +143,8 @@ pub enum BreakKind {
     Timeout { retries: u32, elapsed_ms: u64 },
     /// TLS Fatal Alert aborted the handshake or session.
     TlsFatalAlert { code: u8, description: String },
+    /// SIP 408 / 5xx / 6xx error response.
+    SipError { status: u16, reason: String },
 }
 
 /// Explicit break marker rendered as a dashed row at the end of a failed stage.

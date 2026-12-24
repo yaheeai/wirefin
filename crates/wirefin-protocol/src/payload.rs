@@ -34,6 +34,8 @@ pub struct ReassembledStream {
     pub retransmit_count: usize,
     pub out_of_order_count: usize,
     pub gap_count: usize,
+    /// True for datagram-oriented transports (e.g. UDP) where each segment is an independent message.
+    pub is_datagram: bool,
 }
 
 impl ReassembledStream {

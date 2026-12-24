@@ -928,6 +928,7 @@ mod tests {
             retransmit_count: 0,
             out_of_order_count: 0,
             gap_count: 0,
+            is_datagram: false,
         }
     }
 

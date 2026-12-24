@@ -11,7 +11,7 @@ use wirefin_core::{
 use wirefin_protocol::{
     DecodedPayload, H2FrameSummary, HttpMessage, HttpTransaction, ProtocolKind,
     ProtocolMessageSide, ProtocolTransaction, ReassembledStream, StreamSegment, TxSeverity,
-    decode_payload, dissect_protocol_streams, extract_tcp_segment_info, reassemble_tcp_flow,
+    decode_payload, dissect_protocol_streams, extract_tcp_segment_info, reassemble_flow_streams,
 };
 
 use crate::tls_decrypt::TlsDecryptResult;
@@ -155,7 +155,21 @@ impl FlowDeepAnalysis {
     /// Returns the reassembled or decrypted bytes relevant to `pid` for the Hex multi-source tabs.
     pub fn reassembled_bytes_for_packet(&self, pkt: &DecodedPacket) -> Option<(&[u8], String)> {
         if let Some((_tx, side, is_req)) = self.protocol_side_for_packet(pkt.id) {
-            let stream = if is_req {
+            let stream = if self
+                .outbound_stream
+                .segments
+                .iter()
+                .any(|seg| seg.packet_id == pkt.id)
+            {
+                &self.outbound_stream
+            } else if self
+                .inbound_stream
+                .segments
+                .iter()
+                .any(|seg| seg.packet_id == pkt.id)
+            {
+                &self.inbound_stream
+            } else if is_req {
                 &self.outbound_stream
             } else {
                 &self.inbound_stream
@@ -351,9 +365,13 @@ impl FlowDeepAnalysis {
             });
         }
 
-        // 3. Synthetic L7 layer for non-HTTP protocols (gRPC, WebSocket, Redis, MySQL, PG, Kafka, Oracle)
+        // 3. Synthetic L7 layer for non-HTTP protocols (gRPC, WebSocket, SIP, Redis, MySQL, PG, Kafka, Oracle).
+        // For cleartext single-frame SIP packets, frame-level L7 SIP + SDP layers already expose exact Hex spans.
         if let Some((tx, side, _is_req)) = self.protocol_side_for_packet(pid)
             && !matches!(tx.kind, ProtocolKind::Http1 | ProtocolKind::Http2)
+            && (tx.kind != ProtocolKind::Sip
+                || self.is_decrypted_stream
+                || side.packet_ids.len() > 1)
         {
             let (s, e) = side.stream_range;
             let range = ByteRange::new(s, e);
@@ -725,17 +743,16 @@ pub fn analyze_flow_deep(
         };
     }
 
-    // Cleartext TCP stream reassembly + multi-protocol L7 dissection
-    let tcp_streams = reassemble_tcp_flow(flow);
-    let dissected =
-        dissect_protocol_streams(&tcp_streams.outbound, &tcp_streams.inbound, "http", false);
+    // Cleartext TCP/UDP stream/datagram reassembly + multi-protocol L7 dissection (including UDP SIP)
+    let streams = reassemble_flow_streams(flow);
+    let dissected = dissect_protocol_streams(&streams.outbound, &streams.inbound, "http", false);
 
     FlowDeepAnalysis {
         decrypted_cipher: None,
         is_decrypted_stream: false,
         detected_protocol: dissected.detected_protocol,
-        outbound_stream: tcp_streams.outbound,
-        inbound_stream: tcp_streams.inbound,
+        outbound_stream: streams.outbound,
+        inbound_stream: streams.inbound,
         protocol_txs: dissected.transactions,
         transactions: dissected.http_transactions,
         h2_frames: dissected.h2_frames,
@@ -820,33 +837,65 @@ pub fn packet_endpoints(flow: &FlowChain, pkt: &DecodedPacket) -> (Endpoint, End
     }
 }
 
-/// Computes lightweight HTTP request count & highest-severity status code for the left Flows list.
+/// Computes lightweight HTTP/SIP request count & highest-severity status code for the left Flows list.
 pub fn summarize_flow_meta(flow: &FlowChain) -> FlowListMeta {
     let mut http_req_count = 0usize;
     let mut worst_http_status: Option<u16> = None;
 
     for st in &flow.stages {
-        if matches!(st.kind, StageKind::HttpExchange { .. }) {
+        if matches!(
+            st.kind,
+            StageKind::HttpExchange { .. } | StageKind::SipExchange { .. }
+        ) {
             http_req_count += 1;
         }
         for pkt in &st.packets {
             for layer in &pkt.layers {
-                if layer.level != LayerLevel::L7 || !layer.title.starts_with("HTTP") {
+                if layer.level != LayerLevel::L7 {
+                    continue;
+                }
+                let is_http = layer.title.starts_with("HTTP");
+                let is_sip = layer.title.starts_with("SIP");
+                if !is_http && !is_sip {
                     continue;
                 }
                 for field in &layer.fields {
                     if field.name == "Status" {
+                        let max_code = if is_sip { 699 } else { 599 };
                         if let Some(code) = field
                             .value
                             .split_whitespace()
                             .next()
                             .and_then(|tok| tok.parse::<u16>().ok())
-                            .filter(|&c| (100..=599).contains(&c))
+                            .filter(|&c| (100..=max_code).contains(&c))
                         {
+                            // Normal SIP 401/407 Digest auth challenges should not override a
+                            // harder error or look like a fatal failure when a 2xx succeeds.
+                            let is_sip_auth = is_sip && matches!(code, 401 | 407);
+                            let code_rank = |c: u16, sip_auth: bool| -> u8 {
+                                if c >= 500 || (is_sip && c == 408) {
+                                    4
+                                } else if c >= 400 && !sip_auth {
+                                    3
+                                } else if c >= 200 && c < 400 {
+                                    2
+                                } else if sip_auth {
+                                    1
+                                } else {
+                                    0
+                                }
+                            };
+                            let new_rank = code_rank(code, is_sip_auth);
                             worst_http_status = Some(match worst_http_status {
-                                Some(prev) if prev >= 400 && code < 400 => prev,
-                                Some(prev) if prev >= 500 && code < 500 => prev,
-                                _ => code,
+                                Some(prev) => {
+                                    let prev_auth = is_sip && matches!(prev, 401 | 407);
+                                    if code_rank(prev, prev_auth) > new_rank {
+                                        prev
+                                    } else {
+                                        code
+                                    }
+                                }
+                                None => code,
                             });
                         }
                     }
@@ -859,6 +908,55 @@ pub fn summarize_flow_meta(flow: &FlowChain) -> FlowListMeta {
         http_req_count,
         worst_http_status,
     }
+}
+
+/// Extracts all distinct SIP `Call-ID` values observed in `flow`.
+pub fn extract_sip_call_ids(flow: &FlowChain) -> Vec<String> {
+    let mut call_ids = Vec::new();
+    for st in &flow.stages {
+        for pkt in &st.packets {
+            for layer in &pkt.layers {
+                if layer.level != LayerLevel::L7 || !layer.title.starts_with("SIP") {
+                    continue;
+                }
+                for field in &layer.fields {
+                    if field.name.eq_ignore_ascii_case("Call-ID") {
+                        let val = field.value.trim();
+                        if !val.is_empty() && !call_ids.iter().any(|c| c == val) {
+                            call_ids.push(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    call_ids
+}
+
+/// Finds all sibling SIP flows that share at least one SIP `Call-ID` with `target`
+/// (correlating multi-leg dialogs across distinct UDP/TCP ports or proxy hops).
+pub fn find_correlated_sip_flows(flows: &[FlowChain], target: &FlowChain) -> Vec<FlowId> {
+    if target.app_proto != AppProto::Sip {
+        return Vec::new();
+    }
+    let target_cids = extract_sip_call_ids(target);
+    if target_cids.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for f in flows {
+        if f.id == target.id || f.app_proto != AppProto::Sip {
+            continue;
+        }
+        let other_cids = extract_sip_call_ids(f);
+        if other_cids
+            .iter()
+            .any(|cid| target_cids.iter().any(|t| t == cid))
+        {
+            out.push(f.id);
+        }
+    }
+    out
 }
 
 /// Extracts resolved IP addresses and queried domain names from a DNS flow.
@@ -1339,5 +1437,110 @@ mod tests {
         assert_eq!(ora_deep.detected_protocol, Some(ProtocolKind::Oracle));
         assert_eq!(ora_deep.protocol_txs.len(), 1);
         assert!(ora_deep.protocol_txs[0].target.contains("ORCLPDB1"));
+    }
+
+    #[test]
+    fn dissects_udp_5088_sip_sdp_and_correlates_cross_flow_call_ids() {
+        use wirefin_analyzer::analyze_packets;
+        use wirefin_core::{LinkType, RawPacket};
+
+        let make_udp_raw =
+            |id: u64, ts_ms: u64, sip: [u8; 4], dip: [u8; 4], sp: u16, dp: u16, payload: &[u8]| {
+                let mut frame = Vec::new();
+                frame.extend_from_slice(&[0xaa; 6]);
+                frame.extend_from_slice(&[0xbb; 6]);
+                frame.extend_from_slice(&0x0800u16.to_be_bytes());
+                let ip_len = (20 + 8 + payload.len()) as u16;
+                frame.push(0x45);
+                frame.push(0x00);
+                frame.extend_from_slice(&ip_len.to_be_bytes());
+                frame.extend_from_slice(&[0, 1, 0, 0, 64, 17, 0, 0]);
+                frame.extend_from_slice(&sip);
+                frame.extend_from_slice(&dip);
+                frame.extend_from_slice(&sp.to_be_bytes());
+                frame.extend_from_slice(&dp.to_be_bytes());
+                frame.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+                frame.extend_from_slice(&0u16.to_be_bytes());
+                frame.extend_from_slice(payload);
+                RawPacket {
+                    id: PacketId(id),
+                    timestamp_ns: 1_700_000_000_000_000_000 + ts_ms * 1_000_000,
+                    link_type: LinkType::Ethernet,
+                    wire_len: frame.len() as u32,
+                    data: Arc::from(frame),
+                    process: None,
+                    iface: None,
+                }
+            };
+
+        let sdp = "v=0\r\no=uac 1 1 IN IP4 10.0.0.10\r\ns=Talk\r\nc=IN IP4 10.0.0.10\r\nt=0 0\r\nm=audio 49170 RTP/AVP 0 8\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n";
+        let invite_leg1 = format!(
+            "INVITE sip:1002@pbx.local:5088 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.10:5088;branch=z9hG4bKleg1\r\nFrom: <sip:1001@pbx.local>;tag=a1\r\nTo: <sip:1002@pbx.local>\r\nCall-ID: shared-dialog-5088@pbx.local\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        );
+        let ok_leg1 = format!(
+            "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.0.0.10:5088;branch=z9hG4bKleg1\r\nFrom: <sip:1001@pbx.local>;tag=a1\r\nTo: <sip:1002@pbx.local>;tag=b2\r\nCall-ID: shared-dialog-5088@pbx.local\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        );
+        let invite_leg2 = "INVITE sip:1002@10.0.0.20:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bKleg2\r\nFrom: <sip:1001@pbx.local>;tag=a1\r\nTo: <sip:1002@pbx.local>\r\nCall-ID: shared-dialog-5088@pbx.local\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+
+        let raw = vec![
+            make_udp_raw(
+                1,
+                0,
+                [10, 0, 0, 10],
+                [10, 0, 0, 2],
+                5088,
+                5088,
+                invite_leg1.as_bytes(),
+            ),
+            make_udp_raw(
+                2,
+                35,
+                [10, 0, 0, 2],
+                [10, 0, 0, 10],
+                5088,
+                5088,
+                ok_leg1.as_bytes(),
+            ),
+            make_udp_raw(
+                3,
+                50,
+                [10, 0, 0, 2],
+                [10, 0, 0, 20],
+                5088,
+                5060,
+                invite_leg2.as_bytes(),
+            ),
+        ];
+
+        let flows = analyze_packets(&raw);
+        assert_eq!(flows.len(), 2);
+        assert_eq!(flows[0].app_proto, AppProto::Sip);
+        assert_eq!(flows[1].app_proto, AppProto::Sip);
+
+        // Deep UDP SIP dissection produces paired ProtocolTransaction with structured SDP JSON
+        let deep = analyze_flow_deep(&flows[0], None);
+        assert_eq!(deep.detected_protocol, Some(ProtocolKind::Sip));
+        assert_eq!(deep.protocol_txs.len(), 1);
+        assert_eq!(deep.protocol_txs[0].operation, "INVITE");
+        assert_eq!(deep.protocol_txs[0].status_text, "200 OK");
+        assert!(deep.extra_layers_for_packet(PacketId(1)).is_empty());
+
+        let inspect = deep
+            .packet_payload_for(&flows[0].stages[0].packets[0])
+            .expect("sip sdp payload");
+        assert!(matches!(inspect.payload, DecodedPayload::Json { .. }));
+        assert!(inspect.payload.formatted_text().unwrap().contains("PCMU"));
+
+        // Cross-flow Call-ID correlation links leg 1 and leg 2
+        assert_eq!(
+            find_correlated_sip_flows(&flows, &flows[0]),
+            vec![flows[1].id]
+        );
+        assert_eq!(
+            find_correlated_sip_flows(&flows, &flows[1]),
+            vec![flows[0].id]
+        );
     }
 }

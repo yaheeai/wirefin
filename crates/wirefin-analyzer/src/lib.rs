@@ -585,4 +585,354 @@ mod tests {
         // Note: UDP DNS timeout uses unanswered DNS retries; check flag/break when retrans triggered.
         assert_eq!(tflows[0].app_proto, wirefin_core::AppProto::Dns);
     }
+
+    fn eth_ipv4_udp(
+        id: u64,
+        ts_ns: u64,
+        src_ip: [u8; 4],
+        dst_ip: [u8; 4],
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+    ) -> RawPacket {
+        let mut udp = Vec::new();
+        udp.extend_from_slice(&sport.to_be_bytes());
+        udp.extend_from_slice(&dport.to_be_bytes());
+        udp.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&0u16.to_be_bytes());
+        udp.extend_from_slice(payload);
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0xaa; 6]);
+        frame.extend_from_slice(&[0xbb; 6]);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        frame.push(0x45);
+        frame.push(0x00);
+        frame.extend_from_slice(&((20 + udp.len()) as u16).to_be_bytes());
+        frame.extend_from_slice(&[0, 1, 0, 0, 64, 17, 0, 0]);
+        frame.extend_from_slice(&src_ip);
+        frame.extend_from_slice(&dst_ip);
+        frame.extend_from_slice(&udp);
+        let len = frame.len() as u32;
+        RawPacket {
+            id: PacketId(id),
+            timestamp_ns: ts_ns,
+            link_type: LinkType::Ethernet,
+            wire_len: len,
+            data: Arc::from(frame),
+            process: None,
+            iface: Some("en0".to_string()),
+        }
+    }
+
+    #[test]
+    fn sip_udp_5088_register_401_then_200_no_false_error() {
+        let c = [10, 0, 0, 2];
+        let s = [10, 0, 0, 10];
+        let t0 = 10_000_000_000u64;
+        let pkts = vec![
+            eth_ipv4_udp(
+                1,
+                t0,
+                c,
+                s,
+                5088,
+                5060,
+                b"REGISTER sip:pbx.local:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-reg1\r\nFrom: <sip:1001@pbx.local>;tag=a1\r\nTo: <sip:1001@pbx.local>\r\nCall-ID: reg-call-1\r\nCSeq: 1 REGISTER\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(
+                2,
+                t0 + 10_000_000,
+                s,
+                c,
+                5060,
+                5088,
+                b"SIP/2.0 401 Unauthorized\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-reg1\r\nFrom: <sip:1001@pbx.local>;tag=a1\r\nTo: <sip:1001@pbx.local>;tag=b1\r\nCall-ID: reg-call-1\r\nCSeq: 1 REGISTER\r\nWWW-Authenticate: Digest realm=\"pbx.local\", nonce=\"abc\"\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(
+                3,
+                t0 + 20_000_000,
+                c,
+                s,
+                5088,
+                5060,
+                b"REGISTER sip:pbx.local:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-reg2\r\nFrom: <sip:1001@pbx.local>;tag=a1\r\nTo: <sip:1001@pbx.local>\r\nCall-ID: reg-call-1\r\nCSeq: 2 REGISTER\r\nAuthorization: Digest username=\"1001\", realm=\"pbx.local\", nonce=\"abc\"\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(
+                4,
+                t0 + 30_000_000,
+                s,
+                c,
+                5060,
+                5088,
+                b"SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-reg2\r\nFrom: <sip:1001@pbx.local>;tag=a1\r\nTo: <sip:1001@pbx.local>;tag=b2\r\nCall-ID: reg-call-1\r\nCSeq: 2 REGISTER\r\nContent-Length: 0\r\n\r\n",
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(flows.len(), 1);
+        let flow = &flows[0];
+        assert_eq!(flow.app_proto, wirefin_core::AppProto::Sip);
+        assert_eq!(flow.service_name, "pbx.local");
+        // 401 Digest challenge is normal auth, NOT a flow error.
+        assert_eq!(flow.severity, Severity::Ok);
+        assert!(flow.flag_text.is_none());
+        assert_eq!(flow.stages.len(), 2);
+        assert_eq!(
+            flow.stages[0].packets[0].pair_id,
+            flow.stages[0].packets[1].pair_id
+        );
+        assert_eq!(
+            flow.stages[1].packets[0].pair_id,
+            flow.stages[1].packets[1].pair_id
+        );
+
+        let streams = wirefin_protocol::reassemble_flow_streams(flow);
+        assert!(streams.outbound.is_datagram);
+        assert!(streams.inbound.is_datagram);
+        let out = wirefin_protocol::dissect_protocol_streams(
+            &streams.outbound,
+            &streams.inbound,
+            "sip",
+            false,
+        );
+        assert_eq!(
+            out.detected_protocol,
+            Some(wirefin_protocol::ProtocolKind::Sip)
+        );
+        assert_eq!(out.transactions.len(), 2);
+        assert_eq!(out.transactions[0].status_text, "401 Unauthorized");
+        assert_eq!(
+            out.transactions[0].severity,
+            wirefin_protocol::TxSeverity::Warn
+        );
+        assert_eq!(out.transactions[1].status_text, "200 OK");
+        assert_eq!(
+            out.transactions[1].severity,
+            wirefin_protocol::TxSeverity::Ok
+        );
+    }
+
+    #[test]
+    fn sip_udp_5088_invite_sdp_gb28181_provisional_ack_bye() {
+        let c = [10, 0, 0, 2];
+        let s = [10, 0, 0, 10];
+        let t0 = 20_000_000_000u64;
+        let sdp_offer = concat!(
+            "v=0\r\n",
+            "o=1001 0 0 IN IP4 10.0.0.2\r\n",
+            "s=Play\r\n",
+            "c=IN IP4 10.0.0.2\r\n",
+            "t=0 0\r\n",
+            "m=audio 49170 RTP/AVP 0 8\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+            "a=sendrecv\r\n",
+            "m=video 30000 RTP/AVP 96 98\r\n",
+            "a=rtpmap:96 PS/90000\r\n",
+            "a=rtpmap:98 H264/90000\r\n",
+            "a=fmtp:98 profile-level-id=42001f\r\n",
+            "a=recvonly\r\n",
+            "y=0100000001\r\n",
+            "f=v/2/5/25/1/1000a///\r\n"
+        );
+        let sdp_answer = "v=0\r\no=1002 0 0 IN IP4 10.0.0.10\r\ns=Play\r\nc=IN IP4 10.0.0.10\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+
+        let invite = format!(
+            "INVITE sip:1002@pbx.local:5088 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-inv1\r\nFrom: <sip:1001@pbx.local>;tag=t1\r\nTo: <sip:1002@pbx.local>\r\nCall-ID: inv-call-1\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp_offer}",
+            sdp_offer.len()
+        );
+        let ok = format!(
+            "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-inv1\r\nFrom: <sip:1001@pbx.local>;tag=t1\r\nTo: <sip:1002@pbx.local>;tag=t2\r\nCall-ID: inv-call-1\r\nCSeq: 1 INVITE\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp_answer}",
+            sdp_answer.len()
+        );
+
+        let pkts = vec![
+            eth_ipv4_udp(1, t0, c, s, 5088, 5088, invite.as_bytes()),
+            eth_ipv4_udp(
+                2,
+                t0 + 5_000_000,
+                s,
+                c,
+                5088,
+                5088,
+                b"SIP/2.0 100 Trying\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-inv1\r\nCall-ID: inv-call-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(
+                3,
+                t0 + 20_000_000,
+                s,
+                c,
+                5088,
+                5088,
+                b"SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-inv1\r\nCall-ID: inv-call-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(4, t0 + 50_000_000, s, c, 5088, 5088, ok.as_bytes()),
+            eth_ipv4_udp(
+                5,
+                t0 + 55_000_000,
+                c,
+                s,
+                5088,
+                5088,
+                b"ACK sip:1002@pbx.local:5088 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-ack1\r\nCall-ID: inv-call-1\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(
+                6,
+                t0 + 200_000_000,
+                c,
+                s,
+                5088,
+                5088,
+                b"BYE sip:1002@pbx.local:5088 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-bye1\r\nCall-ID: inv-call-1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(
+                7,
+                t0 + 210_000_000,
+                s,
+                c,
+                5088,
+                5088,
+                b"SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-bye1\r\nCall-ID: inv-call-1\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n",
+            ),
+        ];
+
+        let flows = analyze_packets(&pkts);
+        assert_eq!(flows.len(), 1);
+        let flow = &flows[0];
+        assert_eq!(flow.app_proto, wirefin_core::AppProto::Sip);
+        assert_eq!(flow.severity, Severity::Ok);
+        // INVITE + 100 + 180 + 200 share the same pair_id!
+        let inv_stage = &flow.stages[0];
+        assert_eq!(inv_stage.packets.len(), 4);
+        let pid = inv_stage.packets[0].pair_id.expect("invite pair_id");
+        assert!(inv_stage.packets.iter().all(|p| p.pair_id == Some(pid)));
+
+        // Top-down layer order on INVITE: L7 SDP -> L7 SIP -> L4 UDP -> L3 IPv4 -> L2 -> L1
+        let inv_pkt = &inv_stage.packets[0];
+        assert!(
+            inv_pkt.layers[0]
+                .title
+                .starts_with("SDP (Session Description)")
+        );
+        assert!(inv_pkt.layers[1].title.starts_with("SIP (Request)"));
+        // Hex linkage inside SDP `y=0100000001`
+        let y_pos = inv_pkt
+            .raw_bytes
+            .windows(12)
+            .position(|w| w == b"y=0100000001")
+            .expect("y= bytes in raw frame");
+        let hit = inv_pkt
+            .resolve_hex_offset(y_pos + 2)
+            .expect("hex hit inside SDP");
+        assert_eq!(hit.field_name.as_deref(), Some("GB/T 28181 SSRC (y=)"));
+
+        // Stream dissection produces 3 transactions: INVITE (100->180->200), ACK, BYE (200)
+        let streams = wirefin_protocol::reassemble_flow_streams(flow);
+        let out = wirefin_protocol::dissect_protocol_streams(
+            &streams.outbound,
+            &streams.inbound,
+            "sip",
+            false,
+        );
+        assert_eq!(out.transactions.len(), 3);
+        let inv_tx = &out.transactions[0];
+        assert_eq!(inv_tx.operation, "INVITE");
+        assert_eq!(inv_tx.status_text, "200 OK");
+        assert_eq!(inv_tx.duration_ns, Some(50_000_000));
+        assert!(inv_tx.badges.iter().any(|b| b == "100→180→200"));
+        let req_json = inv_tx.request.as_ref().unwrap().payload.to_json_value();
+        assert_eq!(req_json["gb28181"]["ssrc"], "0100000001");
+        assert_eq!(req_json["media"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sip_udp_5088_503_error_and_unanswered_timeout() {
+        let c = [10, 0, 0, 2];
+        let s = [10, 0, 0, 10];
+        let t0 = 30_000_000_000u64;
+
+        // 503 Service Unavailable
+        let err_pkts = vec![
+            eth_ipv4_udp(
+                1,
+                t0,
+                c,
+                s,
+                5088,
+                5060,
+                b"INVITE sip:1002@pbx.local SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-503\r\nCall-ID: err-503\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n",
+            ),
+            eth_ipv4_udp(
+                2,
+                t0 + 15_000_000,
+                s,
+                c,
+                5060,
+                5088,
+                b"SIP/2.0 503 Service Unavailable\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-503\r\nCall-ID: err-503\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n",
+            ),
+        ];
+        let err_flows = analyze_packets(&err_pkts);
+        assert_eq!(err_flows[0].severity, Severity::Error);
+        assert_eq!(
+            err_flows[0].stages[0].break_event.as_ref().map(|b| &b.kind),
+            Some(&BreakKind::SipError {
+                status: 503,
+                reason: "Service Unavailable".to_string()
+            })
+        );
+
+        // Retransmitted 3x with no reply over 2s -> Timeout
+        let inv = b"INVITE sip:1002@pbx.local SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5088;branch=z9hG4bK-to\r\nCall-ID: timeout-1\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+        let to_pkts = vec![
+            eth_ipv4_udp(10, t0, c, s, 5088, 5060, inv),
+            eth_ipv4_udp(11, t0 + 500_000_000, c, s, 5088, 5060, inv),
+            eth_ipv4_udp(12, t0 + 2_000_000_000, c, s, 5088, 5060, inv),
+        ];
+        let to_flows = analyze_packets(&to_pkts);
+        assert_eq!(to_flows[0].severity, Severity::Error);
+        assert_eq!(to_flows[0].flag_text.as_deref(), Some("TIMEOUT"));
+        assert!(matches!(
+            to_flows[0]
+                .stages
+                .last()
+                .unwrap()
+                .break_event
+                .as_ref()
+                .map(|b| &b.kind),
+            Some(BreakKind::Timeout { retries: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn non_sip_udp_5088_traffic_is_not_misclassified() {
+        let c = [10, 0, 0, 2];
+        let s = [10, 0, 0, 10];
+        let t0 = 40_000_000_000u64;
+        let pkts = vec![
+            eth_ipv4_udp(
+                1,
+                t0,
+                c,
+                s,
+                5088,
+                5088,
+                &[0x80, 0x00, 0x12, 0x34, 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4],
+            ),
+            eth_ipv4_udp(2, t0 + 1000, c, s, 5088, 5089, b"{\"event\":\"ping\"}"),
+            eth_ipv4_udp(
+                3,
+                t0 + 2000,
+                c,
+                s,
+                5088,
+                1900,
+                b"NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\r\n",
+            ),
+        ];
+        let flows = analyze_packets(&pkts);
+        for f in flows {
+            assert_ne!(f.app_proto, wirefin_core::AppProto::Sip);
+        }
+    }
 }

@@ -25,7 +25,7 @@ use wirefin_core::{
 };
 use wirefin_protocol::{
     DecodedPayload, ProtocolMessageSide, ProtocolTransaction, ReassembledStream,
-    StreamDissectOutput, TxSeverity, dissect_protocol_streams, reassemble_tcp_flow,
+    StreamDissectOutput, TxSeverity, dissect_protocol_streams, reassemble_flow_streams,
     truncate_preview,
 };
 
@@ -236,14 +236,14 @@ impl McpServer {
         self.dispatch_tool(name, Some(&parsed))
     }
 
-    /// Performs deep L7 protocol stream dissection for a flow (using decrypted streams if available).
+    /// Performs deep L7 protocol stream/datagram dissection for a flow (using decrypted streams if available).
     pub fn deep_dissect_flow(&self, flow: &FlowChain) -> StreamDissectOutput {
         if let Some((out, inp, _cipher)) = self.decrypted_streams.get(&flow.id) {
             let alpn_h2 = flow_hints_h2(flow);
             dissect_protocol_streams(out, inp, "https", alpn_h2)
         } else {
-            let tcp = reassemble_tcp_flow(flow);
-            dissect_protocol_streams(&tcp.outbound, &tcp.inbound, "http", false)
+            let streams = reassemble_flow_streams(flow);
+            dissect_protocol_streams(&streams.outbound, &streams.inbound, "http", false)
         }
     }
 
@@ -1402,13 +1402,46 @@ impl McpServer {
             })
             .collect();
 
-        let out = json!({
+        let mut out = json!({
             "flow_id": flow.id.0,
             "role": "client_flow",
             "service": self.redactor.redact_text(&flow.service_name),
             "server_ip": flow.key.server.ip.to_string(),
             "correlations": correlations,
         });
+        if flow.app_proto == AppProto::Sip {
+            let call_ids = extract_sip_call_ids(flow);
+            let sibling_flows: Vec<Value> = self
+                .flows
+                .iter()
+                .filter(|other| other.id != flow.id && other.app_proto == AppProto::Sip)
+                .filter(|other| {
+                    let other_cids = extract_sip_call_ids(other);
+                    other_cids.iter().any(|c| call_ids.iter().any(|t| t == c))
+                })
+                .map(|other| {
+                    json!({
+                        "flow_id": other.id.0,
+                        "transport": other.key.proto.to_string(),
+                        "client": other.key.client.to_string(),
+                        "server": other.key.server.to_string(),
+                        "title": self.redactor.redact_text(&other.title),
+                        "duration_ms": round_ms(other.duration_ms()),
+                        "severity": severity_label(other.severity),
+                    })
+                })
+                .collect();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "sip_call_ids".to_string(),
+                    Value::Array(call_ids.into_iter().map(Value::String).collect()),
+                );
+                obj.insert(
+                    "correlated_sip_flows".to_string(),
+                    Value::Array(sibling_flows),
+                );
+            }
+        }
         serde_json::to_string_pretty(&out).map_err(|e| format!("json serialize error: {e}"))
     }
 
@@ -1882,8 +1915,8 @@ impl McpServer {
         if let Some((out, inp, _)) = self.decrypted_streams.get(&flow.id) {
             (out.clone(), inp.clone())
         } else {
-            let tcp = reassemble_tcp_flow(flow);
-            (tcp.outbound, tcp.inbound)
+            let streams = reassemble_flow_streams(flow);
+            (streams.outbound, streams.inbound)
         }
     }
 
@@ -2026,6 +2059,27 @@ struct DnsCorrelation {
     time_before_flow_ms: f64,
 }
 
+fn extract_sip_call_ids(flow: &FlowChain) -> Vec<String> {
+    let mut call_ids = Vec::new();
+    for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()) {
+        for layer in pkt
+            .layers
+            .iter()
+            .filter(|l| l.level == LayerLevel::L7 && l.title.starts_with("SIP"))
+        {
+            for field in &layer.fields {
+                if field.name.eq_ignore_ascii_case("Call-ID") {
+                    let val = field.value.trim();
+                    if !val.is_empty() && !call_ids.iter().any(|c| c == val) {
+                        call_ids.push(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    call_ids
+}
+
 fn extract_dns_info(flow: &FlowChain) -> DnsFlowInfo {
     let mut query = String::new();
     let mut resolved_ips = Vec::new();
@@ -2083,6 +2137,13 @@ fn flow_matches_protocol(flow: &FlowChain, proto: &str) -> bool {
         "https" => flow.app_proto == AppProto::Https,
         "tls" | "ssl" | "tlcp" => matches!(flow.app_proto, AppProto::Tls | AppProto::Https),
         "dns" => flow.app_proto == AppProto::Dns,
+        "sip" | "sips" => flow.app_proto == AppProto::Sip,
+        "sdp" => flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
+            pkt.layers
+                .iter()
+                .any(|l| l.level == LayerLevel::L7 && l.title.starts_with("SDP"))
+                || pkt.summary.contains("SDP:")
+        }),
         "ws" | "websocket" => flow.app_proto == AppProto::WebSocket,
         "grpc" => flow.app_proto == AppProto::Grpc,
         "redis" => flow.app_proto == AppProto::Redis,
@@ -2457,7 +2518,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "get_flow_transactions",
-            "description": "Deeply dissect and return redacted L7 transactions (HTTP/1.1, HTTP/2, gRPC/Protobuf, WebSocket, Redis, MySQL, PostgreSQL, Kafka, Oracle) for one flow",
+            "description": "Deeply dissect and return redacted L7 transactions (HTTP/1.1, HTTP/2, gRPC/Protobuf, WebSocket, SIP/SDP, Redis, MySQL, PostgreSQL, Kafka, Oracle) for one flow",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -18,6 +18,7 @@ pub enum ProtocolKind {
     Postgres,
     Kafka,
     Oracle,
+    Sip,
 }
 
 impl ProtocolKind {
@@ -32,6 +33,7 @@ impl ProtocolKind {
             Self::Postgres => "PostgreSQL",
             Self::Kafka => "Kafka",
             Self::Oracle => "Oracle",
+            Self::Sip => "SIP",
         }
     }
 
@@ -45,6 +47,7 @@ impl ProtocolKind {
             Self::Postgres => AppProto::Postgres,
             Self::Kafka => AppProto::Kafka,
             Self::Oracle => AppProto::Oracle,
+            Self::Sip => AppProto::Sip,
         }
     }
 }

@@ -45,8 +45,18 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             next_flow_id += 1;
             order.push(canonical);
             let is_syn_only = parsed.tcp_flags.is_some_and(|f| f.syn() && !f.ack());
-            // Mid-stream captures may start on a server reply; prefer the lower port as server.
-            let (client, server) = if !is_syn_only && src.port < dst.port {
+            // Mid-stream captures may start on a server reply; prefer explicit SIP roles or lower port as server.
+            let (client, server) = if parsed.app_proto == AppProto::Sip {
+                if parsed.l7_meta.sip_method.is_some() {
+                    (src, dst)
+                } else if parsed.l7_meta.sip_status.is_some() {
+                    (dst, src)
+                } else if src.port < dst.port {
+                    (dst, src)
+                } else {
+                    (src, dst)
+                }
+            } else if !is_syn_only && src.port < dst.port {
                 (dst, src)
             } else {
                 (src, dst)
@@ -101,10 +111,14 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut tls_handshake_pair: Option<u64> = None;
     let mut dns_pending: HashMap<u16, u64> = HashMap::new();
     let mut http_pending: VecDeque<u64> = VecDeque::new();
+    let mut sip_pending: HashMap<(String, u32, String), (u64, u32)> = HashMap::new();
+    let mut seen_sip_msgs: HashSet<(bool, String, String, u32, String, Option<u16>)> =
+        HashSet::new();
     let mut seen_tcp_segs: HashSet<(bool, u32, usize)> = HashSet::new();
 
     let mut stages: Vec<FlowStage> = Vec::new();
     let mut http_index = 0u32;
+    let mut sip_index = 0u32;
     let mut saw_syn = false;
     let mut handshake_complete = false;
     let mut saw_fin = false;
@@ -114,6 +128,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let mut retrans_count = 0u32;
     let mut break_flag: Option<String> = None;
     let mut has_error = false;
+    let mut has_warn = false;
     let mut detected_service: Option<String> = None;
     let mut detected_app: Option<AppProto> = None;
     let mut title_hint: Option<String> = None;
@@ -147,6 +162,14 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             detected_service = Some(domain.clone());
             detected_app = Some(AppProto::Dns);
         }
+        if pkt.app_proto == AppProto::Sip {
+            detected_app = Some(AppProto::Sip);
+            if let Some(ref host) = pkt.l7_meta.sip_host
+                && detected_service.is_none()
+            {
+                detected_service = Some(host.clone());
+            }
+        }
         if pkt.app_proto == AppProto::WebSocket {
             detected_app = Some(AppProto::WebSocket);
         } else if pkt.app_proto == AppProto::Grpc {
@@ -169,6 +192,13 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
         if title_hint.is_none() {
             if let (Some(method), Some(path)) = (&pkt.l7_meta.http_method, &pkt.l7_meta.http_path) {
                 title_hint = Some(format!("{method} {path}"));
+            } else if let (Some(method), Some(uri)) =
+                (&pkt.l7_meta.sip_method, &pkt.l7_meta.sip_uri)
+            {
+                title_hint = Some(format!("{method} {uri}"));
+            } else if let Some(status) = pkt.l7_meta.sip_status {
+                let reason = pkt.l7_meta.sip_reason.as_deref().unwrap_or("");
+                title_hint = Some(format!("SIP {status} {reason}").trim().to_string());
             } else if let Some(ref domain) = pkt.l7_meta.dns_domain {
                 title_hint = Some(format!("DNS {domain}"));
             } else if matches!(
@@ -202,7 +232,10 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             retrans_count += 1;
         }
 
-        if pkt.tcp_flags.is_some_and(|f| f.rst()) || pkt.l7_meta.tls_alert_fatal.is_some() {
+        if pkt.tcp_flags.is_some_and(|f| f.rst())
+            || pkt.l7_meta.tls_alert_fatal.is_some()
+            || pkt.l7_meta.sip_status.is_some_and(|s| s >= 500 || s == 408)
+        {
             direction = Direction::Error;
             has_error = true;
         }
@@ -228,6 +261,98 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 }
             }
             StageKind::DnsLookup
+        } else if pkt.app_proto == AppProto::Sip {
+            let call_id = pkt.l7_meta.sip_call_id.clone().unwrap_or_default();
+            let cseq_num = pkt.l7_meta.sip_cseq_num.unwrap_or(0);
+            let cseq_method = pkt
+                .l7_meta
+                .sip_cseq_method
+                .clone()
+                .or_else(|| pkt.l7_meta.sip_method.clone())
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            let branch = pkt.l7_meta.sip_via_branch.clone().unwrap_or_default();
+            let corr_key = (call_id.clone(), cseq_num, cseq_method.clone());
+
+            if pkt.l7_meta.sip_method.is_some() {
+                let dedup_key = (
+                    is_client,
+                    branch,
+                    call_id,
+                    cseq_num,
+                    cseq_method.clone(),
+                    None,
+                );
+                let is_retrans = !seen_sip_msgs.insert(dedup_key);
+                if is_retrans {
+                    pkt.decoded.direction = Direction::Retransmission;
+                    retrans_count += 1;
+                    if let Some(&(pid, idx)) = sip_pending.get(&corr_key) {
+                        pkt.decoded.pair_id = Some(pid);
+                        StageKind::SipExchange { index: idx }
+                    } else {
+                        StageKind::SipExchange {
+                            index: sip_index.max(1),
+                        }
+                    }
+                } else {
+                    let pid = next_pair_id;
+                    next_pair_id += 1;
+                    sip_index += 1;
+                    pkt.decoded.pair_id = Some(pid);
+                    if !cseq_method.eq_ignore_ascii_case("ACK") {
+                        sip_pending.insert(corr_key, (pid, sip_index));
+                    }
+                    StageKind::SipExchange { index: sip_index }
+                }
+            } else if let Some(status) = pkt.l7_meta.sip_status {
+                let reason = pkt.l7_meta.sip_reason.clone().unwrap_or_default();
+                let dedup_key = (
+                    is_client,
+                    branch,
+                    call_id,
+                    cseq_num,
+                    cseq_method,
+                    Some(status),
+                );
+                if !seen_sip_msgs.insert(dedup_key) {
+                    pkt.decoded.direction = Direction::Retransmission;
+                    retrans_count += 1;
+                }
+                let matched = if status >= 200 {
+                    sip_pending.remove(&corr_key)
+                } else {
+                    sip_pending.get(&corr_key).copied()
+                };
+                if let Some((pid, _)) = matched {
+                    pkt.decoded.pair_id = Some(pid);
+                }
+                if status >= 500 || status == 408 {
+                    pkt.decoded.direction = Direction::Error;
+                    has_error = true;
+                    break_flag = Some(format!("SIP {status}"));
+                    break_event = Some(BreakEvent {
+                        kind: BreakKind::SipError {
+                            status,
+                            reason: reason.clone(),
+                        },
+                        summary: format!("SIP {status} {reason}").trim().to_string(),
+                        timestamp_ns: ts,
+                        rel_ns: pkt.decoded.rel_ns,
+                    });
+                } else if (400..500).contains(&status) && status != 401 && status != 407 {
+                    has_warn = true;
+                    if break_flag.is_none() {
+                        break_flag = Some(format!("SIP {status}"));
+                    }
+                }
+                let idx = matched.map(|(_, i)| i).unwrap_or_else(|| sip_index.max(1));
+                StageKind::SipExchange { index: idx }
+            } else {
+                StageKind::SipExchange {
+                    index: sip_index.max(1),
+                }
+            }
         } else if let Some(flags) = pkt.tcp_flags {
             if flags.syn() && !flags.ack() {
                 saw_syn = true;
@@ -394,6 +519,16 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                         stage.title = format!("{}  {badge}", stage.title);
                     }
                 }
+            } else if let StageKind::SipExchange { index } = stage.kind {
+                if let (Some(method), Some(uri)) = (&pkt.l7_meta.sip_method, &pkt.l7_meta.sip_uri) {
+                    let short_uri = truncate_stage_path(uri, 48);
+                    stage.title = format!("SIP #{index} · {method} {short_uri}");
+                } else if let Some(status) = pkt.l7_meta.sip_status {
+                    let badge = format!("[{status}]");
+                    if !stage.title.contains(&badge) {
+                        stage.title = format!("{}  {badge}", stage.title);
+                    }
+                }
             }
             if let Some(ev) = break_event {
                 stage.break_event = Some(ev);
@@ -402,9 +537,11 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
         }
     }
 
-    // Timeout break check for unanswered DNS/SYN retries spanning >= 1.5s.
+    // Timeout break check for unanswered DNS/SIP/SYN retries spanning >= 1.5s.
     let duration_ns = end_ns.saturating_sub(start_ns);
-    if (!dns_pending.is_empty() || (saw_syn && !handshake_complete && !has_error))
+    if (!dns_pending.is_empty()
+        || !sip_pending.is_empty()
+        || (saw_syn && !handshake_complete && !has_error))
         && retrans_count > 0
         && duration_ns >= TIMEOUT_THRESHOLD_NS
         && let Some(last_stage) = stages.last_mut()
@@ -433,7 +570,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let title = title_hint.unwrap_or_else(|| format!("{} {}", app_proto.label(), service_name));
     let severity = if has_error {
         Severity::Error
-    } else if retrans_count > 0 {
+    } else if has_warn || retrans_count > 0 {
         Severity::Warn
     } else {
         Severity::Ok
@@ -474,6 +611,7 @@ fn stage_title(kind: &StageKind) -> String {
         StageKind::TcpHandshake => "TCP Handshake".to_string(),
         StageKind::TlsHandshake => "TLS Handshake".to_string(),
         StageKind::HttpExchange { index } => format!("HTTP #{index}"),
+        StageKind::SipExchange { index } => format!("SIP #{index}"),
         StageKind::DataTransfer => "Data Transfer".to_string(),
         StageKind::ConnectionClose => "Connection Close".to_string(),
     }

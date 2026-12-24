@@ -47,6 +47,7 @@ pub enum ExpertCategory {
     TlsError,
     DnsError,
     HttpError,
+    SipError,
 }
 
 impl ExpertCategory {
@@ -59,6 +60,7 @@ impl ExpertCategory {
             Self::TlsError => "TLS",
             Self::DnsError => "DNS",
             Self::HttpError => "HTTP",
+            Self::SipError => "SIP",
         }
     }
 }
@@ -121,6 +123,40 @@ fn extract_http_error_status(summary: &str) -> Option<u16> {
     None
 }
 
+fn is_sip_packet(pkt: &DecodedPacket) -> bool {
+    pkt.layers
+        .iter()
+        .any(|l| l.level == wirefin_core::LayerLevel::L7 && l.title.starts_with("SIP"))
+        || pkt.summary.starts_with("SIP ")
+        || pkt.summary.starts_with("SIP/2.0 ")
+}
+
+fn extract_sip_error_status(pkt: &DecodedPacket) -> Option<u16> {
+    for layer in &pkt.layers {
+        if layer.level == wirefin_core::LayerLevel::L7 && layer.title.starts_with("SIP") {
+            for field in &layer.fields {
+                if field.name == "Status"
+                    && let Ok(code) = field.value.trim().parse::<u16>()
+                    && (400..=699).contains(&code)
+                {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    let lower = pkt.summary.to_ascii_lowercase();
+    if let Some(pos) = lower.find("sip/2.0 ") {
+        let code_str = lower[pos + "sip/2.0 ".len()..].split_whitespace().next()?;
+        if code_str.len() == 3 && code_str.bytes().all(|b| b.is_ascii_digit()) {
+            let code = code_str.parse::<u16>().ok()?;
+            if (400..=699).contains(&code) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
 /// Computes the packet's delta share of the flow's total duration (`0..=100`).
 pub fn latency_share_pct(delta_prev_ns: u64, flow_duration_ns: u64) -> Option<u32> {
     if flow_duration_ns == 0 || delta_prev_ns == 0 {
@@ -140,7 +176,38 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
     let lower = pkt.summary.to_ascii_lowercase();
 
     // 1. Protocol-level errors & warnings
-    if pkt.direction == Direction::Error
+    if let Some(code) = extract_sip_error_status(pkt) {
+        let (severity, title) = if code >= 500 {
+            (
+                ExpertSeverity::Error,
+                crate::tr_fmt!(
+                    "SIP {code} 服务端/全局错误",
+                    "SIP {code} Server/Global Error"
+                ),
+            )
+        } else if code == 408 {
+            (
+                ExpertSeverity::Error,
+                crate::tr_fmt!("SIP 408 请求超时", "SIP 408 Request Timeout"),
+            )
+        } else if matches!(code, 401 | 407) {
+            (
+                ExpertSeverity::Note,
+                crate::tr_fmt!("SIP {code} 鉴权挑战", "SIP {code} Auth Challenge"),
+            )
+        } else {
+            (
+                ExpertSeverity::Warning,
+                crate::tr_fmt!("SIP {code} 呼叫/客户端错误", "SIP {code} Client Error"),
+            )
+        };
+        findings.push(PacketFinding {
+            severity,
+            category: ExpertCategory::SipError,
+            title,
+            detail: pkt.summary.clone(),
+        });
+    } else if pkt.direction == Direction::Error
         || lower.contains("[rst")
         || lower.contains("timeout")
         || lower.contains("unreachable")
@@ -231,6 +298,8 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
             crate::tr_fmt!("TCP 零窗口", "TCP Zero Window")
         } else if lower.contains("dup ack") {
             crate::tr_fmt!("TCP 重复 ACK", "TCP Duplicate ACK")
+        } else if is_sip_packet(pkt) {
+            crate::tr_fmt!("SIP 重传", "SIP Retransmission")
         } else {
             crate::tr_fmt!("TCP 重传", "TCP Retransmission")
         };
@@ -429,5 +498,41 @@ mod tests {
         // Error (Severe Latency 600ms) sorts before Warning (Retransmission)
         assert_eq!(findings[0].severity, ExpertSeverity::Error);
         assert_eq!(findings[1].severity, ExpertSeverity::Warning);
+    }
+
+    #[test]
+    fn diagnoses_sip_auth_challenge_errors_and_retransmissions() {
+        let auth = dummy_pkt(
+            Direction::Inbound,
+            "SIP/2.0 401 Unauthorized (REGISTER)",
+            12,
+        );
+        let f_auth = diagnose_packet(&auth, 50_000_000);
+        assert_eq!(f_auth.len(), 1);
+        assert_eq!(f_auth[0].category, ExpertCategory::SipError);
+        assert_eq!(f_auth[0].severity, ExpertSeverity::Note);
+
+        let busy = dummy_pkt(Direction::Inbound, "SIP/2.0 486 Busy Here (INVITE)", 15);
+        let f_busy = diagnose_packet(&busy, 50_000_000);
+        assert_eq!(f_busy[0].category, ExpertCategory::SipError);
+        assert_eq!(f_busy[0].severity, ExpertSeverity::Warning);
+
+        let err503 = dummy_pkt(
+            Direction::Error,
+            "SIP/2.0 503 Service Unavailable (INVITE)",
+            20,
+        );
+        let f_503 = diagnose_packet(&err503, 50_000_000);
+        assert_eq!(f_503[0].category, ExpertCategory::SipError);
+        assert_eq!(f_503[0].severity, ExpertSeverity::Error);
+
+        let retrans = dummy_pkt(
+            Direction::Retransmission,
+            "SIP INVITE sip:1002@pbx.local",
+            20,
+        );
+        let f_ret = diagnose_packet(&retrans, 50_000_000);
+        assert_eq!(f_ret[0].category, ExpertCategory::Retransmission);
+        assert!(f_ret[0].title.contains("SIP"));
     }
 }

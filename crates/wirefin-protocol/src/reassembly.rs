@@ -319,6 +319,156 @@ pub fn reassemble_tcp_flow(flow: &FlowChain) -> TcpFlowStreams {
     }
 }
 
+/// Extracts the exact UDP payload [`ByteRange`] inside `pkt.raw_bytes`.
+///
+/// Uses the UDP header `Length` field (when `>= 8`) and L3 length metadata when present
+/// so trailing Ethernet padding is excluded from the datagram slice.
+pub fn extract_udp_payload_range(pkt: &DecodedPacket) -> Option<ByteRange> {
+    let l4 = pkt
+        .layers
+        .iter()
+        .find(|layer| layer.level == LayerLevel::L4 && layer.title.starts_with("UDP"))?;
+
+    let raw_len = pkt.raw_bytes.len();
+    let payload_start = l4.byte_range.end.min(raw_len);
+    let l3_end = extract_l3_end(pkt).unwrap_or(raw_len).min(raw_len);
+
+    let udp_end = l4
+        .fields
+        .iter()
+        .find(|f| f.name == "Length")
+        .and_then(|f| f.value.trim().parse::<usize>().ok())
+        .filter(|&len| len >= 8)
+        .map(|len| l4.byte_range.start.saturating_add(len))
+        .unwrap_or(l3_end);
+
+    let payload_end = udp_end.min(l3_end).min(raw_len).max(payload_start);
+    Some(ByteRange::new(payload_start, payload_end))
+}
+
+fn extract_l4_source_port(pkt: &DecodedPacket) -> Option<u16> {
+    let l4 = pkt
+        .layers
+        .iter()
+        .find(|layer| layer.level == LayerLevel::L4)?;
+    l4.fields
+        .iter()
+        .find(|f| f.name == "Source Port")
+        .and_then(|f| f.value.trim().parse::<u16>().ok())
+}
+
+fn extract_l3_source_ip(pkt: &DecodedPacket) -> Option<std::net::IpAddr> {
+    let l3 = pkt
+        .layers
+        .iter()
+        .find(|layer| layer.level == LayerLevel::L3 && layer.source == ByteSource::Frame)?;
+    l3.fields
+        .iter()
+        .find(|f| f.name == "Source IP")
+        .and_then(|f| f.value.trim().parse::<std::net::IpAddr>().ok())
+}
+
+/// Collects UDP datagrams from a [`FlowChain`] into directional datagram streams.
+///
+/// Each non-empty UDP datagram is appended as its own [`StreamSegment`] with
+/// `is_datagram = true` so datagram-aware dissectors (like SIP over UDP) frame each
+/// datagram independently without stream-offset drift.
+pub fn reassemble_udp_flow(flow: &FlowChain) -> TcpFlowStreams {
+    let mut outbound = ReassembledStream {
+        direction: Some(Direction::Outbound),
+        is_datagram: true,
+        ..ReassembledStream::default()
+    };
+    let mut inbound = ReassembledStream {
+        direction: Some(Direction::Inbound),
+        is_datagram: true,
+        ..ReassembledStream::default()
+    };
+
+    for stage in &flow.stages {
+        for pkt in &stage.packets {
+            let Some(range) = extract_udp_payload_range(pkt) else {
+                continue;
+            };
+            if range.is_empty() {
+                continue;
+            }
+            let payload = &pkt.raw_bytes[range.start..range.end];
+            let direction = match pkt.direction {
+                Direction::Outbound => Direction::Outbound,
+                Direction::Inbound => Direction::Inbound,
+                Direction::Retransmission | Direction::Error => {
+                    let src_ip = extract_l3_source_ip(pkt);
+                    let src_port = extract_l4_source_port(pkt);
+                    if let (Some(ip), Some(port)) = (src_ip, src_port) {
+                        if ip == flow.key.client.ip && port == flow.key.client.port {
+                            Direction::Outbound
+                        } else if ip == flow.key.server.ip && port == flow.key.server.port {
+                            Direction::Inbound
+                        } else if port == flow.key.client.port {
+                            Direction::Outbound
+                        } else if port == flow.key.server.port {
+                            Direction::Inbound
+                        } else {
+                            Direction::Outbound
+                        }
+                    } else if let Some(port) = src_port {
+                        if port == flow.key.client.port {
+                            Direction::Outbound
+                        } else if port == flow.key.server.port {
+                            Direction::Inbound
+                        } else {
+                            Direction::Outbound
+                        }
+                    } else {
+                        Direction::Outbound
+                    }
+                }
+            };
+
+            let target = match direction {
+                Direction::Inbound => &mut inbound,
+                Direction::Outbound | Direction::Retransmission | Direction::Error => &mut outbound,
+            };
+
+            if pkt.direction == Direction::Retransmission {
+                target.retransmit_count += 1;
+            }
+
+            let remaining = MAX_REASSEMBLED_STREAM_BYTES.saturating_sub(target.bytes.len());
+            if remaining == 0 {
+                continue;
+            }
+            let take = payload.len().min(remaining);
+            if take == 0 {
+                continue;
+            }
+            let stream_start = target.bytes.len();
+            target.bytes.extend_from_slice(&payload[..take]);
+            let stream_end = target.bytes.len();
+            target.segments.push(StreamSegment {
+                packet_id: pkt.id,
+                frame_no: pkt.frame_no,
+                timestamp_ns: pkt.timestamp_ns,
+                stream_start,
+                stream_end,
+                frame_offset: range.start,
+            });
+        }
+    }
+
+    TcpFlowStreams { outbound, inbound }
+}
+
+/// Reassembles bidirectional streams for either UDP (datagram-framed) or TCP flows.
+pub fn reassemble_flow_streams(flow: &FlowChain) -> TcpFlowStreams {
+    if flow.key.proto == wirefin_core::TransportProto::Udp {
+        reassemble_udp_flow(flow)
+    } else {
+        reassemble_tcp_flow(flow)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
