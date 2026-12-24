@@ -455,12 +455,20 @@ pub fn dissect_lower_layers(
         0x0800 => dissect_ipv4(data, l3_offset, &mut layers)?,
         0x86DD => dissect_ipv6(data, l3_offset, &mut layers)?,
         0x0806 => {
-            dissect_arp(data, l3_offset, &mut layers);
+            let arp_ips = dissect_arp(data, l3_offset, &mut layers);
             let end = data.len();
+            let (src, dst, transport) = match arp_ips {
+                Some((sip, tip)) => (
+                    Some(Endpoint { ip: sip, port: 0 }),
+                    Some(Endpoint { ip: tip, port: 0 }),
+                    Some(TransportProto::Arp),
+                ),
+                None => (None, None, None),
+            };
             return Ok(LowerLayers {
-                src: None,
-                dst: None,
-                transport: None,
+                src,
+                dst,
+                transport,
                 tcp_flags: None,
                 tcp_seq: None,
                 tcp_ack: None,
@@ -500,6 +508,7 @@ pub fn dissect_lower_layers(
         6 => dissect_tcp(data, l4_offset, l3_end, src_ip, dst_ip, layers),
         17 => dissect_udp(data, l4_offset, l3_end, src_ip, dst_ip, layers),
         1 | 58 => dissect_icmp(data, l4_offset, l3_end, src_ip, dst_ip, proto_num, layers),
+        2 => dissect_igmp(data, l4_offset, l3_end, src_ip, dst_ip, layers),
         other => {
             layers.push(LayerNode {
                 level: LayerLevel::L4,
@@ -530,7 +539,11 @@ pub fn dissect_lower_layers(
     }
 }
 
-fn dissect_arp(data: &[u8], offset: usize, layers: &mut Vec<LayerNode>) {
+fn dissect_arp(
+    data: &[u8],
+    offset: usize,
+    layers: &mut Vec<LayerNode>,
+) -> Option<(IpAddr, IpAddr)> {
     let end = data.len();
     if data.len() < offset + 28 {
         layers.push(LayerNode {
@@ -540,7 +553,7 @@ fn dissect_arp(data: &[u8], offset: usize, layers: &mut Vec<LayerNode>) {
             source: ByteSource::Frame,
             fields: Vec::new(),
         });
-        return;
+        return None;
     }
     let htype = u16::from_be_bytes([data[offset], data[offset + 1]]);
     let ptype = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
@@ -582,6 +595,7 @@ fn dissect_arp(data: &[u8], offset: usize, layers: &mut Vec<LayerNode>) {
     ];
 
     let mut arp_end = offset + 8;
+    let mut arp_ips: Option<(IpAddr, IpAddr)> = None;
     let mut title = format!(
         "ARP ({})",
         match opcode {
@@ -606,6 +620,7 @@ fn dissect_arp(data: &[u8], offset: usize, layers: &mut Vec<LayerNode>) {
             data[offset + 26],
             data[offset + 27],
         );
+        arp_ips = Some((IpAddr::V4(sip), IpAddr::V4(tip)));
         let is_gratuitous = sip == tip;
         fields.push(FieldSpan {
             name: "Sender MAC".to_string(),
@@ -657,6 +672,111 @@ fn dissect_arp(data: &[u8], offset: usize, layers: &mut Vec<LayerNode>) {
         source: ByteSource::Frame,
         fields,
     });
+    arp_ips
+}
+
+fn dissect_igmp(
+    data: &[u8],
+    offset: usize,
+    l3_end: usize,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    mut layers: Vec<LayerNode>,
+) -> Result<LowerLayers, CoreError> {
+    let mut fields = Vec::new();
+    let mut title = "IGMP".to_string();
+    if l3_end >= offset + 4 && data.len() >= offset + 4 {
+        let igmp_type = data[offset];
+        let max_resp = data[offset + 1];
+        let checksum = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
+        let type_name = match igmp_type {
+            0x11 => "Membership Query",
+            0x12 => "v1 Membership Report",
+            0x16 => "v2 Membership Report",
+            0x17 => "v2 Leave Group",
+            0x22 => "v3 Membership Report",
+            _ => "Unknown",
+        };
+        fields.push(FieldSpan {
+            name: "Type".to_string(),
+            value: format!("0x{igmp_type:02x} ({type_name})"),
+            byte_range: ByteRange::new(offset, offset + 1),
+            source: ByteSource::Frame,
+        });
+        if igmp_type != 0x22 {
+            fields.push(FieldSpan {
+                name: "Max Resp Time".to_string(),
+                value: format!("{:.1} s (raw {max_resp})", f64::from(max_resp) / 10.0),
+                byte_range: ByteRange::new(offset + 1, offset + 2),
+                source: ByteSource::Frame,
+            });
+        }
+        fields.push(FieldSpan {
+            name: "Checksum".to_string(),
+            value: format!("0x{checksum:04x}"),
+            byte_range: ByteRange::new(offset + 2, offset + 4),
+            source: ByteSource::Frame,
+        });
+        if l3_end >= offset + 8 && data.len() >= offset + 8 {
+            if igmp_type == 0x22 {
+                let num_records = u16::from_be_bytes([data[offset + 6], data[offset + 7]]);
+                fields.push(FieldSpan {
+                    name: "Group Records".to_string(),
+                    value: num_records.to_string(),
+                    byte_range: ByteRange::new(offset + 6, offset + 8),
+                    source: ByteSource::Frame,
+                });
+                title = format!("IGMP ({type_name}, {num_records} records)");
+            } else {
+                let group = Ipv4Addr::new(
+                    data[offset + 4],
+                    data[offset + 5],
+                    data[offset + 6],
+                    data[offset + 7],
+                );
+                fields.push(FieldSpan {
+                    name: "Multicast Group".to_string(),
+                    value: group.to_string(),
+                    byte_range: ByteRange::new(offset + 4, offset + 8),
+                    source: ByteSource::Frame,
+                });
+                title = if group.is_unspecified() {
+                    format!("IGMP ({type_name})")
+                } else {
+                    format!("IGMP ({type_name} {group})")
+                };
+            }
+        } else {
+            title = format!("IGMP ({type_name})");
+        }
+    }
+
+    layers.push(LayerNode {
+        level: LayerLevel::L4,
+        title,
+        byte_range: ByteRange::new(offset, l3_end),
+        source: ByteSource::Frame,
+        fields,
+    });
+
+    Ok(LowerLayers {
+        src: Some(Endpoint {
+            ip: src_ip,
+            port: 0,
+        }),
+        dst: Some(Endpoint {
+            ip: dst_ip,
+            port: 0,
+        }),
+        transport: Some(TransportProto::Other(2)),
+        tcp_flags: None,
+        tcp_seq: None,
+        tcp_ack: None,
+        tcp_wscale: None,
+        tcp_mss: None,
+        l4_payload_range: ByteRange::new(l3_end, l3_end),
+        layers_bottom_up: layers,
+    })
 }
 
 fn unwrap_vlan_headers(

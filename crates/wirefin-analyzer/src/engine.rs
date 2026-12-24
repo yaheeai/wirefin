@@ -907,10 +907,33 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     let app_proto = detected_app.unwrap_or(match builder.key.proto {
         TransportProto::Tcp => AppProto::Tcp,
         TransportProto::Udp => AppProto::Udp,
-        _ => AppProto::Unknown,
+        TransportProto::Icmp => {
+            if builder.key.client.ip.is_ipv6() || builder.key.server.ip.is_ipv6() {
+                AppProto::Icmpv6
+            } else {
+                AppProto::Icmp
+            }
+        }
+        TransportProto::Arp => AppProto::Arp,
+        TransportProto::Other(2) => AppProto::Igmp,
+        TransportProto::Other(_) => AppProto::Unknown,
     });
     let service_name = detected_service.unwrap_or_else(|| builder.key.server.ip.to_string());
-    let title = title_hint.unwrap_or_else(|| format!("{} {}", app_proto.label(), service_name));
+    let title = title_hint.unwrap_or_else(|| {
+        if matches!(
+            app_proto,
+            AppProto::Icmp | AppProto::Icmpv6 | AppProto::Igmp | AppProto::Arp
+        ) && let Some(first_summary) = stages
+            .iter()
+            .flat_map(|s| &s.packets)
+            .map(|p| p.summary.as_str())
+            .find(|s| !s.is_empty())
+        {
+            first_summary.to_string()
+        } else {
+            format!("{} {}", app_proto.label(), service_name)
+        }
+    });
     let severity = if has_error {
         Severity::Error
     } else if has_warn || retrans_count > 0 {

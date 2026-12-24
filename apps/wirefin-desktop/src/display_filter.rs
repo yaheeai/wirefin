@@ -60,6 +60,8 @@ pub enum ProtoFilter {
     Rtcp,
     Arp,
     Icmp,
+    Icmpv6,
+    Igmp,
     WebSocket,
     Grpc,
     Redis,
@@ -151,12 +153,24 @@ impl FilterExpr {
                         .iter()
                         .any(|l| l.level == LayerLevel::L7 && l.title.starts_with("RTCP"))
                 }),
-                ProtoFilter::Arp => flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
-                    pkt.layers
-                        .iter()
-                        .any(|l| l.level == LayerLevel::L3 && l.title.starts_with("ARP"))
-                }),
-                ProtoFilter::Icmp => flow.key.proto == TransportProto::Icmp,
+                ProtoFilter::Arp => {
+                    matches!(flow.app_proto, AppProto::Arp)
+                        || flow.key.proto == TransportProto::Arp
+                        || flow.stages.iter().flat_map(|s| &s.packets).any(|pkt| {
+                            pkt.layers
+                                .iter()
+                                .any(|l| l.level == LayerLevel::L3 && l.title.starts_with("ARP"))
+                        })
+                }
+                ProtoFilter::Icmp => {
+                    flow.key.proto == TransportProto::Icmp
+                        || matches!(flow.app_proto, AppProto::Icmp | AppProto::Icmpv6)
+                }
+                ProtoFilter::Icmpv6 => matches!(flow.app_proto, AppProto::Icmpv6),
+                ProtoFilter::Igmp => {
+                    matches!(flow.app_proto, AppProto::Igmp)
+                        || flow.key.proto == TransportProto::Other(2)
+                }
                 ProtoFilter::WebSocket => matches!(flow.app_proto, AppProto::WebSocket),
                 ProtoFilter::Grpc => matches!(flow.app_proto, AppProto::Grpc),
                 ProtoFilter::Redis => matches!(flow.app_proto, AppProto::Redis),
@@ -502,6 +516,7 @@ fn looks_like_filter(input: &str) -> bool {
             | "arp"
             | "icmp"
             | "icmpv6"
+            | "igmp"
             | "ws"
             | "websocket"
             | "grpc"
@@ -638,7 +653,9 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         "rtp" => return Ok(FilterExpr::Proto(ProtoFilter::Rtp)),
         "rtcp" => return Ok(FilterExpr::Proto(ProtoFilter::Rtcp)),
         "arp" => return Ok(FilterExpr::Proto(ProtoFilter::Arp)),
-        "icmp" | "icmpv6" => return Ok(FilterExpr::Proto(ProtoFilter::Icmp)),
+        "icmp" => return Ok(FilterExpr::Proto(ProtoFilter::Icmp)),
+        "icmpv6" => return Ok(FilterExpr::Proto(ProtoFilter::Icmpv6)),
+        "igmp" => return Ok(FilterExpr::Proto(ProtoFilter::Igmp)),
         "ip.frag" | "ip.flags.mf" => return Ok(FilterExpr::IpFragmented(true)),
         "ws" | "websocket" => return Ok(FilterExpr::Proto(ProtoFilter::WebSocket)),
         "grpc" => return Ok(FilterExpr::Proto(ProtoFilter::Grpc)),
@@ -1072,6 +1089,24 @@ const FIELD_SPECS: &[FieldSpec] = &[
     FieldSpec {
         name: "icmp",
         desc: "仅 ICMP 诊断报文",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "icmpv6",
+        desc: "仅 ICMPv6 / NDP / MLD 流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "igmp",
+        desc: "仅 IGMP 组播控制流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "arp",
+        desc: "仅 ARP 地址解析流量",
         kind: FieldKind::BareProto,
         starter: false,
     },

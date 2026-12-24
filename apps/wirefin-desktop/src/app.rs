@@ -5430,11 +5430,147 @@ impl WirefinApp {
 
     fn render_menu_overlay(
         &self,
-        _menu_id: &'static str,
+        menu_id: &'static str,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pal = ui_palette(cx.theme().mode.is_dark());
+        if menu_id == "proto_filter" {
+            let mono = cx.theme().mono_font_family.clone();
+            let mut counts: std::collections::HashMap<AppProto, usize> =
+                std::collections::HashMap::new();
+            for f in &self.flows {
+                *counts.entry(f.app_proto).or_insert(0) += 1;
+            }
+            if let Some(active) = self.filter.proto_filter {
+                counts.entry(active).or_insert(0);
+            }
+            let mut entries: Vec<(AppProto, usize)> = counts.into_iter().collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.label().cmp(b.0.label())));
+
+            let anchor = self.flow_ctx_pos.unwrap_or(point(px(180.), px(120.)));
+            let item_count = (entries.len() + 1).clamp(2, 13);
+            let est_w = px(204.);
+            let est_h = estimate_menu_height(item_count, 1);
+            let placement =
+                compute_context_menu_placement(anchor, window.viewport_size(), est_w, est_h);
+
+            let mut list = v_flex().w_full();
+            if entries.is_empty() {
+                list = list.child(menu_item_shell(
+                    "pf-item-empty",
+                    "pf-grp-empty",
+                    self.t("filter.no_protocols"),
+                    None,
+                    mono.clone(),
+                    MenuItemStyle {
+                        disabled: true,
+                        reserve_icon_gutter: true,
+                        ..MenuItemStyle::default()
+                    },
+                    pal,
+                ));
+            } else {
+                for (proto, count) in entries {
+                    let is_active = self.filter.proto_filter == Some(proto);
+                    list = list.child(
+                        menu_item_shell(
+                            SharedString::from(format!("pf-item-{}", proto.label())),
+                            SharedString::from(format!("pf-grp-{}", proto.label())),
+                            SharedString::from(proto.label()),
+                            Some(SharedString::from(count.to_string())),
+                            mono.clone(),
+                            MenuItemStyle {
+                                checked: is_active,
+                                reserve_icon_gutter: true,
+                                ..MenuItemStyle::default()
+                            },
+                            pal,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_menu = None;
+                                this.flow_ctx_pos = None;
+                                this.filter.proto_filter =
+                                    if this.filter.proto_filter == Some(proto) {
+                                        None
+                                    } else {
+                                        Some(proto)
+                                    };
+                                this.reconcile_selection();
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+            }
+
+            let panel = menu_panel(pal, px(196.))
+                .absolute()
+                .left(placement.left)
+                .when_some(placement.top, |el, y| el.top(y))
+                .when_some(placement.bottom, |el, y| el.bottom(y))
+                .child(
+                    menu_item_shell(
+                        "pf-item-all",
+                        "pf-grp-all",
+                        self.t("filter.all_protocols"),
+                        Some(SharedString::from(self.flows.len().to_string())),
+                        mono,
+                        MenuItemStyle {
+                            checked: self.filter.proto_filter.is_none(),
+                            reserve_icon_gutter: true,
+                            ..MenuItemStyle::default()
+                        },
+                        pal,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _window, cx| {
+                            cx.stop_propagation();
+                            this.open_menu = None;
+                            this.flow_ctx_pos = None;
+                            this.filter.proto_filter = None;
+                            this.reconcile_selection();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(self.menu_sep(cx))
+                .child(
+                    div()
+                        .w_full()
+                        .h_auto()
+                        .max_h(px(320.))
+                        .overflow_y_scrollbar()
+                        .id("proto-filter-menu-scroll")
+                        .child(list),
+                );
+
+            return div()
+                .id("menu-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.close_menu(cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _window, cx| {
+                        cx.stop_propagation();
+                        this.close_menu(cx);
+                    }),
+                )
+                .child(panel);
+        }
+
         let cur_flow_id = self.current_flow().map(|f| f.id);
         let cur_host = self.current_flow().map(|f| f.service_name.clone());
         let host_only = cur_host.clone();
@@ -6051,7 +6187,7 @@ impl WirefinApp {
                             .text_size(tokens::FONT_COMPACT)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.muted)
-                            .child(crate::i18n::tr("抓包视图与样本操作")),
+                            .child(self.t("view.section.capture")),
                     )
                     .child(
                         h_flex()
@@ -6151,46 +6287,6 @@ impl WirefinApp {
                                             }),
                                         ),
                                     ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .p(px(12.))
-                            .justify_between()
-                            .items_center()
-                            .rounded(tokens::RADIUS_LG)
-                            .border_1()
-                            .border_color(pal.border)
-                            .bg(pal.surface)
-                            .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(tokens::FONT_COMPACT)
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(pal.fg)
-                                            .child(crate::i18n::tr("演示样本与本地文件")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(tokens::FONT_COMPACT)
-                                            .text_color(pal.muted)
-                                            .child(SharedString::from(self.source_label.clone())),
-                                    ),
-                            )
-                            .child(
-                                h_flex().gap_2().child(
-                                    Button::new("view-clear-filters")
-                                        .ghost()
-                                        .small()
-                                        .label(crate::i18n::tr("清除筛选"))
-                                        .on_click(cx.listener(|this, _, _window, cx| {
-                                            this.filter.clear_all();
-                                            this.reconcile_selection();
-                                            cx.notify();
-                                        })),
-                                ),
                             ),
                     ),
             )
@@ -8273,59 +8369,55 @@ impl WirefinApp {
                                 },
                                 cx,
                             ))
-                            .child(self.filter_pill(
-                                "f-dns",
-                                "DNS",
-                                self.filter.proto_filter == Some(AppProto::Dns),
-                                |f| {
-                                    f.proto_filter = if f.proto_filter == Some(AppProto::Dns) {
-                                        None
+                            .child({
+                                let more_proto = self
+                                    .filter
+                                    .proto_filter
+                                    .filter(|p| !matches!(p, AppProto::Http1 | AppProto::Https));
+                                let menu_open = self.open_menu == Some("proto_filter");
+                                let active = more_proto.is_some() || menu_open;
+                                let label = match more_proto {
+                                    Some(p) => format!("{} ▾", p.label()),
+                                    None => format!("{} ▾", self.t("filter.more")),
+                                };
+                                div()
+                                    .id("f-more-proto")
+                                    .flex_1()
+                                    .h(px(26.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(tokens::RADIUS_MD)
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_size(tokens::FONT_CAPTION)
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
                                     } else {
-                                        Some(AppProto::Dns)
-                                    };
-                                },
-                                cx,
-                            ))
-                            .when(
-                                self.flows.iter().any(|f| f.app_proto == AppProto::Sip)
-                                    || self.filter.proto_filter == Some(AppProto::Sip),
-                                |row| {
-                                    row.child(self.filter_pill(
-                                        "f-sip",
-                                        "SIP",
-                                        self.filter.proto_filter == Some(AppProto::Sip),
-                                        |f| {
-                                            f.proto_filter =
-                                                if f.proto_filter == Some(AppProto::Sip) {
-                                                    None
-                                                } else {
-                                                    Some(AppProto::Sip)
-                                                };
-                                        },
-                                        cx,
-                                    ))
-                                },
-                            )
-                            .when(
-                                self.flows.iter().any(|f| f.app_proto == AppProto::Rtp)
-                                    || self.filter.proto_filter == Some(AppProto::Rtp),
-                                |row| {
-                                    row.child(self.filter_pill(
-                                        "f-rtp",
-                                        "RTP",
-                                        self.filter.proto_filter == Some(AppProto::Rtp),
-                                        |f| {
-                                            f.proto_filter =
-                                                if f.proto_filter == Some(AppProto::Rtp) {
-                                                    None
-                                                } else {
-                                                    Some(AppProto::Rtp)
-                                                };
-                                        },
-                                        cx,
-                                    ))
-                                },
-                            ),
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active { pal.fg } else { pal.muted })
+                                    .bg(if active { pal.surface } else { pal.transparent })
+                                    .border_1()
+                                    .border_color(if active { pal.border } else { pal.transparent })
+                                    .when(active, |el| el.shadow_xs())
+                                    .hover(|s| s.text_color(pal.fg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            if this.open_menu == Some("proto_filter") {
+                                                this.close_menu(cx);
+                                            } else {
+                                                this.flow_ctx_pos = Some(ev.position);
+                                                this.open_menu = Some("proto_filter");
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(SharedString::from(label))
+                            }),
                     )
                     .child(
                         segmented_track(pal)

@@ -2236,6 +2236,18 @@ fn flow_matches_protocol(flow: &FlowChain, proto: &str) -> bool {
         "pg" | "postgres" | "postgresql" => flow.app_proto == AppProto::Postgres,
         "kafka" => flow.app_proto == AppProto::Kafka,
         "oracle" | "tns" => flow.app_proto == AppProto::Oracle,
+        "icmp" => {
+            matches!(flow.app_proto, AppProto::Icmp | AppProto::Icmpv6)
+                || flow.key.proto == wirefin_core::TransportProto::Icmp
+        }
+        "icmpv6" => flow.app_proto == AppProto::Icmpv6,
+        "igmp" => {
+            flow.app_proto == AppProto::Igmp
+                || flow.key.proto == wirefin_core::TransportProto::Other(2)
+        }
+        "arp" => {
+            flow.app_proto == AppProto::Arp || flow.key.proto == wirefin_core::TransportProto::Arp
+        }
         "tcp" => flow.key.proto == wirefin_core::TransportProto::Tcp,
         "udp" => flow.key.proto == wirefin_core::TransportProto::Udp,
         other => flow.app_proto.label().to_ascii_lowercase() == other,

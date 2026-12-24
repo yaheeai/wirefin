@@ -296,7 +296,16 @@ pub fn parse_packet(
                 .unwrap_or_else(|| match transport {
                     TransportProto::Tcp => AppProto::Tcp,
                     TransportProto::Udp => AppProto::Udp,
-                    _ => AppProto::Unknown,
+                    TransportProto::Icmp => {
+                        if src.ip.is_ipv6() || dst.ip.is_ipv6() {
+                            AppProto::Icmpv6
+                        } else {
+                            AppProto::Icmp
+                        }
+                    }
+                    TransportProto::Arp => AppProto::Arp,
+                    TransportProto::Other(2) => AppProto::Igmp,
+                    TransportProto::Other(_) => AppProto::Unknown,
                 });
             (out, proto)
         }
@@ -327,6 +336,20 @@ pub fn parse_packet(
                     lower.l4_payload_range.len()
                 )
             }
+            (Some(TransportProto::Icmp | TransportProto::Other(2)), _, _, _) => lower
+                .layers_bottom_up
+                .iter()
+                .rev()
+                .find(|l| l.level == wirefin_core::LayerLevel::L4)
+                .map(|l| l.title.clone())
+                .unwrap_or_else(|| format!("{} ({}B)", app_proto.label(), raw.data.len())),
+            (Some(TransportProto::Arp), _, _, _) => lower
+                .layers_bottom_up
+                .iter()
+                .rev()
+                .find(|l| l.level == wirefin_core::LayerLevel::L3)
+                .map(|l| l.title.clone())
+                .unwrap_or_else(|| format!("ARP ({}B)", raw.data.len())),
             _ => format!("{} ({}B)", app_proto.label(), raw.data.len()),
         };
         (s, None, None, L7Meta::default())

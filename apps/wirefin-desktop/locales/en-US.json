@@ -49,6 +49,9 @@
 
   "filter.all": "All",
   "filter.errors": "Errors",
+  "filter.more": "More",
+  "filter.all_protocols": "All Protocols",
+  "filter.no_protocols": "No protocols yet",
 
   "detail.follow_stream": "Follow Stream",
   "detail.trend": "Trend",
@@ -105,7 +108,7 @@
   "view.theme.status_system_light": "Theme set to follow system (current: Light)",
   "view.theme.status_dark": "Theme switched to Dark",
   "view.theme.status_light": "Theme switched to Light",
-  "view.section.capture": "Capture View & Actions",
+  "view.section.capture": "Capture View",
   "view.time_mode.title": "Timeline Timestamp Format",
   "view.time_mode.prefix": "Current: ",
   "view.layer_fields.title": "Default Protocol Layer Fields",

@@ -11,6 +11,7 @@ pub enum TransportProto {
     Tcp,
     Udp,
     Icmp,
+    Arp,
     Other(u8),
 }
 
@@ -20,6 +21,7 @@ impl fmt::Display for TransportProto {
             Self::Tcp => f.write_str("TCP"),
             Self::Udp => f.write_str("UDP"),
             Self::Icmp => f.write_str("ICMP"),
+            Self::Arp => f.write_str("ARP"),
             Self::Other(n) => write!(f, "IP({n})"),
         }
     }
@@ -41,6 +43,10 @@ pub enum AppProto {
     Oracle,
     Sip,
     Rtp,
+    Icmp,
+    Icmpv6,
+    Igmp,
+    Arp,
     Tcp,
     Udp,
     Unknown,
@@ -62,6 +68,10 @@ impl AppProto {
             Self::Oracle => "Oracle",
             Self::Sip => "SIP",
             Self::Rtp => "RTP",
+            Self::Icmp => "ICMP",
+            Self::Icmpv6 => "ICMPv6",
+            Self::Igmp => "IGMP",
+            Self::Arp => "ARP",
             Self::Tcp => "TCP",
             Self::Udp => "UDP",
             Self::Unknown => "OTHER",

@@ -49,6 +49,9 @@
 
   "filter.all": "全部",
   "filter.errors": "异常",
+  "filter.more": "更多",
+  "filter.all_protocols": "全部协议",
+  "filter.no_protocols": "暂无捕获协议",
 
   "detail.follow_stream": "追踪流",
   "detail.trend": "趋势",
@@ -105,7 +108,7 @@
   "view.theme.status_system_light": "外观主题已设为跟随系统（当前：浅色）",
   "view.theme.status_dark": "外观主题已切换为深色",
   "view.theme.status_light": "外观主题已切换为浅色",
-  "view.section.capture": "抓包视图与样本操作",
+  "view.section.capture": "抓包视图",
   "view.time_mode.title": "时间轴显示格式",
   "view.time_mode.prefix": "当前：",
   "view.layer_fields.title": "协议分层默认字段",

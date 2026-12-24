@@ -1362,4 +1362,95 @@ mod tests {
                 .any(|f| f.name == "Interarrival Jitter" && f.value == "42")
         );
     }
+
+    #[test]
+    fn classifies_icmp_icmpv6_igmp_and_arp_instead_of_other() {
+        // 1. Ethernet + IPv6 (fe80::1 -> ff02::1) + ICMPv6 Router Advertisement (type 134)
+        let mut icmpv6_frame = Vec::new();
+        icmpv6_frame.extend_from_slice(&[0x33, 0x33, 0x00, 0x00, 0x00, 0x01]);
+        icmpv6_frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        icmpv6_frame.extend_from_slice(&0x86DDu16.to_be_bytes());
+        icmpv6_frame.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]); // v6
+        icmpv6_frame.extend_from_slice(&16u16.to_be_bytes()); // payload len
+        icmpv6_frame.push(58); // ICMPv6
+        icmpv6_frame.push(255); // Hop Limit
+        icmpv6_frame.extend_from_slice(&[
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x10, 0x0d, 0xe5, 0x25, 0x1b, 0x91, 0x84, 0xc6,
+        ]);
+        icmpv6_frame.extend_from_slice(&[0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        icmpv6_frame.extend_from_slice(&[134, 0, 0x12, 0x34, 64, 0, 0x07, 0x08]);
+        icmpv6_frame.extend_from_slice(&[0; 8]);
+
+        // 2. Ethernet + IPv4 + ICMPv4 Echo Request (type 8)
+        let mut icmp4_frame = Vec::new();
+        icmp4_frame.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        icmp4_frame.extend_from_slice(&[0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]);
+        icmp4_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        icmp4_frame.extend_from_slice(&[
+            0x45, 0x00, 0x00, 28, 0x00, 0x01, 0x00, 0x00, 64, 1, 0, 0, 192, 168, 1, 10, 8, 8, 8, 8,
+        ]);
+        icmp4_frame.extend_from_slice(&[8, 0, 0, 0, 0x12, 0x34, 0x00, 0x01]);
+
+        // 3. Ethernet + IPv4 + IGMPv2 Membership Report (proto 2, type 0x16)
+        let mut igmp_frame = Vec::new();
+        igmp_frame.extend_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0xfb]);
+        igmp_frame.extend_from_slice(&[0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]);
+        igmp_frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        igmp_frame.extend_from_slice(&[
+            0x45, 0x00, 0x00, 28, 0x00, 0x02, 0x00, 0x00, 1, 2, 0, 0, 192, 168, 1, 10, 224, 0, 0,
+            251,
+        ]);
+        igmp_frame.extend_from_slice(&[0x16, 0x00, 0x00, 0x00, 224, 0, 0, 251]);
+
+        // 4. Ethernet + ARP Request (Who has 192.168.1.1? Tell 192.168.1.10)
+        let mut arp_frame = Vec::new();
+        arp_frame.extend_from_slice(&[0xff; 6]);
+        arp_frame.extend_from_slice(&[0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb]);
+        arp_frame.extend_from_slice(&0x0806u16.to_be_bytes());
+        arp_frame.extend_from_slice(&[
+            0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 192, 168,
+            1, 10, 0, 0, 0, 0, 0, 0, 192, 168, 1, 1,
+        ]);
+
+        let mk_raw = |id: u64, data: Vec<u8>, ts: u64| RawPacket {
+            id: PacketId(id),
+            wire_len: data.len() as u32,
+            data: data.into(),
+            timestamp_ns: ts,
+            link_type: LinkType::Ethernet,
+            iface: None,
+            process: None,
+        };
+        let flows = analyze_packets(&[
+            mk_raw(1, icmpv6_frame, 1_000),
+            mk_raw(2, icmp4_frame, 2_000),
+            mk_raw(3, igmp_frame, 3_000),
+            mk_raw(4, arp_frame, 4_000),
+        ]);
+        assert_eq!(flows.len(), 4);
+
+        let f_v6 = flows
+            .iter()
+            .find(|f| f.app_proto == wirefin_core::AppProto::Icmpv6)
+            .expect("ICMPv6 flow");
+        assert!(f_v6.title.contains("Router Advertisement"));
+
+        let f_v4 = flows
+            .iter()
+            .find(|f| f.app_proto == wirefin_core::AppProto::Icmp)
+            .expect("ICMPv4 flow");
+        assert!(f_v4.title.contains("Echo Request"));
+
+        let f_igmp = flows
+            .iter()
+            .find(|f| f.app_proto == wirefin_core::AppProto::Igmp)
+            .expect("IGMP flow");
+        assert!(f_igmp.title.contains("Membership Report"));
+
+        let f_arp = flows
+            .iter()
+            .find(|f| f.app_proto == wirefin_core::AppProto::Arp)
+            .expect("ARP flow");
+        assert!(f_arp.title.contains("Who has 192.168.1.1"));
+    }
 }
