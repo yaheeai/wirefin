@@ -263,6 +263,7 @@
   "hex.source.frame": "原始帧",
   "hex.source.reassembled": "重组流",
   "hex.source.decrypted": "解密明文",
+  "hex.empty": "（无原始字节）",
   "fs.mode.text": "文本",
   "fs.mode.json": "协议事务",
   "fs.mode.hex": "Hex",

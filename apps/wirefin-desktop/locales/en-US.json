@@ -263,6 +263,7 @@
   "hex.source.frame": "Frame",
   "hex.source.reassembled": "Reassembled",
   "hex.source.decrypted": "Decrypted",
+  "hex.empty": "(No raw bytes)",
   "fs.mode.text": "Text",
   "fs.mode.json": "Transactions",
   "fs.mode.hex": "Hex",

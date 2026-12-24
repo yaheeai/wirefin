@@ -943,6 +943,8 @@ pub(crate) struct WirefinApp {
     packet_payload_expanded: bool,
     packet_payload_collapsed: bool,
     packet_hex_source: &'static str,
+    packet_hex_collapsed: bool,
+    packet_hex_expanded: bool,
     flow_group_mode: &'static str,
     collapsed_flow_groups: BTreeSet<String>,
     timeflow_view_mode: &'static str,
@@ -1422,6 +1424,8 @@ impl WirefinApp {
             packet_payload_expanded: false,
             packet_payload_collapsed: false,
             packet_hex_source: "frame",
+            packet_hex_collapsed: false,
+            packet_hex_expanded: false,
             flow_group_mode: "flat",
             collapsed_flow_groups: BTreeSet::new(),
             timeflow_view_mode: "packets",
@@ -10413,13 +10417,7 @@ impl WirefinApp {
             .map(|r| format!("0x{:02x}..0x{:02x}", r.start, r.end))
             .unwrap_or_default();
 
-        let mut tree = v_flex()
-            .id("packet-tree-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .p_2()
-            .gap_1();
+        let mut tree = v_flex().flex_1().min_h_0().p_2().gap_1();
 
         // 统一诊断提示条（与中栏 TIMEFLOW 和专家信息同源：RST / TLS / DNS / HTTP 4xx-5xx / 重传 / ≥100ms 延迟 / ≥500ms 卡顿）
         let flow_dur_ns = self.current_flow().map(|f| f.duration_ns()).unwrap_or(0);
@@ -11278,10 +11276,14 @@ impl WirefinApp {
                 if layer.fields.len() > 10 {
                     card = card.child(
                         div()
-                            .id(("layer-fields-scroll", layer_uid))
                             .w_full()
+                            .h_auto()
                             .max_h(px(280.))
                             .overflow_y_scrollbar()
+                            .id(SharedString::from(format!(
+                                "layer-fields-scroll-{}-{layer_uid}",
+                                pkt.id.0
+                            )))
                             .child(fields_box),
                     );
                 } else {
@@ -11354,12 +11356,21 @@ impl WirefinApp {
         let hex_end_row = (hex_start_row + MAX_HEX_ROWS).min(total_hex_rows);
         let hex_truncated = total_hex_rows > MAX_HEX_ROWS;
         let hex_rows = &all_hex_rows[hex_start_row..hex_end_row];
-        let mut hex_grid = v_flex()
-            .id("hex-scroll")
-            .h(px(190.))
-            .overflow_y_scroll()
-            .p_2()
-            .gap(px(1.));
+        let hex_collapsed = self.packet_hex_collapsed;
+        let hex_expanded = self.packet_hex_expanded;
+        let hex_overflows = hex_rows.len() > 10 || hex_truncated;
+        let hex_max_h = if hex_expanded { px(340.) } else { px(190.) };
+        let mut hex_grid = v_flex().w_full().p_2().gap(px(1.));
+
+        if hex_rows.is_empty() {
+            hex_grid = hex_grid.child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(tokens::FONT_COMPACT)
+                    .text_color(muted)
+                    .child(self.t("hex.empty")),
+            );
+        }
 
         for row in hex_rows {
             let addr = format!("{:04x}", row.base_offset);
@@ -11551,9 +11562,13 @@ impl WirefinApp {
                             ),
                     ),
             )
-            .child(tree)
+            .child(
+                tree.overflow_y_scrollbar()
+                    .id(("packet-tree-scroll", pkt.id.0 as usize)),
+            )
             .child(
                 v_flex()
+                    .flex_shrink_0()
                     .border_t_1()
                     .border_color(border)
                     .bg(cx.theme().sidebar)
@@ -11568,8 +11583,7 @@ impl WirefinApp {
                             .gap(tokens::SPACE_2)
                             .items_center()
                             .justify_between()
-                            .border_b_1()
-                            .border_color(border)
+                            .when(!hex_collapsed, |el| el.border_b_1().border_color(border))
                             .when(has_extra_hex_tabs, |el| {
                                 el.child(
                                     segmented_track(pal)
@@ -11619,27 +11633,98 @@ impl WirefinApp {
                                 )
                             })
                             .child(
-                                div()
+                                h_flex()
+                                    .id("hex-toggle-collapse")
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_COMPACT)
-                                    .text_color(muted)
-                                    .child(SharedString::from(focus_label)),
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.packet_hex_collapsed = !this.packet_hex_collapsed;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(muted)
+                                            .child(if hex_collapsed { "▸" } else { "▾" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono.clone())
+                                            .text_size(tokens::FONT_COMPACT)
+                                            .text_color(muted)
+                                            .child(SharedString::from(focus_label)),
+                                    ),
                             )
-                            .when(!focus_offset_text.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(mono.clone())
-                                        .text_size(tokens::FONT_COMPACT)
-                                        .text_color(muted)
-                                        .child(SharedString::from(focus_offset_text)),
-                                )
-                            }),
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .gap(tokens::SPACE_1_5)
+                                    .items_center()
+                                    .when(!focus_offset_text.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(mono.clone())
+                                                .text_size(tokens::FONT_COMPACT)
+                                                .text_color(muted)
+                                                .child(SharedString::from(focus_offset_text)),
+                                        )
+                                    })
+                                    .when(!hex_collapsed && hex_overflows, |el| {
+                                        el.child(
+                                            div()
+                                                .id("hex-toggle-height")
+                                                .px(tokens::SPACE_1_5)
+                                                .py(px(1.))
+                                                .rounded(tokens::RADIUS_XS)
+                                                .border_1()
+                                                .border_color(border)
+                                                .bg(pal.surface)
+                                                .cursor_pointer()
+                                                .text_size(tokens::FONT_MICRO)
+                                                .text_color(muted)
+                                                .hover(|s| {
+                                                    s.bg(pal.surface_hover).text_color(pal.fg)
+                                                })
+                                                .on_click(cx.listener(|this, _, _window, cx| {
+                                                    this.packet_hex_expanded =
+                                                        !this.packet_hex_expanded;
+                                                    cx.notify();
+                                                }))
+                                                .child(if hex_expanded {
+                                                    self.t("payload.collapse_height")
+                                                } else {
+                                                    self.t("payload.expand_height")
+                                                }),
+                                        )
+                                    }),
+                            ),
                     )
-                    .child(hex_grid),
+                    .when(!hex_collapsed, |el| {
+                        if hex_overflows {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .h_auto()
+                                    .max_h(hex_max_h)
+                                    .overflow_y_scrollbar()
+                                    .id(SharedString::from(format!(
+                                        "hex-scroll-{}-{active_hex_source}",
+                                        pkt.id.0
+                                    )))
+                                    .child(hex_grid),
+                            )
+                        } else {
+                            el.child(hex_grid)
+                        }
+                    }),
             )
     }
 
@@ -12396,10 +12481,13 @@ impl WirefinApp {
                     })
                     .child(
                         div()
-                            .id(("pkt-payload-scroll", pid_usize))
                             .w_full()
+                            .h_auto()
                             .max_h(payload_max_h)
                             .overflow_y_scrollbar()
+                            .id(SharedString::from(format!(
+                                "pkt-payload-scroll-{pid_usize}-{active_tab}"
+                            )))
                             .child(content),
                     )
             })
