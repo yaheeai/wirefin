@@ -100,8 +100,8 @@ use crate::ui_tokens::{
     UiPalette, apply_wirefin_theme, layer_badge_colors, proto_badge_colors, tokens, ui_palette,
 };
 use crate::updater::{
-    UpdatePhase, UpdateReleaseInfo, check_for_update_blocking, download_update_blocking,
-    effective_feed_url, install_and_restart,
+    AUTO_UPDATE_CHECK_INTERVAL, UpdatePhase, UpdateReleaseInfo, check_for_update_blocking,
+    download_update_blocking, effective_feed_url, install_and_restart,
 };
 use crate::view_model::{
     ascii_glyph, build_curl_command, build_hex_rows, format_duration_ns, format_raw_hex,
@@ -951,18 +951,68 @@ impl WirefinApp {
         });
         let initial_update_phase = UpdatePhase::Idle;
         let update_shared = Arc::new(Mutex::new(initial_update_phase.clone()));
-        if let Some(feed_url) = effective_feed_url(&initial_settings.update_feed_url) {
-            let shared = Arc::clone(&update_shared);
-            let current_ver = APP_VERSION.to_string();
-            std::thread::spawn(move || {
-                if let Ok(Some(info)) = check_for_update_blocking(&current_ver, &feed_url)
-                    && let Ok(mut guard) = shared.lock()
-                    && matches!(*guard, UpdatePhase::Idle)
-                {
-                    *guard = UpdatePhase::Available(info);
+        // Check once shortly after startup, then silently every 4 hours while running.
+        cx.spawn(async move |this, cx| {
+            let mut next_delay = Duration::from_secs(2);
+            loop {
+                cx.background_executor().timer(next_delay).await;
+                next_delay = AUTO_UPDATE_CHECK_INTERVAL;
+
+                let check_target = this
+                    .update(cx, |app, _cx| {
+                        let busy_or_ready = matches!(
+                            app.update_phase,
+                            UpdatePhase::Checking
+                                | UpdatePhase::Downloading { .. }
+                                | UpdatePhase::Downloaded { .. }
+                        );
+                        if busy_or_ready {
+                            return None;
+                        }
+                        effective_feed_url(&app.app_settings.update_feed_url)
+                    })
+                    .ok();
+
+                let Some(maybe_feed) = check_target else {
+                    break; // App entity dropped
+                };
+                let Some(feed_url) = maybe_feed else {
+                    continue;
+                };
+
+                let current_ver = APP_VERSION.to_string();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { check_for_update_blocking(&current_ver, &feed_url) })
+                    .await;
+
+                if let Ok(Some(info)) = result {
+                    let keep_going = this
+                        .update(cx, |app, cx| {
+                            let can_surface = matches!(
+                                app.update_phase,
+                                UpdatePhase::Idle
+                                    | UpdatePhase::UpToDate { .. }
+                                    | UpdatePhase::Available(_)
+                                    | UpdatePhase::Error { .. }
+                            );
+                            if can_surface {
+                                let next = UpdatePhase::Available(info);
+                                app.update_phase = next.clone();
+                                if let Ok(mut guard) = app.update_shared.lock() {
+                                    *guard = next;
+                                }
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !keep_going {
+                        break;
+                    }
                 }
-            });
-        }
+            }
+        })
+        .detach();
         let flows: Vec<FlowChain> = Vec::new();
         let source_label = crate::i18n::tr("就绪").to_string();
         let capture_perm = check_capture_permission();

@@ -378,6 +378,10 @@ pub fn parse_update_manifest(raw_json: &str) -> Result<UpdateReleaseInfo, String
 pub const DEFAULT_UPDATE_FEED_URL: &str =
     "https://api.github.com/repos/yaheeai/wirefin/releases/latest";
 
+/// Background periodic update-check interval while the desktop app remains open (4 hours).
+/// Keeps GitHub API usage well within the 60 req/hr unauthenticated limit (~0.25 req/hr).
+pub const AUTO_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
+
 pub fn effective_feed_url(settings_url: &str) -> Option<String> {
     if let Ok(env_url) = std::env::var("WIREFIN_UPDATE_FEED_URL") {
         let trimmed = env_url.trim();
@@ -812,47 +816,71 @@ fn spawn_macos_inplace_update(package_path: &Path, exe: &Path, pid: u32) -> Resu
         && (is_dmg || is_tar_gz)
     {
         let script = r#"
+trap '' HUP
 PID="$1"
 PKG="$2"
 TARGET_APP="$3"
 MODE="$4"
 
-# Wait for the running app process to exit cleanly (up to 20s)
+LOG_DIR="${HOME:-/tmp}/Library/Caches/wirefin"
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="/tmp"
+LOG="$LOG_DIR/update.log"
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || true; }
+
+log "start pid=$PID mode=$MODE pkg=$PKG target=$TARGET_APP"
+
+# Wait for the running app process to exit cleanly (up to 25s)
 i=0
-while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 125 ]; do
   sleep 0.2
   i=$((i + 1))
 done
+if kill -0 "$PID" 2>/dev/null; then
+  log "warn: previous pid $PID still alive after wait; proceeding cautiously"
+fi
 
-STAGE="$(mktemp -d /tmp/wirefin-update.XXXXXX)" || { open "$PKG"; exit 1; }
+TARGET_PARENT="$(dirname "$TARGET_APP")"
+MOUNT_STAGE="$(mktemp -d /tmp/wirefin-update-mnt.XXXXXX)" || { log "mktemp mount stage failed"; open "$PKG"; exit 1; }
+APP_STAGE="$(mktemp -d "${TARGET_PARENT}/.wirefin-update.XXXXXX" 2>/dev/null || mktemp -d /tmp/wirefin-update-app.XXXXXX)"
 MOUNT_DIR=""
 cleanup() {
   if [ -n "$MOUNT_DIR" ]; then
     hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
   fi
-  rm -rf "$STAGE" >/dev/null 2>&1 || true
+  rm -rf "$MOUNT_STAGE" "$APP_STAGE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
 NEW_APP=""
 if [ "$MODE" = "dmg" ]; then
-  MOUNT_DIR="$STAGE/mnt"
+  MOUNT_DIR="$MOUNT_STAGE/mnt"
   mkdir -p "$MOUNT_DIR"
-  if hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$PKG" >/dev/null 2>&1; then
+  if hdiutil attach -nobrowse -noautoopen -noverify -readonly -mountpoint "$MOUNT_DIR" "$PKG" >>"$LOG" 2>&1; then
     SRC_APP="$(find "$MOUNT_DIR" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+    log "mounted dmg, found app: ${SRC_APP:-<none>}"
     if [ -n "$SRC_APP" ]; then
-      ditto "$SRC_APP" "$STAGE/Wirefin.app" && NEW_APP="$STAGE/Wirefin.app"
+      if ditto "$SRC_APP" "$APP_STAGE/Wirefin.app" >>"$LOG" 2>&1; then
+        NEW_APP="$APP_STAGE/Wirefin.app"
+      else
+        log "ditto from dmg failed"
+      fi
     fi
     hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
     MOUNT_DIR=""
+  else
+    log "hdiutil attach failed"
   fi
 else
-  if tar -xzf "$PKG" -C "$STAGE" >/dev/null 2>&1; then
-    NEW_APP="$(find "$STAGE" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+  if tar -xzf "$PKG" -C "$APP_STAGE" >>"$LOG" 2>&1; then
+    NEW_APP="$(find "$APP_STAGE" -maxdepth 2 -name '*.app' -type d | head -n 1)"
+    log "extracted tar.gz, found app: ${NEW_APP:-<none>}"
+  else
+    log "tar extract failed"
   fi
 fi
 
 if [ -z "$NEW_APP" ] || [ ! -d "$NEW_APP" ]; then
+  log "fallback: no extracted .app found, opening package"
   open "$PKG"
   exit 1
 fi
@@ -862,17 +890,29 @@ xattr -dr com.apple.quarantine "$NEW_APP" >/dev/null 2>&1 || true
 BACKUP="${TARGET_APP}.wirefin-backup"
 rm -rf "$BACKUP" >/dev/null 2>&1 || true
 
-if mv "$TARGET_APP" "$BACKUP" 2>/dev/null; then
-  if mv "$NEW_APP" "$TARGET_APP" 2>/dev/null; then
-    rm -rf "$BACKUP" >/dev/null 2>&1 || true
-    open "$TARGET_APP"
-    exit 0
+REPLACED=0
+if mv "$TARGET_APP" "$BACKUP" >>"$LOG" 2>&1; then
+  if mv "$NEW_APP" "$TARGET_APP" >>"$LOG" 2>&1; then
+    REPLACED=1
+  elif ditto "$NEW_APP" "$TARGET_APP" >>"$LOG" 2>&1; then
+    REPLACED=1
   else
-    mv "$BACKUP" "$TARGET_APP" 2>/dev/null || true
+    log "move/ditto into target failed; restoring backup"
+    mv "$BACKUP" "$TARGET_APP" >>"$LOG" 2>&1 || true
   fi
+else
+  log "cannot move existing target app (likely permissions)"
+fi
+
+if [ "$REPLACED" -eq 1 ]; then
+  rm -rf "$BACKUP" >/dev/null 2>&1 || true
+  log "in-place update succeeded; relaunching $TARGET_APP"
+  open -n "$TARGET_APP" >>"$LOG" 2>&1 || open "$TARGET_APP" >>"$LOG" 2>&1 || true
+  exit 0
 fi
 
 # Fallback (e.g. non-admin user updating root-owned /Applications/Wirefin.app)
+log "fallback: opening package manually"
 open "$PKG"
 exit 1
 "#;
@@ -890,28 +930,65 @@ exit 1
         return Ok(());
     }
 
-    // Running as a standalone binary (not inside a .app bundle) with a .tar.gz archive:
-    if is_tar_gz {
+    // Running as a standalone binary (not inside a .app bundle) with a .dmg or .tar.gz archive:
+    if is_dmg || is_tar_gz {
         let script = r#"
+trap '' HUP
 PID="$1"
 PKG="$2"
 TARGET_EXE="$3"
+MODE="$4"
+
+LOG_DIR="${HOME:-/tmp}/Library/Caches/wirefin"
+mkdir -p "$LOG_DIR" 2>/dev/null || LOG_DIR="/tmp"
+LOG="$LOG_DIR/update.log"
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG" 2>/dev/null || true; }
+
+log "standalone update start pid=$PID mode=$MODE pkg=$PKG target=$TARGET_EXE"
 
 i=0
-while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 125 ]; do
   sleep 0.2
   i=$((i + 1))
 done
 
-STAGE="$(mktemp -d /tmp/wirefin-update.XXXXXX)" || exit 1
-trap 'rm -rf "$STAGE" >/dev/null 2>&1 || true' EXIT
+STAGE="$(mktemp -d /tmp/wirefin-update.XXXXXX)" || { open "$PKG"; exit 1; }
+MOUNT_DIR=""
+cleanup() {
+  if [ -n "$MOUNT_DIR" ]; then
+    hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+  fi
+  rm -rf "$STAGE" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 
-if tar -xzf "$PKG" -C "$STAGE" >/dev/null 2>&1; then
-  NEW_BIN="$(find "$STAGE" -maxdepth 4 -name 'wirefin-desktop' -type f | head -n 1)"
-  if [ -n "$NEW_BIN" ]; then
-    cp -f "$NEW_BIN" "$TARGET_EXE.new" && chmod +x "$TARGET_EXE.new" && mv -f "$TARGET_EXE.new" "$TARGET_EXE" && exec "$TARGET_EXE"
+NEW_BIN=""
+if [ "$MODE" = "dmg" ]; then
+  MOUNT_DIR="$STAGE/mnt"
+  mkdir -p "$MOUNT_DIR"
+  if hdiutil attach -nobrowse -noautoopen -noverify -readonly -mountpoint "$MOUNT_DIR" "$PKG" >>"$LOG" 2>&1; then
+    SRC_BIN="$(find "$MOUNT_DIR" -maxdepth 4 -name 'wirefin-desktop' -type f | head -n 1)"
+    if [ -n "$SRC_BIN" ] && cp -f "$SRC_BIN" "$STAGE/wirefin-desktop" >>"$LOG" 2>&1; then
+      NEW_BIN="$STAGE/wirefin-desktop"
+    fi
+    hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+    MOUNT_DIR=""
+  fi
+else
+  if tar -xzf "$PKG" -C "$STAGE" >>"$LOG" 2>&1; then
+    NEW_BIN="$(find "$STAGE" -maxdepth 4 -name 'wirefin-desktop' -type f | head -n 1)"
   fi
 fi
+
+if [ -n "$NEW_BIN" ] && [ -f "$NEW_BIN" ]; then
+  xattr -d com.apple.quarantine "$NEW_BIN" >/dev/null 2>&1 || true
+  if cp -f "$NEW_BIN" "${TARGET_EXE}.new" >>"$LOG" 2>&1 && chmod +x "${TARGET_EXE}.new" && mv -f "${TARGET_EXE}.new" "$TARGET_EXE" >>"$LOG" 2>&1; then
+    log "standalone update succeeded; relaunching $TARGET_EXE"
+    "$TARGET_EXE" >/dev/null 2>&1 &
+    exit 0
+  fi
+fi
+log "standalone update fallback: opening package"
 open "$PKG"
 "#;
         Command::new("/bin/sh")
@@ -919,6 +996,7 @@ open "$PKG"
             .arg(pid.to_string())
             .arg(package_path)
             .arg(exe)
+            .arg(if is_dmg { "dmg" } else { "tar" })
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -927,7 +1005,7 @@ open "$PKG"
         return Ok(());
     }
 
-    if is_dmg || lower.ends_with(".pkg") || lower.ends_with(".zip") || lower.ends_with(".app") {
+    if lower.ends_with(".pkg") || lower.ends_with(".zip") || lower.ends_with(".app") {
         Command::new("open")
             .arg(package_path)
             .spawn()
@@ -939,7 +1017,7 @@ open "$PKG"
     Command::new("/bin/sh")
         .args([
             "-c",
-            "sleep 0.6; mv -f \"$1\" \"$2\" && chmod +x \"$2\" && exec \"$2\"",
+            "trap '' HUP; sleep 0.6; mv -f \"$1\" \"$2\" && chmod +x \"$2\" && exec \"$2\"",
             "_",
         ])
         .arg(package_path)
