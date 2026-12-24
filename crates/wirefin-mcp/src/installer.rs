@@ -543,19 +543,7 @@ fn windows_quote(s: &str) -> String {
 /// Generates 32 lowercase hexadecimal characters (128 bits of entropy on Unix via `/dev/urandom`).
 pub fn generate_random_token() -> String {
     let mut bytes = [0u8; 16];
-    let mut filled = false;
-
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = fs::File::open("/dev/urandom")
-            && f.read_exact(&mut bytes).is_ok()
-        {
-            filled = true;
-        }
-    }
-
-    if !filled {
+    if getrandom::getrandom(&mut bytes).is_err() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -905,11 +893,63 @@ fn strip_dsh_marked_blocks(content: &str, remove_stdio: bool, remove_http: bool)
     while out.ends_with("\n\n\n") {
         out.pop();
     }
-    if out.trim().is_empty() {
+    let cleaned = strip_dsh_unmarked_blocks(&out, remove_stdio, remove_http);
+    if cleaned.trim().is_empty() {
         String::new()
     } else {
-        out
+        cleaned
     }
+}
+
+/// Strips legacy or manually pasted unmarked DSH `- insert:` YAML blocks whose only item is
+/// `- id: mcp-wirefin` (stdio) or `- id: mcp-wirefin-live` (http), preserving all other blocks.
+fn strip_dsh_unmarked_blocks(content: &str, remove_stdio: bool, remove_http: bool) -> String {
+    if !remove_stdio && !remove_http {
+        return content.to_string();
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = String::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let is_top_insert =
+            !lines[i].starts_with(' ') && !lines[i].starts_with('\t') && trimmed == "- insert:";
+        if is_top_insert {
+            // Find the end of this top-level `- insert:` block (next non-indented non-empty line).
+            let mut end = i + 1;
+            while end < lines.len() {
+                let l = lines[end];
+                if !l.trim().is_empty() && !l.starts_with(' ') && !l.starts_with('\t') {
+                    break;
+                }
+                end += 1;
+            }
+            // Collect all `- id: ...` lines inside this block.
+            let ids: Vec<&str> = lines[i + 1..end]
+                .iter()
+                .filter_map(|l| l.trim().strip_prefix("- id:").map(str::trim))
+                .map(|id| id.trim_matches(['"', '\'']))
+                .collect();
+            let all_matching_wirefin = !ids.is_empty()
+                && ids.iter().all(|id| {
+                    (remove_stdio && *id == "mcp-wirefin")
+                        || (remove_http && *id == "mcp-wirefin-live")
+                });
+            if all_matching_wirefin {
+                i = end;
+                continue;
+            }
+        }
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+
+    while out.ends_with("\n\n\n") {
+        out.pop();
+    }
+    out
 }
 
 fn install_dsh_yaml(path: &Path, opts: &McpInstallOptions) -> Result<(), String> {
@@ -1165,5 +1205,39 @@ model = "o4-mini"
         )
         .unwrap();
         assert_eq!(p, PathBuf::from("/tmp/custom-xdg/wirefin/mcp.json"));
+    }
+
+    #[test]
+    fn strip_dsh_removes_legacy_unmarked_wirefin_blocks_without_touching_others() {
+        let yaml = "\
+- insert:
+    - id: other-tool
+      name: '@corp/other'
+
+- insert:
+    - id: mcp-wirefin
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: wirefin
+        transport: stdio
+
+- insert:
+    - id: keep-after
+      name: '@corp/after'
+";
+        let out = strip_dsh_marked_blocks(yaml, true, false);
+        assert!(out.contains("id: other-tool"));
+        assert!(out.contains("id: keep-after"));
+        assert!(!out.contains("id: mcp-wirefin"));
+    }
+
+    #[test]
+    fn generate_random_token_produces_distinct_32_hex_tokens() {
+        let a = generate_random_token();
+        let b = generate_random_token();
+        assert_eq!(a.len(), 32);
+        assert_eq!(b.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 }

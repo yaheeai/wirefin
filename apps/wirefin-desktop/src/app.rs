@@ -194,7 +194,21 @@ fn save_ai_sessions(sessions: &[AiChatSession]) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(body) = serde_json::to_string_pretty(sessions) {
-        let _ = fs::write(path, body);
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, body).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            if fs::rename(&tmp, &path).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
     }
 }
 
@@ -868,6 +882,8 @@ pub(crate) struct WirefinApp {
     ai_prov_modal_preset: ProviderPreset,
     ai_prov_modal_protocol: ApiProtocol,
     ai_prov_modal_verified: bool,
+    ai_prov_modal_testing: bool,
+    ai_prov_modal_test_seq: u64,
     ai_prov_preset_menu_open: bool,
     ai_prov_modal_status: Option<(bool, String)>,
     ai_prov_modal_tested_models: Option<Vec<String>>,
@@ -1342,6 +1358,8 @@ impl WirefinApp {
             ai_prov_modal_preset: ProviderPreset::OpenAi,
             ai_prov_modal_protocol: ApiProtocol::OpenAiChatCompletions,
             ai_prov_modal_verified: false,
+            ai_prov_modal_testing: false,
+            ai_prov_modal_test_seq: 0,
             ai_prov_preset_menu_open: false,
             ai_prov_modal_status: None,
             ai_prov_modal_tested_models: None,
@@ -14057,6 +14075,8 @@ impl WirefinApp {
         self.ai_prov_modal_preset = prov.preset;
         self.ai_prov_modal_protocol = prov.protocol;
         self.ai_prov_modal_verified = prov.verified;
+        self.ai_prov_modal_testing = false;
+        self.ai_prov_modal_test_seq = self.ai_prov_modal_test_seq.wrapping_add(1);
         self.ai_prov_preset_menu_open = false;
         self.ai_prov_modal_status = None;
         self.ai_prov_modal_tested_models = None;
@@ -14097,6 +14117,8 @@ impl WirefinApp {
         self.ai_prov_modal_is_new = true;
         self.ai_prov_modal_id = format!("prov-{n}");
         self.ai_prov_modal_verified = false;
+        self.ai_prov_modal_testing = false;
+        self.ai_prov_modal_test_seq = self.ai_prov_modal_test_seq.wrapping_add(1);
         self.ai_prov_preset_menu_open = false;
         self.ai_prov_modal_status = None;
         self.ai_prov_modal_tested_models = None;
@@ -14126,6 +14148,8 @@ impl WirefinApp {
         self.ai_prov_modal_preset = preset;
         self.ai_prov_modal_protocol = sample.protocol;
         self.ai_prov_modal_verified = false;
+        self.ai_prov_modal_testing = false;
+        self.ai_prov_modal_test_seq = self.ai_prov_modal_test_seq.wrapping_add(1);
         self.ai_prov_modal_tested_models = None;
         self.ai_prov_preset_menu_open = false;
         let name = if preset == ProviderPreset::Custom {
@@ -14345,6 +14369,9 @@ impl WirefinApp {
     }
 
     fn test_provider_modal(&mut self, cx: &mut Context<Self>) {
+        if self.ai_prov_modal_testing {
+            return;
+        }
         let draft = match self.build_provider_from_modal(cx) {
             Ok(p) => p,
             Err(err) => {
@@ -14354,6 +14381,9 @@ impl WirefinApp {
             }
         };
         let target_id = self.ai_prov_modal_id.clone();
+        self.ai_prov_modal_testing = true;
+        self.ai_prov_modal_test_seq = self.ai_prov_modal_test_seq.wrapping_add(1);
+        let test_seq = self.ai_prov_modal_test_seq;
         self.ai_prov_modal_status = Some((
             true,
             crate::i18n::tr("正在测试连接并拉取模型列表…").to_string(),
@@ -14366,10 +14396,14 @@ impl WirefinApp {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |app, cx| {
-                // Ignore stale test response if user closed modal or switched provider
-                if !app.ai_prov_modal_open || app.ai_prov_modal_id != target_id {
+                // Ignore stale test response if user closed modal, switched provider, or re-opened
+                if !app.ai_prov_modal_open
+                    || app.ai_prov_modal_id != target_id
+                    || app.ai_prov_modal_test_seq != test_seq
+                {
                     return;
                 }
+                app.ai_prov_modal_testing = false;
                 match outcome {
                     Ok(models) => {
                         let count = models.len();
@@ -14968,6 +15002,7 @@ impl WirefinApp {
                                 Button::new("ai-prov-modal-test")
                                     .outline()
                                     .small()
+                                    .disabled(self.ai_prov_modal_testing)
                                     .icon(IconName::Plug)
                                     .label(self.t("ai.prov.btn.test"))
                                     .on_click(cx.listener(|this, _, _window, cx| {

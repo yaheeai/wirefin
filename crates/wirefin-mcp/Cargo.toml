@@ -15,4 +15,5 @@ wirefin-capture = { path = "../wirefin-capture" }
 wirefin-analyzer = { path = "../wirefin-analyzer" }
 wirefin-ai = { path = "../wirefin-ai" }
 wirefin-protocol = { path = "../wirefin-protocol" }
+getrandom = "0.2"
 serde_json = "1.0.157"

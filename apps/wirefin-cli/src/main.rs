@@ -16,7 +16,7 @@ use wirefin_analyzer::{
 };
 use wirefin_capture::check_capture_permission;
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use wirefin_capture::{CaptureConfig, PacketSource};
+use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
 use wirefin_core::Severity;
 use wirefin_mcp::{
     DEFAULT_HTTP_PORT, HttpMcpConfig, McpClientKind, McpInstallOptions, McpServer,
@@ -723,15 +723,38 @@ fn run_capture(
 
         let deadline = Instant::now() + Duration::from_secs(duration_secs.max(1));
         let mut packets = Vec::new();
+        let mut capture_error: Option<String> = None;
         while Instant::now() < deadline {
             let batch = source.poll_batch(256);
-            if batch.is_empty() {
-                thread::sleep(Duration::from_millis(20));
-            } else {
+            let was_empty = batch.is_empty();
+            if !was_empty {
                 packets.extend(batch);
+            }
+            match source.status() {
+                CaptureStatus::Running | CaptureStatus::Paused => {
+                    if was_empty {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                CaptureStatus::Error(msg) => {
+                    capture_error = Some(msg.clone());
+                    break;
+                }
+                CaptureStatus::PermissionRequired { hint } => {
+                    capture_error = Some(hint.clone());
+                    break;
+                }
+                CaptureStatus::Stopped | CaptureStatus::Idle => break,
             }
         }
         source.stop();
+
+        if let Some(err) = capture_error {
+            if packets.is_empty() {
+                return Err(format!("Live capture aborted on '{iface}': {err}").into());
+            }
+            eprintln!("Warning: live capture stopped early on '{iface}': {err}");
+        }
 
         eprintln!("Captured {} raw packets.", packets.len());
         if let Some(path) = out {

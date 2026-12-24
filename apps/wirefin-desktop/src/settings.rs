@@ -125,7 +125,19 @@ impl AppSettings {
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("serialize settings failed: {e}"))?;
-        std::fs::write(&path, body).map_err(|e| format!("write settings failed: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, body).map_err(|e| format!("write settings failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| format!("commit settings failed: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         Ok(path)
     }
 }

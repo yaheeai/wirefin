@@ -15,7 +15,9 @@ use serde_json::{Map, Value, json};
 use wirefin_ai::{SecretRedactor, build_flow_digest};
 use wirefin_analyzer::{analyze_packets, read_capture_with_secrets, write_pcapng};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use wirefin_capture::{CaptureConfig, LibpcapSource, PacketSource, list_live_interfaces};
+use wirefin_capture::{
+    CaptureConfig, CaptureStatus, LibpcapSource, PacketSource, list_live_interfaces,
+};
 use wirefin_capture::{PermissionState, check_capture_permission, default_interfaces};
 use wirefin_core::{
     AppProto, DecodedPacket, Direction, FlowChain, FlowId, LayerLevel, PacketId, RawPacket,
@@ -98,6 +100,7 @@ struct ActiveCaptureHandle {
     thread: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     packets: Arc<Mutex<Vec<RawPacket>>>,
+    error: Arc<Mutex<Option<String>>>,
     iface: String,
     bpf_filter: String,
     started_at: Instant,
@@ -113,7 +116,16 @@ impl ActiveCaptureHandle {
         round_ms(self.started_at.elapsed().as_secs_f64() * 1000.0)
     }
 
-    fn stop_and_take_packets(mut self) -> (String, String, f64, Option<String>, Vec<RawPacket>) {
+    fn stop_and_take_packets(
+        mut self,
+    ) -> (
+        String,
+        String,
+        f64,
+        Option<String>,
+        Vec<RawPacket>,
+        Option<String>,
+    ) {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -124,12 +136,14 @@ impl ActiveCaptureHandle {
             .lock()
             .map(|mut guard| std::mem::take(&mut *guard))
             .unwrap_or_default();
+        let capture_error = self.error.lock().ok().and_then(|mut g| g.take());
         (
             std::mem::take(&mut self.iface),
             std::mem::take(&mut self.bpf_filter),
             elapsed_ms,
             self.save_path.take(),
             packets,
+            capture_error,
         )
     }
 }
@@ -1599,16 +1613,37 @@ impl McpServer {
 
             let deadline = Instant::now() + Duration::from_secs(duration_sec);
             let mut packets = Vec::new();
+            let mut capture_error: Option<String> = None;
             while Instant::now() < deadline && packets.len() < max_packets {
                 let remaining = max_packets - packets.len();
                 let batch = source.poll_batch(remaining.min(CAPTURE_POLL_BATCH));
-                if batch.is_empty() {
-                    std::thread::sleep(CAPTURE_POLL_SLEEP);
-                } else {
+                if !batch.is_empty() {
                     packets.extend(batch);
+                }
+                match source.status() {
+                    CaptureStatus::Running | CaptureStatus::Paused => {
+                        if packets.len() < max_packets {
+                            std::thread::sleep(CAPTURE_POLL_SLEEP);
+                        }
+                    }
+                    CaptureStatus::Error(msg) => {
+                        capture_error = Some(msg.clone());
+                        break;
+                    }
+                    CaptureStatus::PermissionRequired { hint } => {
+                        capture_error = Some(hint.clone());
+                        break;
+                    }
+                    CaptureStatus::Stopped | CaptureStatus::Idle => break,
                 }
             }
             source.stop();
+
+            if let Some(ref err) = capture_error
+                && packets.is_empty()
+            {
+                return Err(format!("live capture aborted on '{iface}': {err}"));
+            }
 
             let saved_path = save_packets_if_requested(&save_path, &packets)?;
             let packet_count = packets.len();
@@ -1616,7 +1651,7 @@ impl McpServer {
             let (protocols, error_flows) = self.protocol_and_error_summary();
 
             let payload = json!({
-                "status": "completed",
+                "status": if capture_error.is_some() { "completed_with_error" } else { "completed" },
                 "iface": iface,
                 "bpf_filter": bpf_filter,
                 "duration_sec": duration_sec,
@@ -1625,6 +1660,7 @@ impl McpServer {
                 "saved_path": saved_path,
                 "protocols": protocols,
                 "error_flows": error_flows,
+                "capture_error": capture_error,
             });
             serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
         }
@@ -1687,10 +1723,12 @@ impl McpServer {
         {
             let stop = Arc::new(AtomicBool::new(false));
             let packets = Arc::new(Mutex::new(Vec::<RawPacket>::new()));
+            let error = Arc::new(Mutex::new(None::<String>));
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
             let stop_bg = Arc::clone(&stop);
             let packets_bg = Arc::clone(&packets);
+            let error_bg = Arc::clone(&error);
             let iface_bg = iface.clone();
             let bpf_bg = bpf_filter.clone();
 
@@ -1723,10 +1761,28 @@ impl McpServer {
                         }
                         let remaining = max_packets - current_len;
                         let batch = source.poll_batch(remaining.min(CAPTURE_POLL_BATCH));
-                        if batch.is_empty() {
-                            std::thread::sleep(CAPTURE_POLL_SLEEP);
-                        } else if let Ok(mut guard) = packets_bg.lock() {
+                        if !batch.is_empty()
+                            && let Ok(mut guard) = packets_bg.lock()
+                        {
                             guard.extend(batch);
+                        }
+                        match source.status() {
+                            CaptureStatus::Running | CaptureStatus::Paused => {
+                                std::thread::sleep(CAPTURE_POLL_SLEEP);
+                            }
+                            CaptureStatus::Error(msg) => {
+                                if let Ok(mut slot) = error_bg.lock() {
+                                    *slot = Some(msg.clone());
+                                }
+                                break;
+                            }
+                            CaptureStatus::PermissionRequired { hint } => {
+                                if let Ok(mut slot) = error_bg.lock() {
+                                    *slot = Some(hint.clone());
+                                }
+                                break;
+                            }
+                            CaptureStatus::Stopped | CaptureStatus::Idle => break,
                         }
                     }
                     source.stop();
@@ -1749,6 +1805,7 @@ impl McpServer {
                 thread: Some(thread),
                 stop,
                 packets,
+                error,
                 iface: iface.clone(),
                 bpf_filter: bpf_filter.clone(),
                 started_at: Instant::now(),
@@ -1781,7 +1838,8 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let (iface, _bpf, elapsed_ms, start_save_path, packets) = handle.stop_and_take_packets();
+        let (iface, _bpf, elapsed_ms, start_save_path, packets, capture_error) =
+            handle.stop_and_take_packets();
         let target_save_path = override_save_path.or(start_save_path);
         let saved_path = save_packets_if_requested(&target_save_path, &packets)?;
 
@@ -1790,7 +1848,7 @@ impl McpServer {
         let (protocols, error_flows) = self.protocol_and_error_summary();
 
         let payload = json!({
-            "status": "stopped",
+            "status": if capture_error.is_some() { "stopped_with_error" } else { "stopped" },
             "iface": iface,
             "elapsed_ms": elapsed_ms,
             "packets_captured": packet_count,
@@ -1798,6 +1856,7 @@ impl McpServer {
             "saved_path": saved_path,
             "protocols": protocols,
             "error_flows": error_flows,
+            "capture_error": capture_error,
         });
         serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
     }
