@@ -5,6 +5,29 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.4] - 2026-12-24
+
+### Desktop & OS Integration / 桌面端与系统集成修复
+- **全平台右键打开 & 拖放 `.pcap/.pcapng` 修复**：接入 Windows/Linux 启动参数与 macOS `application:openURLs:`（含 UTF-8 路径解码与冷启动竞态修复）；修复 Windows 安装后提权触发 UIPI 拦截拖放（`runasoriginaluser`）以及 GPUI 键盘模态吞掉拖放的问题，新增全窗口拖放提示层与 macOS UTI / Windows `OpenWithProgids` 注册。
+- **搜索栏中文过滤崩溃修复**：修复过滤表达式输入中文（如 `host contains 中文`）时 UTF-8 字节切片 Panic；移除重复 `Root` 包装，补齐悬浮 AI 拖出窗外松手与 `Esc` 兜底，并将 AI「测试连接」改为后台异步执行不再阻塞主线程。
+- **自动更新器加固**：支持自动读取 GitHub Release `digest` 与 `SHA256SUMS.txt` 执行真实 SHA-256 校验；修复 `"darwin"` 误匹配 Windows 资产的问题；修复取消下载竞态及 Linux 打开安装包后误退出应用的问题。
+- **实时抓包错误上报与状态清理**：抓包启动失败或网卡中途断开时立即停止并在界面提示错误；切换抓包文件/重抓时彻底清理旧流密钥与置顶状态；Linux `.deb` 补齐 `libxcb*`、`libxkbcommon-x11-0` 与 `curl` 运行依赖。
+
+### Capture, Protocol & Analyzer / 抓包与协议深度引擎修复
+- **Linux `any` / VPN TUN / VLAN / TSO 全链路修复**：新增 `DLT_LINUX_SLL` (113)、`DLT_LINUX_SLL2` (276)、`DLT_LOOP` (108)、`DLT_RAW` (12) 及 802.1Q/802.1ad VLAN 帧解析；支持 Windows 回环 IPv6（`AF_INET6=23`）与 IPv6 扩展头；修复网卡 TSO/GSO 卸载（IPv4 `Total Length=0` / IPv6 `Payload Length=0`）导致出站 TCP 载荷丢失的问题。
+- **畸形包防崩溃与安全加固**：修复 5 字节 PostgreSQL `D`/`C` 越界 Panic、Oracle TNS 非 ASCII 错误码 UTF-8 切片 Panic 与嵌套描述符无限递归栈溢出；修复 macOS `ChmodBPF` 提权安装 `/tmp` TOCTOU 隐患。
+- **协议解析与 PCAPNG 导出精度提升**：`.pcapng` 导出保留原始 `LinkType`（支持多接口 IDB）并将 DSB 密钥块写入包前，支持 `SPB`、二进制时间精度与 `if_tsoffset`；修复 MySQL 空字符串首列行误截断、HTTP/1.1 `100 Continue`/`HEAD` 配对错位、HTTP/2 动态表过早淘汰、Kafka `ApiVersions` v3+ 头偏移以及国密 TLCP 1.1 阶段归类。
+
+### AI Assistant, MCP Server & CLI / AI 助手、MCP 与 CLI 修复
+- **Windows AI & MCP 全面兼容**：修复 Windows 下 `ai_settings.json` 无法读写（补齐 `APPDATA`/`USERPROFILE`）、npm `.cmd` CLI 传多行参数失败、MCP 安装写入 `\\?\` 路径前缀问题；HTTP AI 请求体改由私密临时文件传递，突破命令行长度上限并避免进程列表泄露载荷。
+- **AI 工具调用与脱敏修复**：修复 `<wirefin_tool>` 含 `/` 属性解析死循环、对齐内置 AI 提示词与 MCP 参数名并补全参数别名；补强 JSON 引号内 `Bearer` / `Authorization` / 内联 JWT 与流标题脱敏；修复流式响应中途吞错与取消挂死。
+- **MCP 协议与安装器加固**：HTTP MCP 改为并发工作线程、修复 `Origin` 校验绕过与 `127.0.0.2` 误拒、支持标准 `ping` 与 stdio 批处理、JSON 解析器支持 UTF-16 Emoji 代理对并消除 O(N²) 验 UTF-8；修复 Codex `config.toml` / DSH 安装器边界与 `install-mcp.sh` 自循环软链删毁二进制的隐患；修复 `wirefin search`、`wirefin inspect --limit` 与 `wirefin mcp --http ::1`。
+
+### Compliance & Release Automation / 合规与发版流水线
+- 新增 [THIRD_PARTY_NOTICES.md](https://github.com/yaheeai/wirefin/blob/main/THIRD_PARTY_NOTICES.md) 并随全平台安装包分发；完善中英双语 README 的 Windows Npcap / SmartScreen、Linux `setcap`、零遥测与 AI 脱敏边界及合法使用声明；发布工作流自动提取 `CHANGELOG.md` 写入 GitHub Releases 正文。
+
+---
+
 ## [v0.1.3] - 2026-12-24
 
 ### Fixes / 问题修复
