@@ -1446,6 +1446,7 @@ impl McpServer {
                     "is_up": i.is_up,
                     "is_running": i.is_running,
                     "has_address": i.has_address,
+                    "addresses": i.addresses,
                     "is_active": active,
                 })
             })

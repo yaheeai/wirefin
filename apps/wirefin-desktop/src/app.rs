@@ -3373,9 +3373,14 @@ impl WirefinApp {
                 .find(|i| i.name == self.selected_iface)
         {
             let label = iface.label.trim();
-            if !label.is_empty() {
-                let mut chars = label.chars();
-                let short: String = chars.by_ref().take(28).collect();
+            let short_src = label
+                .split_once(':')
+                .map(|(head, _)| head.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(label);
+            if !short_src.is_empty() {
+                let mut chars = short_src.chars();
+                let short: String = chars.by_ref().take(24).collect();
                 return if chars.next().is_some() {
                     format!("{short}…")
                 } else {
@@ -16543,6 +16548,7 @@ impl WirefinApp {
         for (idx, iface) in self.capture_ifaces.iter().enumerate() {
             let name = iface.name.clone();
             let label = iface.label.clone();
+            let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             let is_sel = self.selected_iface == iface.name;
             let (status_text, badge_fg, badge_bg, badge_bd) = if is_up {
@@ -16556,6 +16562,7 @@ impl WirefinApp {
                     .id(("iface-row", idx))
                     .px_3()
                     .py_2()
+                    .gap(tokens::SPACE_2)
                     .justify_between()
                     .items_center()
                     .rounded(tokens::RADIUS_MD)
@@ -16586,12 +16593,27 @@ impl WirefinApp {
                             ),
                     )
                     .child(
-                        pill_badge(status_text, badge_fg, badge_bg, badge_bd)
-                            .w(px(44.))
-                            .flex()
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap(tokens::SPACE_2)
                             .items_center()
-                            .justify_center()
-                            .font_family(mono.clone()),
+                            .when_some(primary_ip, |el, ip| {
+                                el.child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(muted)
+                                        .child(SharedString::from(ip)),
+                                )
+                            })
+                            .child(
+                                pill_badge(status_text, badge_fg, badge_bg, badge_bd)
+                                    .w(px(44.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(mono.clone()),
+                            ),
                     ),
             );
         }
@@ -19399,12 +19421,14 @@ impl WirefinApp {
         for (idx, iface) in quick_ifaces.iter().enumerate() {
             let name = iface.name.clone();
             let label = iface.label.clone();
+            let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             iface_list = iface_list.child(
                 h_flex()
                     .id(("welcome-iface", idx))
                     .px_3()
                     .py_2()
+                    .gap(tokens::SPACE_2)
                     .justify_between()
                     .items_center()
                     .rounded(tokens::RADIUS_MD)
@@ -19446,6 +19470,15 @@ impl WirefinApp {
                             .flex_shrink_0()
                             .gap(tokens::SPACE_3)
                             .items_center()
+                            .when_some(primary_ip, |el, ip| {
+                                el.child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.muted)
+                                        .child(SharedString::from(ip)),
+                                )
+                            })
                             .child(
                                 pill_badge(
                                     if is_up { "UP" } else { "DOWN" },

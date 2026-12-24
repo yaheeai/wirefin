@@ -1,12 +1,13 @@
 //! Native Unix (`macOS` / `Linux`) `libpcap` live packet capture backend (no external `tcpdump` subprocess).
 
-use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint};
+use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::sync::Arc;
 
 use wirefin_core::{CoreError, LinkType, PacketId, RawPacket};
 
-use crate::platform::{InterfaceInfo, check_capture_permission};
+use crate::platform::{InterfaceInfo, check_capture_permission, friendly_unix_interface_label};
 #[cfg(target_os = "macos")]
 use crate::proc_macos::ProcessIndex;
 use crate::source::{CaptureConfig, CaptureStatus, PacketSource};
@@ -24,11 +25,20 @@ struct PcapT {
 }
 
 #[repr(C)]
+struct PcapAddr {
+    next: *mut PcapAddr,
+    addr: *mut u8,
+    netmask: *mut c_void,
+    broadaddr: *mut c_void,
+    dstaddr: *mut c_void,
+}
+
+#[repr(C)]
 struct PcapIf {
     next: *mut PcapIf,
     name: *mut c_char,
     description: *mut c_char,
-    addresses: *mut std::ffi::c_void,
+    addresses: *mut PcapAddr,
     flags: c_uint,
 }
 
@@ -90,6 +100,58 @@ fn cstr_from_buf(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
 }
 
+unsafe fn extract_pcap_addresses(mut addr_ptr: *mut PcapAddr) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    const AF_INET_VAL: u16 = 2;
+    #[cfg(target_os = "macos")]
+    const AF_INET6_VAL: u16 = 30;
+    #[cfg(target_os = "linux")]
+    const AF_INET_VAL: u16 = 2;
+    #[cfg(target_os = "linux")]
+    const AF_INET6_VAL: u16 = 10;
+
+    let mut ipv4s = Vec::new();
+    let mut ipv6s = Vec::new();
+
+    while !addr_ptr.is_null() {
+        let entry = unsafe { &*addr_ptr };
+        if !entry.addr.is_null() {
+            #[cfg(target_os = "macos")]
+            let family = unsafe { *entry.addr.add(1) as u16 };
+            #[cfg(target_os = "linux")]
+            let family = unsafe { u16::from_ne_bytes([*entry.addr, *entry.addr.add(1)]) };
+
+            if family == AF_INET_VAL {
+                let octets = unsafe {
+                    [
+                        *entry.addr.add(4),
+                        *entry.addr.add(5),
+                        *entry.addr.add(6),
+                        *entry.addr.add(7),
+                    ]
+                };
+                let ip = Ipv4Addr::from(octets).to_string();
+                if !ipv4s.contains(&ip) {
+                    ipv4s.push(ip);
+                }
+            } else if family == AF_INET6_VAL {
+                let mut octets = [0u8; 16];
+                for (i, slot) in octets.iter_mut().enumerate() {
+                    *slot = unsafe { *entry.addr.add(8 + i) };
+                }
+                let ip = Ipv6Addr::from(octets).to_string();
+                if !ipv6s.contains(&ip) {
+                    ipv6s.push(ip);
+                }
+            }
+        }
+        addr_ptr = entry.next;
+    }
+
+    ipv4s.extend(ipv6s);
+    ipv4s
+}
+
 /// Enumerates live capture interfaces directly via `libpcap::pcap_findalldevs`.
 pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
     let mut alldevs: *mut PcapIf = ptr::null_mut();
@@ -103,6 +165,11 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
         ))));
     }
 
+    #[cfg(target_os = "macos")]
+    let hw_map = crate::platform::load_macos_hardware_port_map();
+    #[cfg(not(target_os = "macos"))]
+    let hw_map = std::collections::HashMap::new();
+
     let mut out = Vec::new();
     let mut cur = alldevs;
     // SAFETY: `pcap_findalldevs` returns a linked list valid until `pcap_freealldevs`.
@@ -115,6 +182,7 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                 let is_up = (dev.flags & PCAP_IF_UP) != 0;
                 let is_running = (dev.flags & PCAP_IF_RUNNING) != 0;
                 let has_address = !dev.addresses.is_null();
+                let addresses = extract_pcap_addresses(dev.addresses);
                 let desc = if !dev.description.is_null() {
                     CStr::from_ptr(dev.description)
                         .to_string_lossy()
@@ -122,13 +190,7 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                 } else {
                     String::new()
                 };
-                let label = if !desc.is_empty() {
-                    format!("{name} ({desc})")
-                } else if is_loopback {
-                    format!("{name} (Loopback)")
-                } else {
-                    name.clone()
-                };
+                let label = friendly_unix_interface_label(&name, &desc, &hw_map, is_loopback);
                 out.push(InterfaceInfo {
                     name,
                     label,
@@ -136,6 +198,7 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                     is_up,
                     is_running,
                     has_address,
+                    addresses,
                 });
             }
             cur = dev.next;

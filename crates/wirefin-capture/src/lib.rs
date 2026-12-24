@@ -138,4 +138,81 @@ mod tests {
         assert_eq!(hit.pid, std::process::id());
         assert!(!hit.name.is_empty());
     }
+
+    #[test]
+    fn wireshark_style_interface_labels_and_plist_parser() {
+        let xml = r#"
+<plist version="1.0"><dict><key>Interfaces</key><array>
+  <dict>
+    <key>BSD Name</key>
+    <string>en0</string>
+    <key>SCNetworkInterfaceInfo</key>
+    <dict>
+      <key>UserDefinedName</key>
+      <string>Wi-Fi</string>
+    </dict>
+  </dict>
+  <dict>
+    <key>BSD Name</key>
+    <string>en3</string>
+    <key>SCNetworkInterfaceInfo</key>
+    <dict>
+      <key>UserDefinedName</key>
+      <string>Ethernet Adapter (en3)</string>
+    </dict>
+  </dict>
+  <dict>
+    <key>BSD Name</key>
+    <string>en9</string>
+    <key>SCNetworkInterfaceInfo</key>
+    <dict>
+      <key>UserDefinedName</key>
+      <string>USB 10/100/1000 LAN</string>
+    </dict>
+  </dict>
+</array></dict></plist>
+"#;
+        let hw = platform::parse_macos_network_interfaces_plist(xml);
+        assert_eq!(
+            platform::friendly_unix_interface_label("en0", "", &hw, false),
+            "Wi-Fi: en0"
+        );
+        assert_eq!(
+            platform::friendly_unix_interface_label("en3", "", &hw, false),
+            "Ethernet Adapter: en3"
+        );
+        assert_eq!(
+            platform::friendly_unix_interface_label("en9", "", &hw, false),
+            "USB 10/100/1000 LAN: en9"
+        );
+        assert_eq!(
+            platform::friendly_unix_interface_label("utun4", "", &hw, false),
+            "Tunnel (System Services, VPN): utun4"
+        );
+        assert_eq!(
+            platform::friendly_unix_interface_label("awdl0", "", &hw, false),
+            "Apple Wireless Direct Link: awdl0"
+        );
+        assert_eq!(
+            platform::friendly_unix_interface_label("llw0", "", &hw, false),
+            "Low-Latency WLAN: llw0"
+        );
+        assert_eq!(
+            platform::friendly_unix_interface_label("anpi1", "", &hw, false),
+            "Apple Network Peer Injection: anpi1"
+        );
+        assert_eq!(
+            platform::friendly_unix_interface_label("lo0", "", &hw, true),
+            "Loopback: lo0"
+        );
+        assert_eq!(
+            platform::format_windows_interface_label(
+                "\\Device\\NPF_{1234}",
+                Some("WLAN"),
+                "Intel(R) Wi-Fi 6E AX211",
+                false
+            ),
+            "WLAN: Intel(R) Wi-Fi 6E AX211"
+        );
+    }
 }

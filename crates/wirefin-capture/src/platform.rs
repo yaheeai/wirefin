@@ -1,5 +1,7 @@
 //! Cross-platform capture interface metadata and permission probing.
 
+use std::collections::HashMap;
+
 /// Metadata for a selectable network interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceInfo {
@@ -9,6 +11,7 @@ pub struct InterfaceInfo {
     pub is_up: bool,
     pub is_running: bool,
     pub has_address: bool,
+    pub addresses: Vec<String>,
 }
 
 impl InterfaceInfo {
@@ -16,6 +19,226 @@ impl InterfaceInfo {
     /// (matching Wireshark's active-interface detection heuristic).
     pub fn is_active(&self) -> bool {
         !self.is_loopback && self.is_up && self.is_running && self.has_address
+    }
+
+    /// Returns the preferred display IP (IPv4 first, then non-link-local IPv6).
+    /// Skips auto-assigned `fe80::` link-local IPv6 addresses to keep interface pickers clean.
+    pub fn primary_address(&self) -> Option<&str> {
+        self.addresses
+            .iter()
+            .find(|ip| !ip.contains(':'))
+            .or_else(|| {
+                self.addresses
+                    .iter()
+                    .find(|ip| !ip.to_ascii_lowercase().starts_with("fe80:"))
+            })
+            .map(String::as_str)
+    }
+}
+
+/// Parses macOS `/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist` XML
+/// to map BSD interface names (e.g. `en0`, `en9`) to Apple's user-defined hardware port names
+/// (e.g. `Wi-Fi`, `USB 10/100/1000 LAN`, `Thunderbolt 1`).
+pub fn parse_macos_network_interfaces_plist(xml: &str) -> HashMap<String, String> {
+    fn unescape_xml(s: &str) -> String {
+        s.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+    }
+
+    let mut map = HashMap::new();
+    let mut dict_depth: usize = 0;
+    let mut cur_bsd: Option<String> = None;
+    let mut cur_name: Option<String> = None;
+    let mut pending_key: Option<&'static str> = None;
+
+    let mut rest = xml;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt + 1..];
+        let Some(gt) = rest.find('>') else {
+            break;
+        };
+        let tag = rest[..gt].trim();
+        rest = &rest[gt + 1..];
+
+        if tag == "dict" {
+            dict_depth += 1;
+            if dict_depth == 2 {
+                cur_bsd = None;
+                cur_name = None;
+            }
+            pending_key = None;
+        } else if tag == "/dict" {
+            if dict_depth == 2
+                && let (Some(bsd), Some(name)) = (cur_bsd.take(), cur_name.take())
+            {
+                map.entry(bsd).or_insert(name);
+            }
+            dict_depth = dict_depth.saturating_sub(1);
+            pending_key = None;
+        } else if tag == "key" {
+            if let Some(end) = rest.find("</key>") {
+                let key_text = rest[..end].trim();
+                rest = &rest[end + 6..];
+                pending_key = match (dict_depth, key_text) {
+                    (2, "BSD Name") => Some("bsd"),
+                    (3, "UserDefinedName") => Some("name"),
+                    _ => None,
+                };
+            }
+        } else if tag == "string" {
+            if let Some(end) = rest.find("</string>") {
+                let val_raw = rest[..end].trim();
+                rest = &rest[end + 9..];
+                if let Some(key) = pending_key.take() {
+                    let val = unescape_xml(val_raw);
+                    let clean = val.trim();
+                    if !clean.is_empty() {
+                        match key {
+                            "bsd" => cur_bsd = Some(clean.to_string()),
+                            "name" => cur_name = Some(clean.to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if !tag.starts_with('/') {
+            pending_key = None;
+        }
+    }
+    map
+}
+
+/// Loads the macOS hardware-port name table directly from SystemConfiguration's plist
+/// (no subprocess or authorization prompt required).
+#[cfg(target_os = "macos")]
+pub fn load_macos_hardware_port_map() -> HashMap<String, String> {
+    match std::fs::read_to_string(
+        "/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist",
+    ) {
+        Ok(xml) => parse_macos_network_interfaces_plist(&xml),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Builds a Wireshark-style friendly label (`<Category / Hardware Name>: <device>`) for Unix
+/// interfaces on macOS and Linux.
+pub fn friendly_unix_interface_label(
+    name: &str,
+    pcap_desc: &str,
+    hw_map: &HashMap<String, String>,
+    is_loopback: bool,
+) -> String {
+    if let Some(hw_name) = hw_map.get(name) {
+        let trimmed = hw_name.trim();
+        let suffix = format!("({name})");
+        let clean = trimmed
+            .strip_suffix(&suffix)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed);
+        return format!("{clean}: {name}");
+    }
+
+    let desc_trim = pcap_desc.trim();
+    if name == "any" {
+        return "All Interfaces: any".to_string();
+    }
+    if is_loopback || name == "lo" || name.starts_with("lo") {
+        return format!("Loopback: {name}");
+    }
+
+    let category = if name.starts_with("utun") {
+        Some("Tunnel (System Services, VPN)")
+    } else if name.starts_with("awdl") {
+        Some("Apple Wireless Direct Link")
+    } else if name.starts_with("llw") {
+        Some("Low-Latency WLAN")
+    } else if name.starts_with("anpi") {
+        Some("Apple Network Peer Injection")
+    } else if name.starts_with("anri") {
+        Some("Apple Network Remote Interface")
+    } else if name.starts_with("ap") && name[2..].bytes().all(|b| b.is_ascii_digit()) {
+        Some("Access Point")
+    } else if name == "bridge0" && cfg!(target_os = "macos") {
+        Some("Thunderbolt Bridge")
+    } else if name.starts_with("bridge") {
+        Some("Bridge")
+    } else if name.starts_with("ipsec") {
+        Some("IPsec VPN")
+    } else if name.starts_with("gif") {
+        Some("Generic Tunnel")
+    } else if name.starts_with("stf") {
+        Some("6to4 Tunnel")
+    } else if name.starts_with("feth") {
+        Some("Fake Ethernet")
+    } else if name.starts_with("vmenet") {
+        Some("Virtual Machine Network")
+    } else if name.starts_with("pktap") {
+        Some("Packet Tap")
+    } else if name.starts_with("iptap") {
+        Some("IP Tap")
+    } else if name.starts_with("XHC") || name.starts_with("VHC") {
+        Some("USB Capture")
+    } else if name.starts_with("wg")
+        || name.starts_with("tailscale")
+        || name.starts_with("tun")
+        || name.starts_with("tap")
+    {
+        Some("Tunnel (VPN)")
+    } else if name.starts_with("docker")
+        || name.starts_with("br-")
+        || name.starts_with("cni")
+        || name.starts_with("flannel")
+    {
+        Some("Container Bridge")
+    } else if name.starts_with("veth") {
+        Some("Container Virtual Ethernet")
+    } else if name.starts_with("virbr") || name.starts_with("vnet") {
+        Some("Virtual Machine Bridge")
+    } else if name.starts_with("wl")
+        || (cfg!(target_os = "linux")
+            && std::path::Path::new(&format!("/sys/class/net/{name}/wireless")).exists())
+    {
+        Some("Wi-Fi")
+    } else if name.starts_with("eth")
+        || name.starts_with("enp")
+        || name.starts_with("eno")
+        || name.starts_with("ens")
+    {
+        Some("Ethernet")
+    } else {
+        None
+    };
+
+    if let Some(cat) = category {
+        format!("{cat}: {name}")
+    } else if !desc_trim.is_empty() && desc_trim != name {
+        format!("{desc_trim}: {name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Builds a Wireshark-style friendly label (`<Connection Name>: <Hardware Model>`) for Windows
+/// Npcap interfaces.
+pub fn format_windows_interface_label(
+    name: &str,
+    connection_name: Option<&str>,
+    hardware_desc: &str,
+    is_loopback: bool,
+) -> String {
+    let conn = connection_name.map(str::trim).filter(|s| !s.is_empty());
+    let desc = hardware_desc.trim();
+    match (conn, desc.is_empty()) {
+        (Some(c), false) if !c.eq_ignore_ascii_case(desc) => format!("{c}: {desc}"),
+        (Some(c), _) => c.to_string(),
+        (None, false) if is_loopback => format!("Loopback: {desc}"),
+        (None, false) => desc.to_string(),
+        (None, true) if is_loopback => "Loopback (Npcap)".to_string(),
+        (None, true) => name.to_string(),
     }
 }
 
@@ -149,19 +372,21 @@ pub fn default_interfaces() -> Vec<InterfaceInfo> {
         vec![
             InterfaceInfo {
                 name: "en0".to_string(),
-                label: "en0 (Wi-Fi)".to_string(),
+                label: "Wi-Fi: en0".to_string(),
                 is_loopback: false,
                 is_up: true,
                 is_running: true,
                 has_address: true,
+                addresses: Vec::new(),
             },
             InterfaceInfo {
                 name: "lo0".to_string(),
-                label: "lo0 (Loopback)".to_string(),
+                label: "Loopback: lo0".to_string(),
                 is_loopback: true,
                 is_up: true,
                 is_running: true,
                 has_address: true,
+                addresses: vec!["127.0.0.1".to_string()],
             },
         ]
     }
@@ -174,17 +399,19 @@ pub fn default_interfaces() -> Vec<InterfaceInfo> {
             is_up: true,
             is_running: true,
             has_address: true,
+            addresses: vec!["127.0.0.1".to_string()],
         }]
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         vec![InterfaceInfo {
             name: "any".to_string(),
-            label: "any".to_string(),
+            label: "All Interfaces: any".to_string(),
             is_loopback: false,
             is_up: true,
             is_running: true,
             has_address: true,
+            addresses: Vec::new(),
         }]
     }
 }

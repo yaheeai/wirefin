@@ -6,12 +6,13 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uchar, c_uint, c_void};
 use std::mem::transmute;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use wirefin_core::{CoreError, LinkType, PacketId, RawPacket};
 
-use crate::platform::{InterfaceInfo, check_capture_permission};
+use crate::platform::{InterfaceInfo, check_capture_permission, format_windows_interface_label};
 use crate::source::{CaptureConfig, CaptureStatus, PacketSource};
 
 const PCAP_ERRBUF_SIZE: usize = 256;
@@ -28,11 +29,20 @@ struct PcapT {
 }
 
 #[repr(C)]
+struct PcapAddr {
+    next: *mut PcapAddr,
+    addr: *mut u8,
+    netmask: *mut c_void,
+    broadaddr: *mut c_void,
+    dstaddr: *mut c_void,
+}
+
+#[repr(C)]
 struct PcapIf {
     next: *mut PcapIf,
     name: *mut c_char,
     description: *mut c_char,
-    addresses: *mut c_void,
+    addresses: *mut PcapAddr,
     flags: c_uint,
 }
 
@@ -55,6 +65,10 @@ struct BpfProgram {
     bf_insns: *mut c_void,
 }
 
+const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
+const KEY_READ: u32 = 0x0002_0019;
+const REG_SZ: u32 = 1;
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryExW(
@@ -64,6 +78,26 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
     fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(
+        h_key: *mut c_void,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut *mut c_void,
+    ) -> i32;
+    fn RegQueryValueExW(
+        h_key: *mut c_void,
+        lp_value_name: *const u16,
+        lp_reserved: *mut u32,
+        lp_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(h_key: *mut c_void) -> i32;
 }
 
 type FnPcapFindAllDevs = unsafe extern "C" fn(*mut *mut PcapIf, *mut c_char) -> c_int;
@@ -196,6 +230,108 @@ fn cstr_from_buf(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned() }
 }
 
+/// Looks up the human-friendly Windows Network Connections name (e.g. `WLAN`, `以太网`, `Tailscale`)
+/// from `HKLM\SYSTEM\CurrentControlSet\Control\Network\{4D36E972-...}\{GUID}\Connection\Name`.
+fn lookup_windows_connection_name(npf_name: &str) -> Option<String> {
+    let start = npf_name.find('{')?;
+    let end = npf_name[start..].find('}')?;
+    let guid = &npf_name[start..=start + end];
+    let subkey = format!(
+        "SYSTEM\\CurrentControlSet\\Control\\Network\\{{4D36E972-E325-11CE-BFC1-08002BE10318}}\\{guid}\\Connection"
+    );
+    let wide_subkey = to_wide_nul(&subkey);
+    let wide_value = to_wide_nul("Name");
+
+    let mut hkey: *mut c_void = ptr::null_mut();
+    // SAFETY: `wide_subkey` is NUL-terminated UTF-16 and `hkey` is a valid out-pointer.
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            wide_subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != 0 || hkey.is_null() {
+        return None;
+    }
+
+    let mut val_type: u32 = 0;
+    let mut buf = [0u16; 256];
+    let mut byte_len: u32 = (buf.len() * 2) as u32;
+    // SAFETY: `hkey` is open; `buf` holds `byte_len` bytes.
+    let qrc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            wide_value.as_ptr(),
+            ptr::null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        )
+    };
+    unsafe {
+        RegCloseKey(hkey);
+    }
+
+    if qrc != 0 || val_type != REG_SZ || byte_len < 2 {
+        return None;
+    }
+    let u16_len = (byte_len as usize / 2).min(buf.len());
+    let trimmed = &buf[..u16_len];
+    let end_nul = trimmed
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(trimmed.len());
+    let name = String::from_utf16_lossy(&trimmed[..end_nul])
+        .trim()
+        .to_string();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+unsafe fn extract_pcap_addresses(mut addr_ptr: *mut PcapAddr) -> Vec<String> {
+    const AF_INET_WIN: u16 = 2;
+    const AF_INET6_WIN: u16 = 23;
+
+    let mut ipv4s = Vec::new();
+    let mut ipv6s = Vec::new();
+
+    while !addr_ptr.is_null() {
+        let entry = unsafe { &*addr_ptr };
+        if !entry.addr.is_null() {
+            let family = unsafe { u16::from_ne_bytes([*entry.addr, *entry.addr.add(1)]) };
+            if family == AF_INET_WIN {
+                let octets = unsafe {
+                    [
+                        *entry.addr.add(4),
+                        *entry.addr.add(5),
+                        *entry.addr.add(6),
+                        *entry.addr.add(7),
+                    ]
+                };
+                let ip = Ipv4Addr::from(octets).to_string();
+                if !ipv4s.contains(&ip) {
+                    ipv4s.push(ip);
+                }
+            } else if family == AF_INET6_WIN {
+                let mut octets = [0u8; 16];
+                for (i, slot) in octets.iter_mut().enumerate() {
+                    *slot = unsafe { *entry.addr.add(8 + i) };
+                }
+                let ip = Ipv6Addr::from(octets).to_string();
+                if !ipv6s.contains(&ip) {
+                    ipv6s.push(ip);
+                }
+            }
+        }
+        addr_ptr = entry.next;
+    }
+
+    ipv4s.extend(ipv6s);
+    ipv4s
+}
+
 /// Enumerates live capture interfaces via Npcap's `pcap_findalldevs`.
 pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
     let api = load_wpcap_api()
@@ -223,6 +359,7 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                 let is_loopback = (dev.flags & PCAP_IF_LOOPBACK) != 0
                     || name.to_ascii_lowercase().contains("loopback");
                 let has_address = !dev.addresses.is_null();
+                let addresses = extract_pcap_addresses(dev.addresses);
                 let mut is_up = (dev.flags & PCAP_IF_UP) != 0;
                 let mut is_running = (dev.flags & PCAP_IF_RUNNING) != 0;
                 // Legacy WinPcap or some Npcap adapters omit UP/RUNNING flags even when bound.
@@ -238,13 +375,9 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                 } else {
                     String::new()
                 };
-                let label = if !desc.is_empty() {
-                    desc
-                } else if is_loopback {
-                    "Loopback (Npcap)".to_string()
-                } else {
-                    name.clone()
-                };
+                let conn_name = lookup_windows_connection_name(&name);
+                let label =
+                    format_windows_interface_label(&name, conn_name.as_deref(), &desc, is_loopback);
                 out.push(InterfaceInfo {
                     name,
                     label,
@@ -252,6 +385,7 @@ pub fn list_live_interfaces() -> Result<Vec<InterfaceInfo>, CoreError> {
                     is_up,
                     is_running,
                     has_address,
+                    addresses,
                 });
             }
             cur = dev.next;

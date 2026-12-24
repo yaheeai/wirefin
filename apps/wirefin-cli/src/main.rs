@@ -668,7 +668,22 @@ fn run_interfaces() -> Result<(), Box<dyn std::error::Error>> {
 
     for iface in ifaces {
         let kind = if iface.is_loopback { "loopback" } else { "net" };
-        println!("{:<12} [{}] {}", iface.name, kind, iface.label);
+        let status = if iface.is_up && iface.is_running {
+            "UP"
+        } else {
+            "DOWN"
+        };
+        if let Some(ip) = iface.primary_address() {
+            println!(
+                "{:<12} [{:<8}] {:<4} {:<16} {}",
+                iface.name, kind, status, ip, iface.label
+            );
+        } else {
+            println!(
+                "{:<12} [{:<8}] {:<4} {:<16} {}",
+                iface.name, kind, status, "-", iface.label
+            );
+        }
     }
     Ok(())
 }
