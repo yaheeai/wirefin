@@ -22,9 +22,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyView, App, ClipboardItem, Context, DispatchPhase, Div, DragMoveEvent, Entity,
-    ExternalPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow, PathPromptOptions, Pixels,
-    Point, Render, ScrollHandle, SharedString, StyleRefinement, WeakEntity, Window, canvas,
+    ExternalPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Overflow, PathPromptOptions, Pixels, Point,
+    Render, ScrollHandle, SharedString, StyleRefinement, Subscription, WeakEntity, Window, canvas,
     deferred, div, point, px, relative, rems,
 };
 use serde::{Deserialize, Serialize};
@@ -985,7 +985,10 @@ pub(crate) struct WirefinApp {
     df_sug_index: usize,
     df_sug_dismissed: bool,
     df_sug_navigated: bool,
+    search_draft: String,
     filter_chips: Vec<FilterChip>,
+    applied_filter_chips: Vec<FilterChip>,
+    _search_keystroke_sub: Subscription,
     layout_tree: LayoutNode,
     layout_version: u64,
     dragging_pane: Option<PaneKind>,
@@ -1035,16 +1038,38 @@ impl WirefinApp {
         });
         cx.observe(&search_input, |this, inp, cx| {
             let next = inp.read(cx).value().to_string();
-            if this.filter.search_text != next {
-                this.filter.search_text = next;
+            if this.search_draft != next {
+                this.search_draft = next;
                 this.df_sug_dismissed = false;
                 this.df_sug_index = 0;
                 this.df_sug_navigated = false;
-                this.reconcile_selection();
+                // When user empties both chips and input, immediately restore all flows.
+                if this.search_draft.trim().is_empty()
+                    && this.filter_chips.is_empty()
+                    && (!this.filter.search_text.is_empty()
+                        || !this.applied_filter_chips.is_empty())
+                {
+                    this.filter.search_text.clear();
+                    this.applied_filter_chips.clear();
+                    this.reconcile_selection();
+                }
                 cx.notify();
             }
         })
         .detach();
+        let weak_self = cx.entity().downgrade();
+        let search_keystroke_sub = cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(entity) = weak_self.upgrade() else {
+                return;
+            };
+            let keystroke = event.keystroke.clone();
+            let consumed = entity.update(cx, |this, cx| {
+                this.handle_search_keystroke(&keystroke, window, cx)
+            });
+            if consumed {
+                cx.stop_propagation();
+            }
+        });
         let initial_lang_for_ai = initial_settings.language.resolve();
         let ai_prov_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1470,7 +1495,10 @@ impl WirefinApp {
             df_sug_index: 0,
             df_sug_dismissed: false,
             df_sug_navigated: false,
+            search_draft: String::new(),
             filter_chips: Vec::new(),
+            applied_filter_chips: Vec::new(),
+            _search_keystroke_sub: search_keystroke_sub,
             layout_tree: initial_layout,
             layout_version: 0,
             dragging_pane: None,
@@ -3329,7 +3357,150 @@ impl WirefinApp {
     }
 
     fn sync_search_text(&mut self, cx: &App) {
-        self.filter.search_text = self.search_input.read(cx).value().to_string();
+        self.search_draft = self.search_input.read(cx).value().to_string();
+    }
+
+    /// Intercepts search-bar navigation keys (`Tab`, `Shift+Tab`, `Enter`, `Up`, `Down`,
+    /// `Escape`, empty `Backspace`) BEFORE GPUI dispatches `Root::Tab` (`focus_next`) or
+    /// `Input` actions, preventing focus from ever escaping unexpectedly to other controls.
+    fn handle_search_keystroke(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return false;
+        }
+        if keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.alt {
+            return false;
+        }
+        self.sync_search_text(cx);
+        let has_text = !self.search_draft.trim().is_empty();
+        let key = keystroke.key.as_str();
+
+        match key {
+            "tab" => {
+                if keystroke.modifiers.shift {
+                    self.chipify_current_input(Some(FilterJoinOp::Or), window, cx);
+                    return true;
+                }
+                if has_text && !self.df_sug_dismissed {
+                    let ctx = FilterSuggestContext::from_flows(&self.flows);
+                    let suggestions: Vec<_> =
+                        suggest_completions_with_context(&self.search_draft, &ctx)
+                            .into_iter()
+                            .take(10)
+                            .collect();
+                    if !suggestions.is_empty() {
+                        let pick = self.df_sug_index.min(suggestions.len() - 1);
+                        let sug = &suggestions[pick];
+                        if sug.kind == "chip" {
+                            self.chipify_current_input(None, window, cx);
+                        } else {
+                            let next_val = sug.insert_text.clone();
+                            self.search_draft = next_val.clone();
+                            self.df_sug_index = 0;
+                            self.df_sug_navigated = false;
+                            self.df_sug_dismissed = false;
+                            self.search_input.update(cx, |input, cx| {
+                                input.set_value(next_val, window, cx);
+                            });
+                            cx.notify();
+                        }
+                        return true;
+                    }
+                }
+                self.chipify_current_input(None, window, cx);
+                true
+            }
+            "down" => {
+                if has_text && !self.df_sug_dismissed {
+                    let ctx = FilterSuggestContext::from_flows(&self.flows);
+                    let len = suggest_completions_with_context(&self.search_draft, &ctx)
+                        .len()
+                        .min(10);
+                    if len > 0 {
+                        self.df_sug_index = (self.df_sug_index + 1) % len;
+                        self.df_sug_navigated = true;
+                        cx.notify();
+                        return true;
+                    }
+                }
+                false
+            }
+            "up" => {
+                if has_text && !self.df_sug_dismissed {
+                    let ctx = FilterSuggestContext::from_flows(&self.flows);
+                    let len = suggest_completions_with_context(&self.search_draft, &ctx)
+                        .len()
+                        .min(10);
+                    if len > 0 {
+                        self.df_sug_index = if self.df_sug_index == 0 {
+                            len - 1
+                        } else {
+                            self.df_sug_index - 1
+                        };
+                        self.df_sug_navigated = true;
+                        cx.notify();
+                        return true;
+                    }
+                }
+                false
+            }
+            "enter" => {
+                if has_text && !self.df_sug_dismissed && self.df_sug_navigated {
+                    let ctx = FilterSuggestContext::from_flows(&self.flows);
+                    let suggestions: Vec<_> =
+                        suggest_completions_with_context(&self.search_draft, &ctx)
+                            .into_iter()
+                            .take(10)
+                            .collect();
+                    if !suggestions.is_empty() {
+                        let pick = self.df_sug_index.min(suggestions.len() - 1);
+                        let sug = &suggestions[pick];
+                        if sug.kind == "chip" {
+                            self.chipify_current_input(None, window, cx);
+                        } else {
+                            let next_val = sug.insert_text.clone();
+                            self.search_draft = next_val.clone();
+                            self.df_sug_index = 0;
+                            self.df_sug_navigated = false;
+                            self.df_sug_dismissed = false;
+                            self.search_input.update(cx, |input, cx| {
+                                input.set_value(next_val, window, cx);
+                            });
+                            cx.notify();
+                        }
+                        return true;
+                    }
+                }
+                self.execute_display_filter_search(window, cx);
+                true
+            }
+            "backspace" => {
+                if self.search_draft.is_empty() && !self.filter_chips.is_empty() {
+                    self.pop_last_chip_into_input(window, cx);
+                    return true;
+                }
+                false
+            }
+            "escape" => {
+                if !self.df_sug_dismissed {
+                    self.df_sug_dismissed = true;
+                    self.df_sug_navigated = false;
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     fn record_filter_history(&mut self, query: &str) {
@@ -3357,7 +3528,7 @@ impl WirefinApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let trimmed = self.filter.search_text.trim().to_string();
+        let trimmed = self.search_draft.trim().to_string();
         if !can_chipify(&trimmed) {
             return false;
         }
@@ -3368,7 +3539,7 @@ impl WirefinApp {
             expr: trimmed,
             join,
         });
-        self.filter.search_text.clear();
+        self.search_draft.clear();
         self.df_sug_index = 0;
         self.df_sug_navigated = false;
         self.df_sug_dismissed = false;
@@ -3377,7 +3548,6 @@ impl WirefinApp {
         });
         let handle = self.search_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
-        self.reconcile_selection();
         cx.notify();
         true
     }
@@ -3388,7 +3558,15 @@ impl WirefinApp {
                 FilterJoinOp::And => FilterJoinOp::Or,
                 FilterJoinOp::Or => FilterJoinOp::And,
             };
-            self.reconcile_selection();
+            // Re-apply immediately when draft is valid so toggling AND/OR gives instant feedback.
+            if !matches!(
+                evaluate_combined_filter(&self.filter_chips, &self.search_draft),
+                CombinedFilterPlan::Invalid(_)
+            ) {
+                self.applied_filter_chips = self.filter_chips.clone();
+                self.filter.search_text = self.search_draft.trim().to_string();
+                self.reconcile_selection();
+            }
             cx.notify();
         }
     }
@@ -3396,14 +3574,21 @@ impl WirefinApp {
     fn remove_filter_chip(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.filter_chips.len() {
             self.filter_chips.remove(idx);
-            self.reconcile_selection();
+            if !matches!(
+                evaluate_combined_filter(&self.filter_chips, &self.search_draft),
+                CombinedFilterPlan::Invalid(_)
+            ) {
+                self.applied_filter_chips = self.filter_chips.clone();
+                self.filter.search_text = self.search_draft.trim().to_string();
+                self.reconcile_selection();
+            }
             cx.notify();
         }
     }
 
     fn pop_last_chip_into_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(last) = self.filter_chips.pop() {
-            self.filter.search_text = last.expr.clone();
+            self.search_draft = last.expr.clone();
             self.df_sug_index = 0;
             self.df_sug_navigated = false;
             self.df_sug_dismissed = false;
@@ -3412,15 +3597,16 @@ impl WirefinApp {
             });
             let handle = self.search_input.read(cx).focus_handle(cx);
             handle.focus(window, cx);
-            self.reconcile_selection();
             cx.notify();
         }
     }
 
     fn execute_display_filter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_search_text(cx);
-        match evaluate_combined_filter(&self.filter_chips, &self.filter.search_text) {
+        match evaluate_combined_filter(&self.filter_chips, &self.search_draft) {
             CombinedFilterPlan::Expr { composed_text, .. } => {
+                self.applied_filter_chips = self.filter_chips.clone();
+                self.filter.search_text = self.search_draft.trim().to_string();
                 self.record_filter_history(&composed_text);
                 self.df_sug_dismissed = true;
                 self.df_sug_navigated = false;
@@ -3428,6 +3614,8 @@ impl WirefinApp {
                 cx.notify();
             }
             CombinedFilterPlan::PlainText(q) => {
+                self.applied_filter_chips = self.filter_chips.clone();
+                self.filter.search_text = q.clone();
                 self.record_filter_history(&q);
                 self.df_sug_dismissed = true;
                 self.df_sug_navigated = false;
@@ -3435,6 +3623,8 @@ impl WirefinApp {
                 cx.notify();
             }
             CombinedFilterPlan::Empty => {
+                self.applied_filter_chips.clear();
+                self.filter.search_text.clear();
                 self.df_sug_dismissed = true;
                 self.df_sug_navigated = false;
                 self.reconcile_selection();
@@ -3452,6 +3642,8 @@ impl WirefinApp {
 
     fn apply_filter_preset(&mut self, expr: String, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_chips.clear();
+        self.applied_filter_chips.clear();
+        self.search_draft = expr.clone();
         self.filter.search_text = expr.clone();
         self.df_sug_index = 0;
         self.df_sug_navigated = false;
@@ -3464,21 +3656,8 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn clear_display_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter_chips.clear();
-        self.filter.search_text.clear();
-        self.df_sug_index = 0;
-        self.df_sug_navigated = false;
-        self.df_sug_dismissed = false;
-        self.search_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
-        self.reconcile_selection();
-        cx.notify();
-    }
-
     fn compute_visible_flows(&self) -> (Vec<&FlowChain>, DisplayFilterStatus) {
-        match evaluate_combined_filter(&self.filter_chips, &self.filter.search_text) {
+        match evaluate_combined_filter(&self.applied_filter_chips, &self.filter.search_text) {
             CombinedFilterPlan::Expr {
                 expr,
                 extra_plain_text,
@@ -3546,7 +3725,9 @@ impl WirefinApp {
         self.selected_tx_index = None;
         self.payload_side_override = None;
         self.toggled_layers.clear();
+        self.search_draft.clear();
         self.filter_chips.clear();
+        self.applied_filter_chips.clear();
         self.filter.clear_all();
         self.selection = SelectionState::new();
         if let Ok(mut guard) = self.capture_packets.lock() {
@@ -3758,7 +3939,9 @@ impl WirefinApp {
             self.flows_render_limit = 120;
             self.collapsed_stages.clear();
             self.toggled_layers.clear();
+            self.search_draft.clear();
             self.filter_chips.clear();
+            self.applied_filter_chips.clear();
             self.filter.clear_all();
             self.selection = SelectionState::new();
             let iface_disp = self.selected_iface_display();
@@ -5873,6 +6056,8 @@ impl WirefinApp {
                     move |this, window, cx| {
                         let expr = format!("sip.call_id == \"{cid}\"");
                         this.filter_chips.clear();
+                        this.applied_filter_chips.clear();
+                        this.search_draft = expr.clone();
                         this.filter.search_text = expr.clone();
                         this.df_sug_dismissed = true;
                         this.df_sug_navigated = false;
@@ -8648,7 +8833,7 @@ impl WirefinApp {
                             ),
                     )
                     .when(
-                        self.filter.has_active_chips() || !self.filter_chips.is_empty(),
+                        self.filter.has_active_chips() || !self.applied_filter_chips.is_empty(),
                         |el| {
                             el.child(
                                 h_flex().justify_end().child(
@@ -8657,7 +8842,9 @@ impl WirefinApp {
                                         .small()
                                         .label(crate::i18n::tr("清除筛选"))
                                         .on_click(cx.listener(|this, _, window, cx| {
+                                            this.search_draft.clear();
                                             this.filter_chips.clear();
+                                            this.applied_filter_chips.clear();
                                             this.filter.clear_all();
                                             this.search_input.update(cx, |input, cx| {
                                                 input.set_value("", window, cx);
@@ -8765,11 +8952,13 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
-        let plan = evaluate_combined_filter(&self.filter_chips, &self.filter.search_text);
-        let has_text = !self.filter.search_text.trim().is_empty();
+        let plan = evaluate_combined_filter(&self.filter_chips, &self.search_draft);
+        let has_text = !self.search_draft.trim().is_empty();
         let has_chips = !self.filter_chips.is_empty();
         let has_any = has_text || has_chips;
-        let pending_can_chip = has_text && can_chipify(&self.filter.search_text);
+        let has_pending_changes = self.search_draft.trim() != self.filter.search_text.trim()
+            || self.filter_chips != self.applied_filter_chips;
+        let pending_can_chip = has_text && can_chipify(&self.search_draft);
 
         let suggest_ctx = if search_focused && !self.df_sug_dismissed {
             Some(FilterSuggestContext::from_flows(&self.flows))
@@ -8778,7 +8967,7 @@ impl WirefinApp {
         };
         let suggestions: Vec<_> = if let Some(ref ctx) = suggest_ctx {
             if has_text {
-                suggest_completions_with_context(&self.filter.search_text, ctx)
+                suggest_completions_with_context(&self.search_draft, ctx)
                     .into_iter()
                     .take(10)
                     .collect()
@@ -8802,10 +8991,6 @@ impl WirefinApp {
         } else {
             self.df_sug_index.min(suggestions.len() - 1)
         };
-        let kb_suggestions: Vec<(&'static str, String)> = suggestions
-            .iter()
-            .map(|s| (s.kind, s.insert_text.clone()))
-            .collect();
 
         let is_invalid = matches!(plan, CombinedFilterPlan::Invalid(_));
         let is_expr_active = matches!(plan, CombinedFilterPlan::Expr { .. });
@@ -9053,7 +9238,7 @@ impl WirefinApp {
                                 this.chipify_current_input(None, window, cx);
                             } else {
                                 let next_val = insert.clone();
-                                this.filter.search_text = next_val.clone();
+                                this.search_draft = next_val.clone();
                                 this.df_sug_index = 0;
                                 this.df_sug_navigated = false;
                                 this.df_sug_dismissed = false;
@@ -9062,7 +9247,6 @@ impl WirefinApp {
                                 });
                                 let handle = this.search_input.read(cx).focus_handle(cx);
                                 handle.focus(window, cx);
-                                this.reconcile_selection();
                                 cx.notify();
                             }
                         }),
@@ -9194,7 +9378,7 @@ impl WirefinApp {
         if has_chips && pending_can_chip {
             let preview_join = suggested_join_op(
                 self.filter_chips.last().map(|c| c.expr.as_str()),
-                self.filter.search_text.trim(),
+                self.search_draft.trim(),
             );
             let is_or = preview_join == FilterJoinOp::Or;
             let (j_fg, j_bg, j_bd) = if is_or {
@@ -9229,7 +9413,8 @@ impl WirefinApp {
             ),
         );
 
-        let search_btn_active = has_any && !is_invalid;
+        let search_btn_primary = has_pending_changes && has_any && !is_invalid;
+        let search_btn_applied = !has_pending_changes && has_any && !is_invalid;
 
         h_flex()
             .w_full()
@@ -9267,100 +9452,6 @@ impl WirefinApp {
                             }
                         }),
                     )
-                    .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                        let key = ev.keystroke.key.as_str();
-                        match key {
-                            "down" if show_typing_dropdown && !kb_suggestions.is_empty() => {
-                                this.df_sug_index = (this.df_sug_index + 1) % kb_suggestions.len();
-                                this.df_sug_navigated = true;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            "up" if show_typing_dropdown && !kb_suggestions.is_empty() => {
-                                this.df_sug_index = if this.df_sug_index == 0 {
-                                    kb_suggestions.len() - 1
-                                } else {
-                                    this.df_sug_index - 1
-                                };
-                                this.df_sug_navigated = true;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            "tab" => {
-                                if ev.keystroke.modifiers.shift {
-                                    if this.chipify_current_input(
-                                        Some(FilterJoinOp::Or),
-                                        window,
-                                        cx,
-                                    ) {
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                }
-                                if show_typing_dropdown && !kb_suggestions.is_empty() {
-                                    let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
-                                    let (kind, next_val) = kb_suggestions[pick].clone();
-                                    if kind == "chip" {
-                                        this.chipify_current_input(None, window, cx);
-                                    } else {
-                                        this.filter.search_text = next_val.clone();
-                                        this.df_sug_index = 0;
-                                        this.df_sug_navigated = false;
-                                        this.df_sug_dismissed = false;
-                                        this.search_input.update(cx, |input, cx| {
-                                            input.set_value(next_val, window, cx);
-                                        });
-                                        this.reconcile_selection();
-                                        cx.notify();
-                                    }
-                                    cx.stop_propagation();
-                                } else if this.chipify_current_input(None, window, cx) {
-                                    cx.stop_propagation();
-                                }
-                            }
-                            "enter" => {
-                                if show_typing_dropdown
-                                    && !kb_suggestions.is_empty()
-                                    && this.df_sug_navigated
-                                {
-                                    let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
-                                    let (kind, next_val) = kb_suggestions[pick].clone();
-                                    if kind == "chip" {
-                                        this.chipify_current_input(None, window, cx);
-                                    } else {
-                                        this.filter.search_text = next_val.clone();
-                                        this.df_sug_index = 0;
-                                        this.df_sug_navigated = false;
-                                        this.df_sug_dismissed = false;
-                                        this.search_input.update(cx, |input, cx| {
-                                            input.set_value(next_val, window, cx);
-                                        });
-                                        this.reconcile_selection();
-                                        cx.notify();
-                                    }
-                                    cx.stop_propagation();
-                                } else {
-                                    this.execute_display_filter_search(window, cx);
-                                    cx.stop_propagation();
-                                }
-                            }
-                            "backspace" => {
-                                if this.filter.search_text.is_empty()
-                                    && !this.filter_chips.is_empty()
-                                {
-                                    this.pop_last_chip_into_input(window, cx);
-                                    cx.stop_propagation();
-                                }
-                            }
-                            "escape" if show_dropdown => {
-                                this.df_sug_dismissed = true;
-                                this.df_sug_navigated = false;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                            _ => {}
-                        }
-                    }))
                     .child(input_row)
                     .when(show_dropdown, |el| {
                         el.child(
@@ -9431,19 +9522,23 @@ impl WirefinApp {
                     .items_center()
                     .rounded(tokens::RADIUS_MD)
                     .border_1()
-                    .border_color(if search_btn_active {
+                    .border_color(if search_btn_primary {
                         pal.primary
+                    } else if search_btn_applied {
+                        pal.green_bd
                     } else {
                         pal.border
                     })
-                    .bg(if search_btn_active {
+                    .bg(if search_btn_primary {
                         pal.primary
+                    } else if search_btn_applied {
+                        pal.green_bg
                     } else {
                         pal.surface
                     })
                     .cursor_pointer()
                     .hover(move |s| {
-                        if search_btn_active {
+                        if search_btn_primary {
                             s.opacity(0.9)
                         } else {
                             s.bg(pal.surface_hover)
@@ -9455,8 +9550,10 @@ impl WirefinApp {
                     .child(wf_icon_colored(
                         IconName::Search,
                         tokens::ICON_XS,
-                        if search_btn_active {
+                        if search_btn_primary {
                             pal.primary_fg
+                        } else if search_btn_applied {
+                            pal.green
                         } else {
                             pal.muted
                         },
@@ -9465,25 +9562,16 @@ impl WirefinApp {
                         div()
                             .text_size(tokens::FONT_CAPTION)
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if search_btn_active {
+                            .text_color(if search_btn_primary {
                                 pal.primary_fg
+                            } else if search_btn_applied {
+                                pal.green
                             } else {
                                 pal.fg
                             })
                             .child(self.t("filter.search")),
                     ),
             )
-            .when(has_any, |el| {
-                el.child(
-                    Button::new("df-clear-btn")
-                        .ghost()
-                        .small()
-                        .label(crate::i18n::tr("清空"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.clear_display_filter(window, cx);
-                        })),
-                )
-            })
     }
 
     fn render_timeflow(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -19103,7 +19191,9 @@ impl WirefinApp {
                                 let target_visible =
                                     this.compute_visible_flows().0.iter().any(|f| f.id == fid);
                                 if !target_visible {
+                                    this.search_draft.clear();
                                     this.filter_chips.clear();
+                                    this.applied_filter_chips.clear();
                                     this.filter.clear_all();
                                     this.search_input.update(cx, |input, cx| {
                                         input.set_value("", _window, cx);
@@ -19636,6 +19726,8 @@ impl WirefinApp {
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.filter_chips.clear();
+                                this.applied_filter_chips.clear();
+                                this.search_draft = ip_filter.clone();
                                 this.filter.search_text = ip_filter.clone();
                                 this.df_sug_dismissed = true;
                                 this.search_input.update(cx, |input, cx| {
