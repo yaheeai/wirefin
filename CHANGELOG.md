@@ -5,6 +5,30 @@ All notable changes to **Wirefin** are documented in this file.
 
 ---
 
+## [v0.1.7] - 2026-12-25
+
+### Features / 新增功能
+- **路由与网络控制面全协议深度拆包（Routing & Control Plane Dissection）**：
+  - **OSPFv2 / OSPFv3**（IP Proto 89）：完整解析 Hello（掩码、Hello/Dead 间隔、DR/BDR、活跃邻居）、DBD（Interface MTU、Init/More/Master 标志、DD Seq）、LSR、LSU（LSA 类型分布）、LSAck 及 `Area 0.0.0.0 (Backbone)` 标注。
+  - **BGP-4**（TCP 179 + 端口无关 16×`0xFF` 识别）：支持单包多条合并报文、OPEN（含 Cap 65 4 字节 ASN 与 MP-BGP AFI/SAFI/GR/RR）、UPDATE（撤销/通告 CIDR、`ORIGIN`、`AS_PATH`、`NEXT_HOP`、`MED`、`LOCAL_PREF`、`COMMUNITY`、`MP_REACH/UNREACH`）、KEEPALIVE、ROUTE-REFRESH，以及 **NOTIFICATION 红标告警**（`BGP NOTIF` + RFC 错误码/子码语义）。
+  - **IS-IS**（IEEE 802.3 LLC `FE:FE:03` + NLPID `0x83`）：打通无 IP 头的 L2/OSI 帧入流，解析 LAN/P2P IIH、L1/L2 LSP（含 Overload / Purge 告警）、CSNP/PSNP 与 Area/Dynamic Hostname/IPv4·IPv6 可达性/认证（脱敏）/P2P 三次握手等 TLV。
+  - **BFD、VRRP、EIGRP、GRE、IPsec (ESP/AH)、PIM、LLDP、STP/RSTP、ICMP/ICMPv6、IGMP、ARP**：全部升级为独立协议识别与深度拆包，不再笼统归类为 `OTHER`；支持 BFD `Down` 红标告警、VRRP `Priority 0` 主备切换告警、专家信息新增「路由」分类，以及 L2 MAC 流向与无 `:0` 端口后缀的干净帧概览展示。
+- **Wireshark 级 L1–L7 拆包与音视频闭环（Wireshark-Grade L1–L7 & SDP → RTP/PS）**：
+  - **L1–L4 & DNS 全维度补齐**：L1 `Protocols in Frame` / 截断告警；L2 EtherType 语义名、VLAN PCP/DEI、45+ MAC OUI 厂商与完整 ARP；IPv4 `DF`/`MF`/Fragment Offset/DSCP·ECN 与 RFC 1071 校验和验证；IPv6 Traffic Class/Flow Label/扩展头；TCP `ECE`/`CWR` 与完整 Options（MSS/WScale/SACK/Timestamps）；DNS `SRV`/`NAPTR`/`CNAME`/`TXT`/`MX`/`SOA`/`EDNS0 OPT` 与 `RCODE` 名称。
+  - **TCP 流内衍生分析、TLS 取证与 SDP → RTP/RTCP/GB28181 PS 关联**：自动计算 `Relative Seq/Ack`、`Calculated Window`、`Bytes in Flight`、`Initial RTT (iRTT)`、`ACKs Frame #N`、重传/乱序与 L7 `Request in Frame` / `Response Time`；纯 Rust MD5 **JA3 指纹**与 X.509 服务端证书摘要（含过期告警）；从 SIP/SDP 自动关联 UDP RTP/RTCP 与 RFC 4571 `TCP/RTP/AVP` 国标 PS/H.264 媒体流，统计 RFC 3550 丢包率与抖动并在流列表跨流联动高亮。
+- **混合式 Tab 条件胶囊搜索框与完整 Wireshark 语法（Hybrid Filter Chips & Search Bar）**：
+  - 输入任意完整条件后按 **`Tab`** 自动生成可删除胶囊（`Shift+Tab` 强制 `OR`，空框 `Backspace` 退回编辑），智能为互斥协议（如 `arp` + `icmp`、`ospf` + `bgp`）默认切换 **`OR`**、不同维度默认 **`AND`** 且支持单击随时切换；100% 兼容原生 Wireshark 表达式。
+  - 补齐递归下降 **括号分组**、英文关键字别名（`and`/`or`/`not`/`eq`/`ne`/`gt`/`ge`/`lt`/`le`）、集合匹配 `in { ... }` 及 `ipv6` / `duration` / `frame.number` / `payload contains` 维度。
+  - 右侧静态 `规则生效` 改为可点击的 **「搜索」按钮**（编辑草稿与生效过滤分离，不中途闪烁清空流列表），新增实时抓包上下文补全（自动提取真实 IP/端口/域名/Call-ID/SSRC/JA3）、持久化「最近搜索」与 5 个一键排障模板。
+
+### Improvements & Fixes / 体验优化与修复
+- **详情页整体展示重构**：JSON / 载荷框改为有界高度（`220px` ↔ `460px`）+ 真实可拖拽滚动条 + 一键折叠；移除协议层内嵌滚动条并改为「核心与异常字段直出 + 次要字段一键展开/收起」，支持在 **设置 → 视图** 中配置默认展开或收起，并在 Hex 命中折叠字段时自动展开高亮；Hex 面板改为小帧自适应高度 + 一键折叠，消除底部空白浪费。
+- **左栏协议筛选防拥挤 & 视图设置精简**：左栏快捷筛选栏升级为固定 5 槽（`全部 | 异常 | HTTP | HTTPS | 更多 ▾`），「更多」下拉按实时流计数动态收纳所有已捕获协议；移除「设置 → 视图」中的旧版冗余样本卡片。
+- **AI 助手交互优化**：思考过程与工具执行改为无框轻量披露样式并在回答开始/完成后自动折叠，压缩底部输入框高度一半，每条回答下方新增复制按钮与相对时间戳。
+- **CI / Release 稳定性**：修复 Windows CI `updater` 单测与 Gitea Push Mirror 重复触发同 Tag Release 工作流的问题（新增 `concurrency` 并发去重），并修正 `v0.1.6` 打包时应用内版本号未递增的问题。
+
+---
+
 ## [v0.1.5] - 2026-12-24
 
 ### Features / 新增功能
