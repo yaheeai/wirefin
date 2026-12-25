@@ -52,6 +52,12 @@
   "filter.more": "More",
   "filter.all_protocols": "All Protocols",
   "filter.no_protocols": "No protocols yet",
+  "filter.search": "Search",
+  "filter.recent": "Recent Searches",
+  "filter.templates": "Quick Templates",
+  "filter.common_fields": "Common Wireshark Fields",
+  "filter.clear_history": "Clear",
+  "filter.join_tooltip": "Click to toggle AND / OR",
 
   "detail.follow_stream": "Follow Stream",
   "detail.trend": "Trend",
@@ -309,7 +315,7 @@
   "layout.drop.bottom": "Split Bottom",
   "layout.drop.swap": "Swap Pane",
   "layout.reset_done": "Workspace layout reset",
-  "filter.autocomplete.hint": "↑↓ Select · Tab/Enter Accept · Esc Dismiss",
+  "filter.autocomplete.hint": "↑↓ Select · Tab Complete/Chip · Enter Search · Backspace Edit Chip · Esc Close",
   "drop.release_to_open": "Drop to open capture file",
   "drop.supported_formats": "Supports .pcap / .pcapng / .cap"
 }

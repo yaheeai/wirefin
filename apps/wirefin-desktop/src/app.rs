@@ -63,7 +63,11 @@ use crate::app_menus::{
     ToggleAllStages, ToggleLiveCapture, TogglePinSelected, ToggleTheme, sync_app_menus,
 };
 use crate::brand::{brand_icon, brand_lockup};
-use crate::display_filter::{DisplayFilterStatus, parse_display_filter};
+use crate::display_filter::{
+    CombinedFilterPlan, DisplayFilterStatus, FILTER_TEMPLATES, FilterChip, FilterJoinOp,
+    FilterSuggestContext, can_chipify, evaluate_combined_filter, suggest_completions_with_context,
+    suggested_join_op,
+};
 use crate::expert_info::{
     ExpertSeverity, LatencyLevel, classify_latency, collect_expert_info, diagnose_packet,
     highest_packet_severity, latency_share_pct,
@@ -980,6 +984,8 @@ pub(crate) struct WirefinApp {
     last_menu_state: Option<AppMenuState>,
     df_sug_index: usize,
     df_sug_dismissed: bool,
+    df_sug_navigated: bool,
+    filter_chips: Vec<FilterChip>,
     layout_tree: LayoutNode,
     layout_version: u64,
     dragging_pane: Option<PaneKind>,
@@ -1024,7 +1030,7 @@ impl WirefinApp {
         .detach();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr(
-                "搜索 Host/端口/Call-ID，或 tcp.port == 443 / sip",
+                "输入条件后按 Tab 叠加 (如 arp → Tab → icmp)，或粘贴 Wireshark 规则",
             ))
         });
         cx.observe(&search_input, |this, inp, cx| {
@@ -1033,6 +1039,7 @@ impl WirefinApp {
                 this.filter.search_text = next;
                 this.df_sug_dismissed = false;
                 this.df_sug_index = 0;
+                this.df_sug_navigated = false;
                 this.reconcile_selection();
                 cx.notify();
             }
@@ -1462,6 +1469,8 @@ impl WirefinApp {
             last_menu_state: None,
             df_sug_index: 0,
             df_sug_dismissed: false,
+            df_sug_navigated: false,
+            filter_chips: Vec::new(),
             layout_tree: initial_layout,
             layout_version: 0,
             dragging_pane: None,
@@ -3323,12 +3332,160 @@ impl WirefinApp {
         self.filter.search_text = self.search_input.read(cx).value().to_string();
     }
 
+    fn record_filter_history(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.app_settings.filter_history.retain(|h| h != trimmed);
+        self.app_settings
+            .filter_history
+            .insert(0, trimmed.to_string());
+        self.app_settings.filter_history.truncate(8);
+        let _ = self.app_settings.save();
+    }
+
+    fn clear_filter_history(&mut self, cx: &mut Context<Self>) {
+        self.app_settings.filter_history.clear();
+        let _ = self.app_settings.save();
+        cx.notify();
+    }
+
+    fn chipify_current_input(
+        &mut self,
+        forced_join: Option<FilterJoinOp>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = self.filter.search_text.trim().to_string();
+        if !can_chipify(&trimmed) {
+            return false;
+        }
+        let join = forced_join.unwrap_or_else(|| {
+            suggested_join_op(self.filter_chips.last().map(|c| c.expr.as_str()), &trimmed)
+        });
+        self.filter_chips.push(FilterChip {
+            expr: trimmed,
+            join,
+        });
+        self.filter.search_text.clear();
+        self.df_sug_index = 0;
+        self.df_sug_navigated = false;
+        self.df_sug_dismissed = false;
+        self.search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        let handle = self.search_input.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        self.reconcile_selection();
+        cx.notify();
+        true
+    }
+
+    fn toggle_filter_chip_join(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(chip) = self.filter_chips.get_mut(idx) {
+            chip.join = match chip.join {
+                FilterJoinOp::And => FilterJoinOp::Or,
+                FilterJoinOp::Or => FilterJoinOp::And,
+            };
+            self.reconcile_selection();
+            cx.notify();
+        }
+    }
+
+    fn remove_filter_chip(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.filter_chips.len() {
+            self.filter_chips.remove(idx);
+            self.reconcile_selection();
+            cx.notify();
+        }
+    }
+
+    fn pop_last_chip_into_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(last) = self.filter_chips.pop() {
+            self.filter.search_text = last.expr.clone();
+            self.df_sug_index = 0;
+            self.df_sug_navigated = false;
+            self.df_sug_dismissed = false;
+            self.search_input.update(cx, |input, cx| {
+                input.set_value(last.expr, window, cx);
+            });
+            let handle = self.search_input.read(cx).focus_handle(cx);
+            handle.focus(window, cx);
+            self.reconcile_selection();
+            cx.notify();
+        }
+    }
+
+    fn execute_display_filter_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_search_text(cx);
+        match evaluate_combined_filter(&self.filter_chips, &self.filter.search_text) {
+            CombinedFilterPlan::Expr { composed_text, .. } => {
+                self.record_filter_history(&composed_text);
+                self.df_sug_dismissed = true;
+                self.df_sug_navigated = false;
+                self.reconcile_selection();
+                cx.notify();
+            }
+            CombinedFilterPlan::PlainText(q) => {
+                self.record_filter_history(&q);
+                self.df_sug_dismissed = true;
+                self.df_sug_navigated = false;
+                self.reconcile_selection();
+                cx.notify();
+            }
+            CombinedFilterPlan::Empty => {
+                self.df_sug_dismissed = true;
+                self.df_sug_navigated = false;
+                self.reconcile_selection();
+                cx.notify();
+            }
+            CombinedFilterPlan::Invalid(_) => {
+                self.df_sug_dismissed = true;
+                self.df_sug_navigated = false;
+                let handle = self.search_input.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_filter_preset(&mut self, expr: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_chips.clear();
+        self.filter.search_text = expr.clone();
+        self.df_sug_index = 0;
+        self.df_sug_navigated = false;
+        self.df_sug_dismissed = true;
+        self.search_input.update(cx, |input, cx| {
+            input.set_value(expr.clone(), window, cx);
+        });
+        self.record_filter_history(&expr);
+        self.reconcile_selection();
+        cx.notify();
+    }
+
+    fn clear_display_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_chips.clear();
+        self.filter.search_text.clear();
+        self.df_sug_index = 0;
+        self.df_sug_navigated = false;
+        self.df_sug_dismissed = false;
+        self.search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.reconcile_selection();
+        cx.notify();
+    }
+
     fn compute_visible_flows(&self) -> (Vec<&FlowChain>, DisplayFilterStatus) {
-        let df_status = parse_display_filter(&self.filter.search_text);
-        match &df_status {
-            DisplayFilterStatus::Expr(expr) => {
+        match evaluate_combined_filter(&self.filter_chips, &self.filter.search_text) {
+            CombinedFilterPlan::Expr {
+                expr,
+                extra_plain_text,
+                ..
+            } => {
                 let mut base_filter = self.filter.clone();
-                base_filter.search_text.clear();
+                base_filter.search_text = extra_plain_text.unwrap_or_default();
                 let list = visible_flows(
                     &self.flows,
                     &base_filter,
@@ -3338,17 +3495,26 @@ impl WirefinApp {
                 .into_iter()
                 .filter(|f| expr.matches(f))
                 .collect();
-                (list, df_status)
+                (list, DisplayFilterStatus::Expr(expr))
             }
-            DisplayFilterStatus::Invalid(_) => (Vec::new(), df_status),
-            DisplayFilterStatus::Empty | DisplayFilterStatus::PlainText => {
+            CombinedFilterPlan::Invalid(err) => (Vec::new(), DisplayFilterStatus::Invalid(err)),
+            CombinedFilterPlan::Empty => {
                 let list = visible_flows(
                     &self.flows,
                     &self.filter,
                     &self.pinned_flows,
                     self.sort_order,
                 );
-                (list, df_status)
+                (list, DisplayFilterStatus::Empty)
+            }
+            CombinedFilterPlan::PlainText(_) => {
+                let list = visible_flows(
+                    &self.flows,
+                    &self.filter,
+                    &self.pinned_flows,
+                    self.sort_order,
+                );
+                (list, DisplayFilterStatus::PlainText)
             }
         }
     }
@@ -3380,6 +3546,7 @@ impl WirefinApp {
         self.selected_tx_index = None;
         self.payload_side_override = None;
         self.toggled_layers.clear();
+        self.filter_chips.clear();
         self.filter.clear_all();
         self.selection = SelectionState::new();
         if let Ok(mut guard) = self.capture_packets.lock() {
@@ -3591,6 +3758,7 @@ impl WirefinApp {
             self.flows_render_limit = 120;
             self.collapsed_stages.clear();
             self.toggled_layers.clear();
+            self.filter_chips.clear();
             self.filter.clear_all();
             self.selection = SelectionState::new();
             let iface_disp = self.selected_iface_display();
@@ -4561,8 +4729,11 @@ impl WirefinApp {
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.df_sug_dismissed = false;
+        self.df_sug_navigated = false;
         let handle = self.search_input.read(cx).focus_handle(cx);
         handle.focus(window, cx);
+        cx.notify();
     }
 
     fn on_open_capture_file(
@@ -5701,8 +5872,10 @@ impl WirefinApp {
                     icon_style(IconName::Funnel),
                     move |this, window, cx| {
                         let expr = format!("sip.call_id == \"{cid}\"");
+                        this.filter_chips.clear();
                         this.filter.search_text = expr.clone();
                         this.df_sug_dismissed = true;
+                        this.df_sug_navigated = false;
                         this.search_input.update(cx, |inp, cx| {
                             inp.set_value(expr, window, cx);
                         });
@@ -8474,24 +8647,28 @@ impl WirefinApp {
                                 )),
                             ),
                     )
-                    .when(self.filter.has_active_chips(), |el| {
-                        el.child(
-                            h_flex().justify_end().child(
-                                Button::new("clear-filters")
-                                    .ghost()
-                                    .small()
-                                    .label(crate::i18n::tr("清除筛选"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.filter.clear_all();
-                                        this.search_input.update(cx, |input, cx| {
-                                            input.set_value("", window, cx);
-                                        });
-                                        this.reconcile_selection();
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
-                    })
+                    .when(
+                        self.filter.has_active_chips() || !self.filter_chips.is_empty(),
+                        |el| {
+                            el.child(
+                                h_flex().justify_end().child(
+                                    Button::new("clear-filters")
+                                        .ghost()
+                                        .small()
+                                        .label(crate::i18n::tr("清除筛选"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.filter_chips.clear();
+                                            this.filter.clear_all();
+                                            this.search_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx);
+                                            });
+                                            this.reconcile_selection();
+                                            cx.notify();
+                                        })),
+                                ),
+                            )
+                        },
+                    )
                     .when(!only_hosts.is_empty() || !excluded_hosts.is_empty(), |el| {
                         el.child(
                             h_flex()
@@ -8588,52 +8765,255 @@ impl WirefinApp {
         let dark = cx.theme().mode.is_dark();
         let pal = ui_palette(dark);
         let mono = cx.theme().mono_font_family.clone();
-        let df_status = crate::display_filter::parse_display_filter(&self.filter.search_text);
+        let plan = evaluate_combined_filter(&self.filter_chips, &self.filter.search_text);
         let has_text = !self.filter.search_text.trim().is_empty();
-        let suggestions: Vec<_> = if search_focused && has_text && !self.df_sug_dismissed {
-            crate::display_filter::suggest_completions(&self.filter.search_text)
-                .into_iter()
-                .take(10)
-                .collect()
+        let has_chips = !self.filter_chips.is_empty();
+        let has_any = has_text || has_chips;
+        let pending_can_chip = has_text && can_chipify(&self.filter.search_text);
+
+        let suggest_ctx = if search_focused && !self.df_sug_dismissed {
+            Some(FilterSuggestContext::from_flows(&self.flows))
+        } else {
+            None
+        };
+        let suggestions: Vec<_> = if let Some(ref ctx) = suggest_ctx {
+            if has_text {
+                suggest_completions_with_context(&self.filter.search_text, ctx)
+                    .into_iter()
+                    .take(10)
+                    .collect()
+            } else {
+                suggest_completions_with_context("", ctx)
+                    .into_iter()
+                    .take(6)
+                    .collect()
+            }
         } else {
             Vec::new()
         };
-        let show_dropdown = !suggestions.is_empty();
+
+        let show_typing_dropdown =
+            search_focused && has_text && !self.df_sug_dismissed && !suggestions.is_empty();
+        let show_empty_popover = search_focused && !has_text && !self.df_sug_dismissed;
+        let show_dropdown = show_typing_dropdown || show_empty_popover;
+
         let selected_idx = if suggestions.is_empty() {
             0
         } else {
             self.df_sug_index.min(suggestions.len() - 1)
         };
-        let kb_suggestions: Vec<String> =
-            suggestions.iter().map(|s| s.insert_text.clone()).collect();
+        let kb_suggestions: Vec<(&'static str, String)> = suggestions
+            .iter()
+            .map(|s| (s.kind, s.insert_text.clone()))
+            .collect();
 
-        let border_col = match &df_status {
-            DisplayFilterStatus::Expr(_) => pal.green,
-            DisplayFilterStatus::Invalid(_) => pal.red,
-            _ if search_focused => pal.primary,
-            _ => pal.border,
+        let is_invalid = matches!(plan, CombinedFilterPlan::Invalid(_));
+        let is_expr_active = matches!(plan, CombinedFilterPlan::Expr { .. });
+        let invalid_err = match &plan {
+            CombinedFilterPlan::Invalid(err) => Some(err.clone()),
+            _ => None,
         };
 
-        let mut dropdown_rows = v_flex()
-            .id("df-autocomplete-list")
-            .w_full()
-            .max_h(px(236.))
-            .overflow_y_scroll()
-            .gap(px(1.));
+        let border_col = if is_invalid {
+            pal.red
+        } else if is_expr_active {
+            pal.green
+        } else if search_focused {
+            pal.primary
+        } else {
+            pal.border
+        };
+
+        // Build popover content (typing autocomplete vs empty-focus history/templates/fields)
+        let mut popover_body = v_flex().w_full().gap(px(2.));
+
+        if show_empty_popover {
+            if !self.app_settings.filter_history.is_empty() {
+                popover_body = popover_body.child(
+                    h_flex()
+                        .px(tokens::MENU_ITEM_PX)
+                        .pt(tokens::SPACE_0_5)
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap(tokens::SPACE_1)
+                                .items_center()
+                                .child(wf_icon_colored(IconName::Clock, tokens::ICON_XS, pal.faint))
+                                .child(
+                                    div()
+                                        .text_size(tokens::FONT_MICRO)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.faint)
+                                        .child(self.t("filter.recent")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("df-clear-history")
+                                .px(tokens::SPACE_1)
+                                .rounded(tokens::RADIUS_XS)
+                                .cursor_pointer()
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.muted)
+                                .hover(|s| s.bg(pal.surface_hover).text_color(pal.fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_filter_history(cx);
+                                    }),
+                                )
+                                .child(self.t("filter.clear_history")),
+                        ),
+                );
+                for (hi, item) in self.app_settings.filter_history.iter().take(5).enumerate() {
+                    let expr_val = item.clone();
+                    popover_body = popover_body.child(
+                        h_flex()
+                            .id(("df-hist", hi))
+                            .h(tokens::MENU_ITEM_H)
+                            .px(tokens::MENU_ITEM_PX)
+                            .gap(tokens::SPACE_2)
+                            .items_center()
+                            .rounded(tokens::RADIUS_MD)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(pal.primary).text_color(pal.primary_fg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.apply_filter_preset(expr_val.clone(), window, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(tokens::FONT_COMPACT)
+                                    .text_color(pal.fg)
+                                    .child(SharedString::from(item.clone())),
+                            ),
+                    );
+                }
+            }
+
+            // Quick forensic templates
+            popover_body = popover_body.child(
+                h_flex()
+                    .px(tokens::MENU_ITEM_PX)
+                    .pt(tokens::SPACE_1)
+                    .gap(tokens::SPACE_1)
+                    .items_center()
+                    .when(!self.app_settings.filter_history.is_empty(), |el| {
+                        el.border_t_1().border_color(pal.border)
+                    })
+                    .child(wf_icon_colored(
+                        IconName::Sparkles,
+                        tokens::ICON_XS,
+                        pal.faint,
+                    ))
+                    .child(
+                        div()
+                            .text_size(tokens::FONT_MICRO)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.faint)
+                            .child(self.t("filter.templates")),
+                    ),
+            );
+            for (ti, tpl) in FILTER_TEMPLATES.iter().enumerate() {
+                let expr_val = tpl.expr.to_string();
+                let label_text = crate::i18n::tr(tpl.label);
+                let desc_text = crate::i18n::tr(tpl.desc);
+                popover_body = popover_body.child(
+                    h_flex()
+                        .id(("df-tpl", ti))
+                        .h(tokens::MENU_ITEM_H)
+                        .px(tokens::MENU_ITEM_PX)
+                        .gap(tokens::SPACE_2)
+                        .items_center()
+                        .justify_between()
+                        .rounded(tokens::RADIUS_MD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.surface_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.apply_filter_preset(expr_val.clone(), window, cx);
+                            }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(tokens::SPACE_2)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(tokens::FONT_COMPACT)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.fg)
+                                        .child(label_text),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(tokens::FONT_CAPTION)
+                                        .text_color(pal.muted)
+                                        .child(desc_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(180.))
+                                .truncate()
+                                .font_family(mono.clone())
+                                .text_size(tokens::FONT_MICRO)
+                                .text_color(pal.faint)
+                                .child(tpl.expr),
+                        ),
+                );
+            }
+
+            // Common starter Wireshark fields
+            if !suggestions.is_empty() {
+                popover_body = popover_body.child(
+                    h_flex()
+                        .px(tokens::MENU_ITEM_PX)
+                        .pt(tokens::SPACE_1)
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .text_size(tokens::FONT_MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.faint)
+                        .child(self.t("filter.common_fields")),
+                );
+            }
+        }
 
         for (idx, sug) in suggestions.iter().enumerate() {
             let insert = sug.insert_text.clone();
+            let kind = sug.kind;
             let label = sug.label.clone();
             let desc = crate::i18n::tr(sug.desc);
-            let is_active = idx == selected_idx;
-            let kind_color = match sug.kind {
+            let is_active = show_typing_dropdown && idx == selected_idx;
+            let kind_color = match kind {
+                "chip" => pal.green,
                 "field" => pal.primary,
                 "proto" => pal.brand,
                 "op" => pal.amber,
                 "value" => pal.green,
                 _ => pal.fg,
             };
-            let kind_tag = match sug.kind {
+            let kind_tag = match kind {
+                "chip" => "TAB ↵",
                 "field" => "FIELD",
                 "proto" => "PROTO",
                 "op" => "OP",
@@ -8653,7 +9033,7 @@ impl WirefinApp {
             let desc_fg = if is_active { pal.primary_fg } else { pal.muted };
             let tag_fg = if is_active { pal.primary_fg } else { pal.faint };
 
-            dropdown_rows = dropdown_rows.child(
+            popover_body = popover_body.child(
                 h_flex()
                     .id(("df-sug", idx))
                     .h(tokens::MENU_ITEM_H)
@@ -8669,17 +9049,22 @@ impl WirefinApp {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            let next_val = insert.clone();
-                            this.filter.search_text = next_val.clone();
-                            this.df_sug_index = 0;
-                            this.df_sug_dismissed = false;
-                            this.search_input.update(cx, |input, cx| {
-                                input.set_value(next_val, window, cx);
-                            });
-                            let handle = this.search_input.read(cx).focus_handle(cx);
-                            handle.focus(window, cx);
-                            this.reconcile_selection();
-                            cx.notify();
+                            if kind == "chip" {
+                                this.chipify_current_input(None, window, cx);
+                            } else {
+                                let next_val = insert.clone();
+                                this.filter.search_text = next_val.clone();
+                                this.df_sug_index = 0;
+                                this.df_sug_navigated = false;
+                                this.df_sug_dismissed = false;
+                                this.search_input.update(cx, |input, cx| {
+                                    input.set_value(next_val, window, cx);
+                                });
+                                let handle = this.search_input.read(cx).focus_handle(cx);
+                                handle.focus(window, cx);
+                                this.reconcile_selection();
+                                cx.notify();
+                            }
                         }),
                     )
                     .child(
@@ -8718,6 +9103,134 @@ impl WirefinApp {
             );
         }
 
+        // Build inline chips + join badges inside the unified search input box
+        let mut input_row = h_flex()
+            .w_full()
+            .min_h(px(28.))
+            .px(tokens::SPACE_1_5)
+            .py(px(2.))
+            .gap(tokens::SPACE_1)
+            .flex_wrap()
+            .items_center();
+
+        for (ci, chip) in self.filter_chips.iter().enumerate() {
+            if ci > 0 {
+                let is_or = chip.join == FilterJoinOp::Or;
+                let (j_fg, j_bg, j_bd) = if is_or {
+                    (pal.amber, pal.amber_bg, pal.amber_bd)
+                } else {
+                    (pal.blue, pal.blue_bg, pal.blue_bd)
+                };
+                input_row = input_row.child(
+                    div()
+                        .id(("df-chip-join", ci))
+                        .h(px(20.))
+                        .px(px(5.))
+                        .flex()
+                        .items_center()
+                        .rounded(tokens::RADIUS_XS)
+                        .border_1()
+                        .border_color(j_bd)
+                        .bg(j_bg)
+                        .cursor_pointer()
+                        .font_family(mono.clone())
+                        .text_size(tokens::FONT_MICRO)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(j_fg)
+                        .hover(|s| s.opacity(0.82))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_filter_chip_join(ci, cx);
+                            }),
+                        )
+                        .child(chip.join.label()),
+                );
+            }
+            input_row = input_row.child(
+                h_flex()
+                    .id(("df-chip", ci))
+                    .h(px(22.))
+                    .px(tokens::SPACE_1_5)
+                    .gap(tokens::SPACE_1)
+                    .items_center()
+                    .rounded(tokens::RADIUS_SM)
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .bg(pal.surface_selected)
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.fg)
+                            .child(SharedString::from(chip.expr.clone())),
+                    )
+                    .child(
+                        div()
+                            .id(("df-chip-rm", ci))
+                            .px(px(2.))
+                            .rounded(tokens::RADIUS_XS)
+                            .cursor_pointer()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(pal.muted)
+                            .hover(|s| s.text_color(pal.red))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.remove_filter_chip(ci, cx);
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            );
+        }
+
+        // Show subtle live preview of the smart join op (AND / OR) when typing a valid follow-up condition
+        if has_chips && pending_can_chip {
+            let preview_join = suggested_join_op(
+                self.filter_chips.last().map(|c| c.expr.as_str()),
+                self.filter.search_text.trim(),
+            );
+            let is_or = preview_join == FilterJoinOp::Or;
+            let (j_fg, j_bg, j_bd) = if is_or {
+                (pal.amber, pal.amber_bg, pal.amber_bd)
+            } else {
+                (pal.blue, pal.blue_bg, pal.blue_bd)
+            };
+            input_row = input_row.child(
+                div()
+                    .h(px(20.))
+                    .px(px(5.))
+                    .flex()
+                    .items_center()
+                    .rounded(tokens::RADIUS_XS)
+                    .border_1()
+                    .border_color(j_bd)
+                    .bg(j_bg)
+                    .opacity(0.75)
+                    .font_family(mono.clone())
+                    .text_size(tokens::FONT_MICRO)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(j_fg)
+                    .child(preview_join.label()),
+            );
+        }
+
+        input_row = input_row.child(
+            div().flex_1().min_w(px(150.)).child(
+                wf_input(&self.search_input)
+                    .appearance(false)
+                    .bordered(false),
+            ),
+        );
+
+        let search_btn_active = has_any && !is_invalid;
+
         h_flex()
             .w_full()
             .px(tokens::SPACE_3)
@@ -8744,52 +9257,111 @@ impl WirefinApp {
                     .border_1()
                     .border_color(border_col)
                     .bg(pal.surface)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _window, cx| {
+                            if this.df_sug_dismissed {
+                                this.df_sug_dismissed = false;
+                                this.df_sug_navigated = false;
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                        if !show_dropdown || kb_suggestions.is_empty() {
-                            return;
-                        }
                         let key = ev.keystroke.key.as_str();
                         match key {
-                            "down" => {
+                            "down" if show_typing_dropdown && !kb_suggestions.is_empty() => {
                                 this.df_sug_index = (this.df_sug_index + 1) % kb_suggestions.len();
+                                this.df_sug_navigated = true;
                                 cx.stop_propagation();
                                 cx.notify();
                             }
-                            "up" => {
+                            "up" if show_typing_dropdown && !kb_suggestions.is_empty() => {
                                 this.df_sug_index = if this.df_sug_index == 0 {
                                     kb_suggestions.len() - 1
                                 } else {
                                     this.df_sug_index - 1
                                 };
+                                this.df_sug_navigated = true;
                                 cx.stop_propagation();
                                 cx.notify();
                             }
-                            "tab" | "enter" => {
-                                let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
-                                let next_val = kb_suggestions[pick].clone();
-                                this.filter.search_text = next_val.clone();
-                                this.df_sug_index = 0;
-                                this.df_sug_dismissed = false;
-                                this.search_input.update(cx, |input, cx| {
-                                    input.set_value(next_val, window, cx);
-                                });
-                                this.reconcile_selection();
-                                cx.stop_propagation();
-                                cx.notify();
+                            "tab" => {
+                                if ev.keystroke.modifiers.shift {
+                                    if this.chipify_current_input(
+                                        Some(FilterJoinOp::Or),
+                                        window,
+                                        cx,
+                                    ) {
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                }
+                                if show_typing_dropdown && !kb_suggestions.is_empty() {
+                                    let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
+                                    let (kind, next_val) = kb_suggestions[pick].clone();
+                                    if kind == "chip" {
+                                        this.chipify_current_input(None, window, cx);
+                                    } else {
+                                        this.filter.search_text = next_val.clone();
+                                        this.df_sug_index = 0;
+                                        this.df_sug_navigated = false;
+                                        this.df_sug_dismissed = false;
+                                        this.search_input.update(cx, |input, cx| {
+                                            input.set_value(next_val, window, cx);
+                                        });
+                                        this.reconcile_selection();
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                } else if this.chipify_current_input(None, window, cx) {
+                                    cx.stop_propagation();
+                                }
                             }
-                            "escape" => {
+                            "enter" => {
+                                if show_typing_dropdown
+                                    && !kb_suggestions.is_empty()
+                                    && this.df_sug_navigated
+                                {
+                                    let pick = this.df_sug_index.min(kb_suggestions.len() - 1);
+                                    let (kind, next_val) = kb_suggestions[pick].clone();
+                                    if kind == "chip" {
+                                        this.chipify_current_input(None, window, cx);
+                                    } else {
+                                        this.filter.search_text = next_val.clone();
+                                        this.df_sug_index = 0;
+                                        this.df_sug_navigated = false;
+                                        this.df_sug_dismissed = false;
+                                        this.search_input.update(cx, |input, cx| {
+                                            input.set_value(next_val, window, cx);
+                                        });
+                                        this.reconcile_selection();
+                                        cx.notify();
+                                    }
+                                    cx.stop_propagation();
+                                } else {
+                                    this.execute_display_filter_search(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }
+                            "backspace" => {
+                                if this.filter.search_text.is_empty()
+                                    && !this.filter_chips.is_empty()
+                                {
+                                    this.pop_last_chip_into_input(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }
+                            "escape" if show_dropdown => {
                                 this.df_sug_dismissed = true;
+                                this.df_sug_navigated = false;
                                 cx.stop_propagation();
                                 cx.notify();
                             }
                             _ => {}
                         }
                     }))
-                    .child(
-                        wf_input(&self.search_input)
-                            .appearance(false)
-                            .bordered(false),
-                    )
+                    .child(input_row)
                     .when(show_dropdown, |el| {
                         el.child(
                             deferred(
@@ -8800,8 +9372,8 @@ impl WirefinApp {
                                     .top_full()
                                     .left_0()
                                     .mt(tokens::MENU_OFFSET)
-                                    .w(px(440.))
-                                    .max_w(px(540.))
+                                    .w(px(480.))
+                                    .max_w(px(560.))
                                     .p(tokens::MENU_PADDING)
                                     .gap(tokens::SPACE_1)
                                     .rounded(tokens::RADIUS_POPOVER)
@@ -8809,7 +9381,15 @@ impl WirefinApp {
                                     .border_color(pal.border_strong)
                                     .bg(pal.surface)
                                     .shadow_md()
-                                    .child(dropdown_rows)
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h_auto()
+                                            .max_h(px(300.))
+                                            .overflow_y_scrollbar()
+                                            .id("df-autocomplete-list")
+                                            .child(popover_body),
+                                    )
                                     .child(
                                         h_flex()
                                             .px(tokens::MENU_ITEM_PX)
@@ -8826,47 +9406,81 @@ impl WirefinApp {
                         )
                     }),
             )
-            .when_some(
-                match &df_status {
-                    DisplayFilterStatus::Expr(_) => Some((
-                        crate::i18n::tr("规则生效").to_string(),
-                        pal.green,
-                        pal.green_bg,
-                    )),
-                    DisplayFilterStatus::Invalid(err) => Some((err.clone(), pal.red, pal.red_bg)),
-                    _ => None,
-                },
-                |el, (msg, fg_col, bg_col)| {
-                    el.child(
+            .when_some(invalid_err, |el, err| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(240.))
+                        .px(tokens::SPACE_2)
+                        .py(tokens::SPACE_1)
+                        .rounded(tokens::RADIUS_SM)
+                        .bg(pal.red_bg)
+                        .text_size(tokens::FONT_CAPTION)
+                        .text_color(pal.red)
+                        .truncate()
+                        .child(crate::i18n::tr_str(&err)),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("df-search-btn")
+                    .flex_shrink_0()
+                    .h(px(28.))
+                    .px(tokens::SPACE_3)
+                    .gap(tokens::SPACE_1_5)
+                    .items_center()
+                    .rounded(tokens::RADIUS_MD)
+                    .border_1()
+                    .border_color(if search_btn_active {
+                        pal.primary
+                    } else {
+                        pal.border
+                    })
+                    .bg(if search_btn_active {
+                        pal.primary
+                    } else {
+                        pal.surface
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if search_btn_active {
+                            s.opacity(0.9)
+                        } else {
+                            s.bg(pal.surface_hover)
+                        }
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.execute_display_filter_search(window, cx);
+                    }))
+                    .child(wf_icon_colored(
+                        IconName::Search,
+                        tokens::ICON_XS,
+                        if search_btn_active {
+                            pal.primary_fg
+                        } else {
+                            pal.muted
+                        },
+                    ))
+                    .child(
                         div()
-                            .flex_shrink_0()
-                            .max_w(px(280.))
-                            .px(tokens::SPACE_2)
-                            .py(tokens::SPACE_1)
-                            .rounded(tokens::RADIUS_SM)
-                            .bg(bg_col)
                             .text_size(tokens::FONT_CAPTION)
-                            .text_color(fg_col)
-                            .truncate()
-                            .child(msg),
-                    )
-                },
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if search_btn_active {
+                                pal.primary_fg
+                            } else {
+                                pal.fg
+                            })
+                            .child(self.t("filter.search")),
+                    ),
             )
-            .when(has_text, |el| {
+            .when(has_any, |el| {
                 el.child(
                     Button::new("df-clear-btn")
                         .ghost()
                         .small()
                         .label(crate::i18n::tr("清空"))
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.filter.search_text.clear();
-                            this.df_sug_dismissed = false;
-                            this.df_sug_index = 0;
-                            this.search_input.update(cx, |input, cx| {
-                                input.set_value("", window, cx);
-                            });
-                            this.reconcile_selection();
-                            cx.notify();
+                            this.clear_display_filter(window, cx);
                         })),
                 )
             })
@@ -18489,6 +19103,7 @@ impl WirefinApp {
                                 let target_visible =
                                     this.compute_visible_flows().0.iter().any(|f| f.id == fid);
                                 if !target_visible {
+                                    this.filter_chips.clear();
                                     this.filter.clear_all();
                                     this.search_input.update(cx, |input, cx| {
                                         input.set_value("", _window, cx);
@@ -19020,7 +19635,9 @@ impl WirefinApp {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
+                                this.filter_chips.clear();
                                 this.filter.search_text = ip_filter.clone();
+                                this.df_sug_dismissed = true;
                                 this.search_input.update(cx, |input, cx| {
                                     input.set_value(ip_filter.clone(), window, cx);
                                 });

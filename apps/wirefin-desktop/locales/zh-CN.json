@@ -52,6 +52,12 @@
   "filter.more": "更多",
   "filter.all_protocols": "全部协议",
   "filter.no_protocols": "暂无捕获协议",
+  "filter.search": "搜索",
+  "filter.recent": "最近搜索",
+  "filter.templates": "快捷排障模板",
+  "filter.common_fields": "常用 Wireshark 字段",
+  "filter.clear_history": "清除",
+  "filter.join_tooltip": "点击切换 AND / OR",
 
   "detail.follow_stream": "追踪流",
   "detail.trend": "趋势",
@@ -309,7 +315,7 @@
   "layout.drop.bottom": "下方分屏",
   "layout.drop.swap": "交换位置",
   "layout.reset_done": "已重置窗口布局",
-  "filter.autocomplete.hint": "↑↓ 选择 · Tab/Enter 补全 · Esc 关闭",
+  "filter.autocomplete.hint": "↑↓ 选择 · Tab 补全/加条件 · Enter 搜索 · Backspace 退回标签 · Esc 关闭",
   "drop.release_to_open": "松手即可打开抓包文件",
   "drop.supported_formats": "支持 .pcap / .pcapng / .cap"
 }

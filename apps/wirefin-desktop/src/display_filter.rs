@@ -12,6 +12,7 @@
 //!   `dns.qry.name contains example.com`, `proc contains curl`
 //! - Boolean combinators: `&&` / `and`, `||` / `or`, unary `!` / `not`
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use wirefin_core::{AppProto, Direction, FlowChain, LayerLevel, TransportProto};
 
@@ -32,6 +33,8 @@ pub enum FilterExpr {
     Ip(IpField, EqOp, IpAddr),
     Port(PortField, CmpOp, u16),
     FrameLen(CmpOp, u32),
+    DurationMs(CmpOp, u64),
+    FrameNumber(CmpOp, u64),
     HttpStatus(CmpOp, u16),
     SipStatus(CmpOp, u16),
     SipMethod(EqOp, String),
@@ -44,12 +47,14 @@ pub enum FilterExpr {
     TcpFin(bool),
     Retransmission(bool),
     TextContains(TextField, String),
+    PayloadContains(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtoFilter {
     Tcp,
     Udp,
+    Ipv6,
     Http,
     Https,
     Tls,
@@ -112,7 +117,7 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
-    fn eval_u32(self, lhs: u32, rhs: u32) -> bool {
+    fn eval_u64(self, lhs: u64, rhs: u64) -> bool {
         match self {
             Self::Eq => lhs == rhs,
             Self::Ne => lhs != rhs,
@@ -123,8 +128,12 @@ impl CmpOp {
         }
     }
 
+    fn eval_u32(self, lhs: u32, rhs: u32) -> bool {
+        self.eval_u64(u64::from(lhs), u64::from(rhs))
+    }
+
     fn eval_u16(self, lhs: u16, rhs: u16) -> bool {
-        self.eval_u32(u32::from(lhs), u32::from(rhs))
+        self.eval_u64(u64::from(lhs), u64::from(rhs))
     }
 }
 
@@ -137,6 +146,7 @@ impl FilterExpr {
             Self::Proto(p) => match p {
                 ProtoFilter::Tcp => flow.key.proto == TransportProto::Tcp,
                 ProtoFilter::Udp => flow.key.proto == TransportProto::Udp,
+                ProtoFilter::Ipv6 => flow.key.client.ip.is_ipv6() || flow.key.server.ip.is_ipv6(),
                 ProtoFilter::Http => {
                     matches!(flow.app_proto, AppProto::Http1)
                         || flow.title.to_ascii_lowercase().starts_with("get ")
@@ -226,6 +236,12 @@ impl FilterExpr {
                 .iter()
                 .flat_map(|s| s.packets.iter())
                 .any(|p| op.eval_u32(p.wire_len, *target)),
+            Self::DurationMs(op, target) => op.eval_u64(flow.duration_ns() / 1_000_000, *target),
+            Self::FrameNumber(op, target) => flow
+                .stages
+                .iter()
+                .flat_map(|s| s.packets.iter())
+                .any(|p| op.eval_u64(p.frame_no, *target)),
             Self::HttpStatus(op, target) => {
                 let mut found = extract_http_status(&flow.title);
                 if found.is_none() {
@@ -388,8 +404,38 @@ impl FilterExpr {
                     })
                     .unwrap_or(false),
             },
+            Self::PayloadContains(needle) => flow_payload_contains(flow, needle),
         }
     }
+}
+
+fn flow_payload_contains(flow: &FlowChain, needle: &str) -> bool {
+    if flow.title.to_ascii_lowercase().contains(needle)
+        || flow.service_name.to_ascii_lowercase().contains(needle)
+        || flow.ai_summary.to_ascii_lowercase().contains(needle)
+    {
+        return true;
+    }
+    flow.stages
+        .iter()
+        .flat_map(|s| s.packets.iter())
+        .any(|pkt| {
+            if pkt.summary.to_ascii_lowercase().contains(needle) {
+                return true;
+            }
+            if let Some(preview) = pkt.payload_preview.as_deref()
+                && preview.to_ascii_lowercase().contains(needle)
+            {
+                return true;
+            }
+            pkt.layers.iter().any(|l| {
+                l.title.to_ascii_lowercase().contains(needle)
+                    || l.fields.iter().any(|f| {
+                        f.name.to_ascii_lowercase().contains(needle)
+                            || f.value.to_ascii_lowercase().contains(needle)
+                    })
+            })
+        })
 }
 
 fn flow_has_sdp(flow: &FlowChain) -> bool {
@@ -492,6 +538,35 @@ fn extract_http_status(text: &str) -> Option<u16> {
     None
 }
 
+fn has_word_ci(input: &str, word: &str) -> bool {
+    let bytes = input.as_bytes();
+    let wb = word.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote
+            && bytes.len() >= i + wb.len()
+            && bytes[i..i + wb.len()].eq_ignore_ascii_case(wb)
+        {
+            let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+            let next_ok = i + wb.len() == bytes.len()
+                || bytes[i + wb.len()].is_ascii_whitespace()
+                || bytes[i + wb.len()] == b'('
+                || bytes[i + wb.len()] == b'{';
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Checks whether the raw input is intended as a Wireshark-style display filter
 /// rather than a normal host/keyword substring search.
 fn looks_like_filter(input: &str) -> bool {
@@ -504,6 +579,7 @@ fn looks_like_filter(input: &str) -> bool {
         lower.as_str(),
         "tcp"
             | "udp"
+            | "ipv6"
             | "http"
             | "https"
             | "tls"
@@ -537,12 +613,52 @@ fn looks_like_filter(input: &str) -> bool {
         || lower.contains("&&")
         || lower.contains("||")
         || lower.contains(" contains ")
+        || lower.contains(" in {")
+        || lower.contains('(')
+    {
+        return true;
+    }
+    if lower.starts_with("not ")
+        || lower.starts_with("not(")
+        || has_word_ci(t, "and")
+        || has_word_ci(t, "or")
+        || has_word_ci(t, "eq")
+        || has_word_ci(t, "ne")
+        || has_word_ci(t, "gt")
+        || has_word_ci(t, "lt")
+        || has_word_ci(t, "ge")
+        || has_word_ci(t, "le")
     {
         return true;
     }
     let prefixes = [
-        "ip.", "tcp.", "udp.", "frame.", "http.", "dns.", "tls.", "sip.", "sdp.", "rtp.", "rtcp.",
-        "port ", "port>", "port<", "port=", "host ", "sni ", "service ", "proc ", "process ", "!",
+        "ip.",
+        "tcp.",
+        "udp.",
+        "frame.",
+        "http.",
+        "dns.",
+        "tls.",
+        "sip.",
+        "sdp.",
+        "rtp.",
+        "rtcp.",
+        "port ",
+        "port>",
+        "port<",
+        "port=",
+        "duration ",
+        "duration>",
+        "duration<",
+        "duration=",
+        "flow.duration",
+        "payload ",
+        "host ",
+        "sni ",
+        "service ",
+        "proc ",
+        "process ",
+        "!",
     ];
     prefixes.iter().any(|p| lower.starts_with(p))
 }
@@ -561,7 +677,11 @@ pub fn parse_display_filter(raw: &str) -> DisplayFilterStatus {
     }
 }
 
-fn split_top_level<'a>(input: &'a str, sep_sym: &str, sep_word: &str) -> Vec<&'a str> {
+fn split_top_level<'a>(
+    input: &'a str,
+    sep_sym: &str,
+    sep_word: &str,
+) -> Result<Vec<&'a str>, String> {
     let mut parts = Vec::new();
     let bytes = input.as_bytes();
     let sym_bytes = sep_sym.as_bytes();
@@ -569,6 +689,7 @@ fn split_top_level<'a>(input: &'a str, sep_sym: &str, sep_word: &str) -> Vec<&'a
     let mut start = 0usize;
     let mut i = 0usize;
     let mut in_quote = false;
+    let mut paren_depth = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'"' {
             in_quote = !in_quote;
@@ -576,35 +697,189 @@ fn split_top_level<'a>(input: &'a str, sep_sym: &str, sep_word: &str) -> Vec<&'a
             continue;
         }
         if !in_quote {
-            if !sym_bytes.is_empty() && bytes[i..].starts_with(sym_bytes) {
-                parts.push(input[start..i].trim());
-                i += sym_bytes.len();
-                start = i;
+            if bytes[i] == b'(' {
+                paren_depth += 1;
+                i += 1;
                 continue;
             }
-            let wlen = word_bytes.len();
-            if wlen > 0
-                && bytes.len() >= i + wlen
-                && bytes[i..i + wlen].eq_ignore_ascii_case(word_bytes)
-            {
-                let prev_ws = i == 0 || bytes[i - 1].is_ascii_whitespace();
-                let next_ws = i + wlen == bytes.len() || bytes[i + wlen].is_ascii_whitespace();
-                if prev_ws && next_ws {
+            if bytes[i] == b')' {
+                if paren_depth == 0 {
+                    return Err("括号不匹配：缺少左括号 (".to_string());
+                }
+                paren_depth -= 1;
+                i += 1;
+                continue;
+            }
+            if paren_depth == 0 {
+                if !sym_bytes.is_empty() && bytes[i..].starts_with(sym_bytes) {
                     parts.push(input[start..i].trim());
-                    i += wlen;
+                    i += sym_bytes.len();
                     start = i;
                     continue;
+                }
+                let wlen = word_bytes.len();
+                if wlen > 0
+                    && bytes.len() >= i + wlen
+                    && bytes[i..i + wlen].eq_ignore_ascii_case(word_bytes)
+                {
+                    let prev_ok =
+                        i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                    let next_ok = i + wlen == bytes.len()
+                        || bytes[i + wlen].is_ascii_whitespace()
+                        || bytes[i + wlen] == b'(';
+                    if prev_ok && next_ok {
+                        parts.push(input[start..i].trim());
+                        i += wlen;
+                        start = i;
+                        continue;
+                    }
                 }
             }
         }
         i += 1;
     }
+    if paren_depth != 0 {
+        return Err("括号不匹配：缺少右括号 )".to_string());
+    }
     parts.push(input[start..].trim());
-    parts
+    Ok(parts)
+}
+
+fn find_matching_paren(input: &str) -> Result<usize, String> {
+    let bytes = input.as_bytes();
+    let mut in_quote = false;
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' {
+            in_quote = !in_quote;
+            continue;
+        }
+        if !in_quote {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                if depth == 0 {
+                    return Err("括号不匹配：缺少左括号 (".to_string());
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+        }
+    }
+    Err("括号不匹配：缺少右括号 )".to_string())
+}
+
+fn find_keyword_outside_quotes(input: &str, keyword: &str) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let kb = keyword.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote
+            && bytes.len() >= i + kb.len()
+            && bytes[i..i + kb.len()].eq_ignore_ascii_case(kb)
+        {
+            let prev_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+            let next_ok = i + kb.len() < bytes.len()
+                && (bytes[i + kb.len()].is_ascii_whitespace() || bytes[i + kb.len()] == b'{');
+            if prev_ws && next_ok {
+                return Some((i, i + kb.len()));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_symbol_outside_quotes(input: &str, sym: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let sb = sym.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote && bytes[i..].starts_with(sb) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_in_set_values(raw: &str) -> Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err("集合表达式缺少闭合引号 \"".to_string());
+            }
+            let val = raw[start..i].to_string();
+            i += 1;
+            if !val.is_empty() {
+                values.push(val);
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
+                i += 1;
+            }
+            let val = raw[start..i].to_string();
+            if !val.is_empty() {
+                values.push(val);
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn is_in_supported_field(field: &str) -> bool {
+    matches!(
+        field,
+        "port"
+            | "tcp.port"
+            | "tcp.srcport"
+            | "tcp.dstport"
+            | "udp.port"
+            | "udp.srcport"
+            | "udp.dstport"
+            | "ip.addr"
+            | "ip.src"
+            | "ip.dst"
+            | "http.status"
+            | "http.response.code"
+            | "sip.status"
+            | "sip.status_code"
+            | "sip.response.code"
+            | "sip.method"
+    )
 }
 
 fn parse_or(input: &str) -> Result<FilterExpr, String> {
-    let parts = split_top_level(input, "||", "or");
+    let parts = split_top_level(input, "||", "or")?;
     if parts.iter().any(|p| p.is_empty()) {
         return Err(crate::i18n::tr("逻辑运算符 || 两侧不能为空").to_string());
     }
@@ -617,7 +892,7 @@ fn parse_or(input: &str) -> Result<FilterExpr, String> {
 }
 
 fn parse_and(input: &str) -> Result<FilterExpr, String> {
-    let parts = split_top_level(input, "&&", "and");
+    let parts = split_top_level(input, "&&", "and")?;
     if parts.iter().any(|p| p.is_empty()) {
         return Err(crate::i18n::tr("逻辑运算符 && 两侧不能为空").to_string());
     }
@@ -631,19 +906,36 @@ fn parse_and(input: &str) -> Result<FilterExpr, String> {
 
 fn parse_atom(input: &str) -> Result<FilterExpr, String> {
     let s = input.trim();
+    if s.is_empty() {
+        return Err("过滤条件不能为空".to_string());
+    }
     if let Some(rest) = s.strip_prefix('!') {
         return Ok(FilterExpr::Not(Box::new(parse_atom(rest)?)));
     }
     let lower = s.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("not ") {
+    if let Some(rest) = lower.strip_prefix("not")
+        && (rest.starts_with(char::is_whitespace) || rest.starts_with('('))
+    {
         let orig_rest = &s[s.len() - rest.len()..];
         return Ok(FilterExpr::Not(Box::new(parse_atom(orig_rest)?)));
+    }
+    if s.starts_with('(') {
+        let close = find_matching_paren(s)?;
+        if close != s.len() - 1 {
+            return Err("括号后存在多余内容".to_string());
+        }
+        let inner = s[1..close].trim();
+        if inner.is_empty() {
+            return Err("括号内表达式不能为空".to_string());
+        }
+        return parse_or(inner);
     }
 
     // Bare flags / protocol keywords
     match lower.as_str() {
         "tcp" => return Ok(FilterExpr::Proto(ProtoFilter::Tcp)),
         "udp" => return Ok(FilterExpr::Proto(ProtoFilter::Udp)),
+        "ipv6" => return Ok(FilterExpr::Proto(ProtoFilter::Ipv6)),
         "http" => return Ok(FilterExpr::Proto(ProtoFilter::Http)),
         "https" => return Ok(FilterExpr::Proto(ProtoFilter::Https)),
         "tls" => return Ok(FilterExpr::Proto(ProtoFilter::Tls)),
@@ -671,21 +963,48 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         _ => {}
     }
 
+    // `field in { v1 v2 ... }`
+    if let Some((start, end)) = find_keyword_outside_quotes(s, "in") {
+        let rest = s[end..].trim_start();
+        if let Some(after_brace) = rest.strip_prefix('{') {
+            let field = s[..start].trim().to_ascii_lowercase();
+            if !is_in_supported_field(&field) {
+                return Err(format!("字段 {field} 暂不支持 in {{ ... }} 集合匹配"));
+            }
+            let Some(close_idx) = after_brace.find('}') else {
+                return Err("集合表达式缺少右花括号 }".to_string());
+            };
+            if !after_brace[close_idx + 1..].trim().is_empty() {
+                return Err("集合表达式右花括号后存在多余内容".to_string());
+            }
+            let vals = parse_in_set_values(&after_brace[..close_idx])?;
+            if vals.is_empty() {
+                return Err("in { } 集合不能为空".to_string());
+            }
+            let mut iter = vals.into_iter();
+            let first = iter.next().unwrap();
+            let mut expr = build_cmp_expr(&field, CmpOp::Eq, &first)?;
+            for v in iter {
+                let next = build_cmp_expr(&field, CmpOp::Eq, &v)?;
+                expr = FilterExpr::Or(Box::new(expr), Box::new(next));
+            }
+            return Ok(expr);
+        }
+    }
+
     // `field contains value`
-    if let Some(pos) = lower.find(" contains ") {
-        let field = lower[..pos].trim();
-        let val = s[pos + " contains ".len()..]
-            .trim()
-            .trim_matches('"')
-            .to_ascii_lowercase();
+    if let Some((start, end)) = find_keyword_outside_quotes(s, "contains") {
+        let field = s[..start].trim().to_ascii_lowercase();
+        let val = s[end..].trim().trim_matches('"').to_ascii_lowercase();
         if val.is_empty() {
             return Err(crate::i18n::tr("contains 右侧不能为空").to_string());
         }
-        return match field {
+        return match field.as_str() {
             "host" | "sni" | "service" | "dns.qry.name" => {
                 Ok(FilterExpr::TextContains(TextField::Host, val))
             }
             "proc" | "process" => Ok(FilterExpr::TextContains(TextField::Process, val)),
+            "payload" => Ok(FilterExpr::PayloadContains(val)),
             "sip.call_id" | "sip.call-id" => Ok(FilterExpr::SipCallId(val)),
             "rtp.ssrc" => Ok(FilterExpr::RtpSsrc(val)),
             "tls.ja3" => Ok(FilterExpr::TlsJa3(val)),
@@ -693,7 +1012,7 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         };
     }
 
-    // Binary comparison operators (longest first)
+    // Binary comparison operators (symbolic, longest first)
     let ops = [
         ("==", CmpOp::Eq),
         ("!=", CmpOp::Ne),
@@ -703,11 +1022,31 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         ("<", CmpOp::Lt),
     ];
     for (sym, op) in ops {
-        if let Some(pos) = s.find(sym) {
+        if let Some(pos) = find_symbol_outside_quotes(s, sym) {
             let field = s[..pos].trim().to_ascii_lowercase();
             let val = s[pos + sym.len()..].trim().trim_matches('"');
             if val.is_empty() {
                 return Err(format!("操作符 {sym} 右侧缺少值"));
+            }
+            return build_cmp_expr(&field, op, val);
+        }
+    }
+
+    // Binary comparison operators (English word aliases)
+    let word_ops = [
+        ("eq", CmpOp::Eq),
+        ("ne", CmpOp::Ne),
+        ("ge", CmpOp::Ge),
+        ("le", CmpOp::Le),
+        ("gt", CmpOp::Gt),
+        ("lt", CmpOp::Lt),
+    ];
+    for (word, op) in word_ops {
+        if let Some((start, end)) = find_keyword_outside_quotes(s, word) {
+            let field = s[..start].trim().to_ascii_lowercase();
+            let val = s[end..].trim().trim_matches('"');
+            if val.is_empty() {
+                return Err(format!("操作符 {word} 右侧缺少值"));
             }
             return build_cmp_expr(&field, op, val);
         }
@@ -749,6 +1088,16 @@ fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, Strin
         "frame.len" => {
             let len: u32 = val.parse().map_err(|_| format!("无效帧长度：{val}"))?;
             Ok(FilterExpr::FrameLen(op, len))
+        }
+        "duration" | "flow.duration" => {
+            let ms: u64 = val
+                .parse()
+                .map_err(|_| format!("无效持续时间 (ms)：{val}"))?;
+            Ok(FilterExpr::DurationMs(op, ms))
+        }
+        "frame.number" => {
+            let num: u64 = val.parse().map_err(|_| format!("无效帧序号：{val}"))?;
+            Ok(FilterExpr::FrameNumber(op, num))
         }
         "http.status" | "http.response.code" => {
             let code: u16 = val
@@ -862,6 +1211,9 @@ enum FieldKind {
     RtpSsrc,
     TlsJa3,
     FrameLen,
+    Duration,
+    FrameNumber,
+    Payload,
     TextHost,
     TextProc,
     BareProto,
@@ -1021,6 +1373,24 @@ const FIELD_SPECS: &[FieldSpec] = &[
         starter: true,
     },
     FieldSpec {
+        name: "duration",
+        desc: "流持续时间 (毫秒)",
+        kind: FieldKind::Duration,
+        starter: true,
+    },
+    FieldSpec {
+        name: "frame.number",
+        desc: "报文帧序号",
+        kind: FieldKind::FrameNumber,
+        starter: false,
+    },
+    FieldSpec {
+        name: "payload",
+        desc: "载荷或摘要包含",
+        kind: FieldKind::Payload,
+        starter: false,
+    },
+    FieldSpec {
         name: "tcp.flags.reset",
         desc: "TCP RST 重置",
         kind: FieldKind::BareFlag,
@@ -1123,6 +1493,12 @@ const FIELD_SPECS: &[FieldSpec] = &[
         starter: false,
     },
     FieldSpec {
+        name: "ipv6",
+        desc: "仅 IPv6 流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
         name: "websocket",
         desc: "仅 WebSocket 流量",
         kind: FieldKind::BareProto,
@@ -1145,7 +1521,18 @@ fn is_combinator(tok: &str) -> bool {
 fn is_operator(tok: &str) -> bool {
     matches!(
         tok.to_ascii_lowercase().as_str(),
-        "==" | "!=" | ">" | "<" | ">=" | "<=" | "contains"
+        "==" | "!="
+            | ">"
+            | "<"
+            | ">="
+            | "<="
+            | "contains"
+            | "eq"
+            | "ne"
+            | "gt"
+            | "lt"
+            | "ge"
+            | "le"
     )
 }
 
@@ -1156,7 +1543,9 @@ fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
         | FieldKind::UdpPort
         | FieldKind::HttpStatus
         | FieldKind::SipStatus
-        | FieldKind::FrameLen => &[
+        | FieldKind::FrameLen
+        | FieldKind::Duration
+        | FieldKind::FrameNumber => &[
             ("==", "等于"),
             ("!=", "不等于"),
             (">=", "大于等于"),
@@ -1167,7 +1556,9 @@ fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
         FieldKind::SipCallId | FieldKind::RtpSsrc | FieldKind::TlsJa3 => {
             &[("contains", "包含子串"), ("==", "等于")]
         }
-        FieldKind::TextHost | FieldKind::TextProc => &[("contains", "包含子串")],
+        FieldKind::TextHost | FieldKind::TextProc | FieldKind::Payload => {
+            &[("contains", "包含子串")]
+        }
         FieldKind::BareProto | FieldKind::BareFlag => &[],
     }
 }
@@ -1220,6 +1611,13 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
         FieldKind::RtpSsrc => &[("\"0x\"", "十六进制或国标十进制 SSRC")],
         FieldKind::TlsJa3 => &[("\"771\"", "32 位 MD5 JA3 指纹")],
         FieldKind::FrameLen => &[("1000", ">1KB 大包"), ("1400", "接近 MTU"), ("64", "小包")],
+        FieldKind::Duration => &[("100", ">100ms"), ("500", ">500ms 慢流"), ("1000", ">1s")],
+        FieldKind::FrameNumber => &[("1", "首帧"), ("10", "第 10 帧")],
+        FieldKind::Payload => &[
+            ("\"error\"", "错误关键字"),
+            ("\"keepalive\"", "心跳载荷"),
+            ("\"token\"", "令牌信息"),
+        ],
         FieldKind::Ip => &[
             ("127.0.0.1", "本机回环"),
             ("192.168.1.1", "内网网关"),
@@ -1239,8 +1637,501 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
     }
 }
 
+/// Join operator between consecutive [`FilterChip`] entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterJoinOp {
+    And,
+    Or,
+}
+
+impl FilterJoinOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::And => "AND",
+            Self::Or => "OR",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::And => "&&",
+            Self::Or => "||",
+        }
+    }
+}
+
+/// A committed filter chip displayed in the hybrid filter bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterChip {
+    pub expr: String,
+    pub join: FilterJoinOp,
+}
+
+fn is_l3_control_proto(p: ProtoFilter) -> bool {
+    matches!(
+        p,
+        ProtoFilter::Arp | ProtoFilter::Icmp | ProtoFilter::Icmpv6 | ProtoFilter::Igmp
+    )
+}
+
+fn is_transport_proto(p: ProtoFilter) -> bool {
+    matches!(p, ProtoFilter::Tcp | ProtoFilter::Udp)
+}
+
+fn is_l7_proto(p: ProtoFilter) -> bool {
+    !is_l3_control_proto(p) && !is_transport_proto(p) && p != ProtoFilter::Ipv6
+}
+
+fn is_distinct_l7_app(p: ProtoFilter) -> bool {
+    matches!(
+        p,
+        ProtoFilter::Http
+            | ProtoFilter::Https
+            | ProtoFilter::Dns
+            | ProtoFilter::Sip
+            | ProtoFilter::Rtp
+            | ProtoFilter::WebSocket
+            | ProtoFilter::Grpc
+            | ProtoFilter::Redis
+            | ProtoFilter::MySql
+            | ProtoFilter::Postgres
+            | ProtoFilter::Kafka
+            | ProtoFilter::Oracle
+    )
+}
+
+fn is_tcp_capable_l7(p: ProtoFilter) -> bool {
+    matches!(
+        p,
+        ProtoFilter::Http
+            | ProtoFilter::Https
+            | ProtoFilter::Tls
+            | ProtoFilter::Sip
+            | ProtoFilter::Rtp
+            | ProtoFilter::WebSocket
+            | ProtoFilter::Grpc
+            | ProtoFilter::Redis
+            | ProtoFilter::MySql
+            | ProtoFilter::Postgres
+            | ProtoFilter::Kafka
+            | ProtoFilter::Oracle
+    )
+}
+
+fn is_udp_capable_l7(p: ProtoFilter) -> bool {
+    matches!(
+        p,
+        ProtoFilter::Dns
+            | ProtoFilter::Sip
+            | ProtoFilter::Sdp
+            | ProtoFilter::Rtp
+            | ProtoFilter::Rtcp
+    )
+}
+
+/// Returns `true` only when `a` and `b` parse to bare positive protocol filters
+/// that cannot match the same flow simultaneously.
+pub fn is_mutually_exclusive_proto_pair(a: &str, b: &str) -> bool {
+    let (
+        DisplayFilterStatus::Expr(FilterExpr::Proto(pa)),
+        DisplayFilterStatus::Expr(FilterExpr::Proto(pb)),
+    ) = (parse_display_filter(a), parse_display_filter(b))
+    else {
+        return false;
+    };
+    if pa == pb {
+        return false;
+    }
+    if pa == ProtoFilter::Ipv6 || pb == ProtoFilter::Ipv6 {
+        let other = if pa == ProtoFilter::Ipv6 { pb } else { pa };
+        return matches!(other, ProtoFilter::Arp | ProtoFilter::Igmp);
+    }
+    if (is_l3_control_proto(pa) || is_transport_proto(pa))
+        && (is_l3_control_proto(pb) || is_transport_proto(pb))
+    {
+        return true;
+    }
+    if (is_l3_control_proto(pa) && is_l7_proto(pb)) || (is_l3_control_proto(pb) && is_l7_proto(pa))
+    {
+        return true;
+    }
+    if pa == ProtoFilter::Tcp && is_l7_proto(pb) {
+        return !is_tcp_capable_l7(pb);
+    }
+    if pb == ProtoFilter::Tcp && is_l7_proto(pa) {
+        return !is_tcp_capable_l7(pa);
+    }
+    if pa == ProtoFilter::Udp && is_l7_proto(pb) {
+        return !is_udp_capable_l7(pb);
+    }
+    if pb == ProtoFilter::Udp && is_l7_proto(pa) {
+        return !is_udp_capable_l7(pa);
+    }
+    let compatible_l7 = matches!(
+        (pa, pb),
+        (ProtoFilter::Tls, ProtoFilter::Https)
+            | (ProtoFilter::Https, ProtoFilter::Tls)
+            | (ProtoFilter::Sip, ProtoFilter::Sdp)
+            | (ProtoFilter::Sdp, ProtoFilter::Sip)
+            | (ProtoFilter::Rtp, ProtoFilter::Rtcp)
+            | (ProtoFilter::Rtcp, ProtoFilter::Rtp)
+    );
+    if compatible_l7 {
+        return false;
+    }
+    is_distinct_l7_app(pa) && is_distinct_l7_app(pb)
+}
+
+/// Suggest `OR` when joining two mutually exclusive bare protocols, else `AND`.
+pub fn suggested_join_op(prev_expr: Option<&str>, next_expr: &str) -> FilterJoinOp {
+    if prev_expr.is_some_and(|p| is_mutually_exclusive_proto_pair(p, next_expr)) {
+        FilterJoinOp::Or
+    } else {
+        FilterJoinOp::And
+    }
+}
+
+/// Returns `true` if `input` parses as a complete valid display filter expression.
+pub fn can_chipify(input: &str) -> bool {
+    matches!(
+        parse_display_filter(input.trim()),
+        DisplayFilterStatus::Expr(_)
+    )
+}
+
+fn contains_boolean_combinator(text: &str) -> bool {
+    text.contains("&&")
+        || text.contains("||")
+        || has_word_ci(text, "and")
+        || has_word_ci(text, "or")
+}
+
+/// Join `chips` into a single Wireshark filter expression string preserving precedence.
+pub fn compose_chips_expression(chips: &[FilterChip]) -> String {
+    if chips.is_empty() {
+        return String::new();
+    }
+    let wrap_needed = chips.len() > 1;
+    let mut out = String::new();
+    for (idx, chip) in chips.iter().enumerate() {
+        let trimmed = chip.expr.trim();
+        let needs_paren = wrap_needed && contains_boolean_combinator(trimmed);
+        if idx > 0 {
+            out.push(' ');
+            out.push_str(chip.join.symbol());
+            out.push(' ');
+        }
+        if needs_paren {
+            out.push('(');
+            out.push_str(trimmed);
+            out.push(')');
+        } else {
+            out.push_str(trimmed);
+        }
+    }
+    out
+}
+
+/// Evaluated plan combining committed filter chips with any pending text in the input box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CombinedFilterPlan {
+    Empty,
+    PlainText(String),
+    Expr {
+        expr: FilterExpr,
+        extra_plain_text: Option<String>,
+        composed_text: String,
+    },
+    Invalid(String),
+}
+
+pub fn evaluate_combined_filter(chips: &[FilterChip], pending_text: &str) -> CombinedFilterPlan {
+    let trimmed = pending_text.trim();
+    if chips.is_empty() {
+        return match parse_display_filter(trimmed) {
+            DisplayFilterStatus::Empty => CombinedFilterPlan::Empty,
+            DisplayFilterStatus::PlainText => CombinedFilterPlan::PlainText(trimmed.to_string()),
+            DisplayFilterStatus::Expr(expr) => CombinedFilterPlan::Expr {
+                expr,
+                extra_plain_text: None,
+                composed_text: trimmed.to_string(),
+            },
+            DisplayFilterStatus::Invalid(err) => CombinedFilterPlan::Invalid(err),
+        };
+    }
+
+    let chips_str = compose_chips_expression(chips);
+    let chips_expr = match parse_display_filter(&chips_str) {
+        DisplayFilterStatus::Expr(expr) => expr,
+        DisplayFilterStatus::Invalid(err) => return CombinedFilterPlan::Invalid(err),
+        _ => return CombinedFilterPlan::Invalid("条件标签解析失败".to_string()),
+    };
+
+    if trimmed.is_empty() {
+        return CombinedFilterPlan::Expr {
+            expr: chips_expr,
+            extra_plain_text: None,
+            composed_text: chips_str,
+        };
+    }
+
+    match parse_display_filter(trimmed) {
+        DisplayFilterStatus::Empty => CombinedFilterPlan::Expr {
+            expr: chips_expr,
+            extra_plain_text: None,
+            composed_text: chips_str,
+        },
+        DisplayFilterStatus::PlainText => CombinedFilterPlan::Expr {
+            expr: chips_expr,
+            extra_plain_text: Some(trimmed.to_string()),
+            composed_text: format!("{chips_str} {trimmed}"),
+        },
+        DisplayFilterStatus::Invalid(err) => CombinedFilterPlan::Invalid(err),
+        DisplayFilterStatus::Expr(pending_expr) => {
+            let join = suggested_join_op(chips.last().map(|c| c.expr.as_str()), trimmed);
+            let combined = match join {
+                FilterJoinOp::And => FilterExpr::And(Box::new(chips_expr), Box::new(pending_expr)),
+                FilterJoinOp::Or => FilterExpr::Or(Box::new(chips_expr), Box::new(pending_expr)),
+            };
+            CombinedFilterPlan::Expr {
+                expr: combined,
+                extra_plain_text: None,
+                composed_text: format!("{chips_str} {} {trimmed}", join.symbol()),
+            }
+        }
+    }
+}
+
+/// Live capture values extracted from active flows for context-aware autocomplete.
+#[derive(Debug, Default, Clone)]
+pub struct FilterSuggestContext {
+    pub ips: Vec<String>,
+    pub tcp_ports: Vec<u16>,
+    pub udp_ports: Vec<u16>,
+    pub hosts: Vec<String>,
+    pub processes: Vec<String>,
+    pub sip_call_ids: Vec<String>,
+    pub rtp_ssrcs: Vec<String>,
+    pub tls_ja3s: Vec<String>,
+}
+
+fn top_freq_strings(counts: HashMap<String, usize>, limit: usize) -> Vec<String> {
+    let mut items: Vec<(String, usize)> = counts.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items.into_iter().take(limit).map(|(k, _)| k).collect()
+}
+
+fn top_freq_u16s(counts: HashMap<u16, usize>, limit: usize) -> Vec<u16> {
+    let mut items: Vec<(u16, usize)> = counts.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    items.into_iter().take(limit).map(|(k, _)| k).collect()
+}
+
+impl FilterSuggestContext {
+    pub fn from_flows(flows: &[FlowChain]) -> Self {
+        const TOP_LIMIT: usize = 8;
+        let mut ip_counts: HashMap<String, usize> = HashMap::new();
+        let mut tcp_port_counts: HashMap<u16, usize> = HashMap::new();
+        let mut udp_port_counts: HashMap<u16, usize> = HashMap::new();
+        let mut host_counts: HashMap<String, usize> = HashMap::new();
+        let mut proc_counts: HashMap<String, usize> = HashMap::new();
+        let mut call_id_counts: HashMap<String, usize> = HashMap::new();
+        let mut ssrc_counts: HashMap<String, usize> = HashMap::new();
+        let mut ja3_counts: HashMap<String, usize> = HashMap::new();
+
+        for flow in flows {
+            let client_ip = flow.key.client.ip.to_string();
+            let server_ip = flow.key.server.ip.to_string();
+            *ip_counts.entry(client_ip.clone()).or_insert(0) += 1;
+            *ip_counts.entry(server_ip.clone()).or_insert(0) += 1;
+
+            match flow.key.proto {
+                TransportProto::Tcp => {
+                    if flow.key.client.port != 0 {
+                        *tcp_port_counts.entry(flow.key.client.port).or_insert(0) += 1;
+                    }
+                    if flow.key.server.port != 0 {
+                        *tcp_port_counts.entry(flow.key.server.port).or_insert(0) += 1;
+                    }
+                }
+                TransportProto::Udp => {
+                    if flow.key.client.port != 0 {
+                        *udp_port_counts.entry(flow.key.client.port).or_insert(0) += 1;
+                    }
+                    if flow.key.server.port != 0 {
+                        *udp_port_counts.entry(flow.key.server.port).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+
+            let svc = flow.service_name.trim();
+            if !svc.is_empty() && svc != client_ip && svc != server_ip {
+                *host_counts.entry(svc.to_string()).or_insert(0) += 1;
+            }
+
+            if let Some(proc_info) = flow.process.as_ref() {
+                let pname = proc_info.name.trim();
+                if !pname.is_empty() {
+                    *proc_counts.entry(pname.to_string()).or_insert(0) += 1;
+                }
+            }
+
+            // Cap deep packet scans per flow so context extraction stays fast.
+            for pkt in flow.stages.iter().flat_map(|s| s.packets.iter()).take(16) {
+                for layer in &pkt.layers {
+                    if layer.level != LayerLevel::L7 {
+                        continue;
+                    }
+                    for field in &layer.fields {
+                        let v = field.value.trim();
+                        if v.is_empty() {
+                            continue;
+                        }
+                        if field.name.eq_ignore_ascii_case("Call-ID")
+                            || field.name.eq_ignore_ascii_case("SIP Call-ID")
+                        {
+                            *call_id_counts.entry(v.to_string()).or_insert(0) += 1;
+                        } else if field.name.eq_ignore_ascii_case("SSRC") {
+                            *ssrc_counts.entry(v.to_string()).or_insert(0) += 1;
+                        } else if field.name == "JA3 Fingerprint" {
+                            *ja3_counts.entry(v.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            ips: top_freq_strings(ip_counts, TOP_LIMIT),
+            tcp_ports: top_freq_u16s(tcp_port_counts, TOP_LIMIT),
+            udp_ports: top_freq_u16s(udp_port_counts, TOP_LIMIT),
+            hosts: top_freq_strings(host_counts, TOP_LIMIT),
+            processes: top_freq_strings(proc_counts, TOP_LIMIT),
+            sip_call_ids: top_freq_strings(call_id_counts, TOP_LIMIT),
+            rtp_ssrcs: top_freq_strings(ssrc_counts, TOP_LIMIT),
+            tls_ja3s: top_freq_strings(ja3_counts, TOP_LIMIT),
+        }
+    }
+}
+
+/// Reusable one-click filter template shown in the filter dropdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterTemplate {
+    pub expr: &'static str,
+    pub label: &'static str,
+    pub desc: &'static str,
+}
+
+pub const FILTER_TEMPLATES: &[FilterTemplate] = &[
+    FilterTemplate {
+        expr: "tcp.analysis.retransmission || tcp.flags.rst",
+        label: "异常与重传",
+        desc: "筛选 TCP 重传与 RST 断连",
+    },
+    FilterTemplate {
+        expr: "!arp && !icmpv6 && !igmp",
+        label: "过滤局域网噪音",
+        desc: "隐藏 ARP / ICMPv6 / IGMP 广播控制流",
+    },
+    FilterTemplate {
+        expr: "duration > 500",
+        label: "慢流 (>500ms)",
+        desc: "排查耗时超过 500ms 的慢连接",
+    },
+    FilterTemplate {
+        expr: "sip || rtp",
+        label: "SIP + RTP 联查",
+        desc: "同时展示 SIP 信令与关联 RTP 媒体流",
+    },
+    FilterTemplate {
+        expr: "frame.len > 1400",
+        label: "大包 (>1400B)",
+        desc: "定位接近 MTU 的大帧传输",
+    },
+];
+
+fn context_values_for(kind: FieldKind, ctx: &FilterSuggestContext) -> Vec<String> {
+    match kind {
+        FieldKind::Ip => ctx.ips.clone(),
+        FieldKind::Port => ctx.tcp_ports.iter().map(ToString::to_string).collect(),
+        FieldKind::UdpPort => ctx.udp_ports.iter().map(ToString::to_string).collect(),
+        FieldKind::TextHost => ctx.hosts.iter().map(|v| format!("\"{v}\"")).collect(),
+        FieldKind::TextProc => ctx.processes.iter().map(|v| format!("\"{v}\"")).collect(),
+        FieldKind::SipCallId => ctx
+            .sip_call_ids
+            .iter()
+            .map(|v| format!("\"{v}\""))
+            .collect(),
+        FieldKind::RtpSsrc => ctx.rtp_ssrcs.iter().map(|v| format!("\"{v}\"")).collect(),
+        FieldKind::TlsJa3 => ctx.tls_ja3s.iter().map(|v| format!("\"{v}\"")).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn value_suggestions_for(
+    kind: FieldKind,
+    ctx: &FilterSuggestContext,
+    prefix: &str,
+    needle: Option<&str>,
+) -> Vec<FilterSuggestion> {
+    let live = context_values_for(kind, ctx);
+    let mut out = Vec::new();
+    if !live.is_empty() {
+        for val in live {
+            if let Some(n) = needle {
+                let clean = val.trim_matches('"').to_ascii_lowercase();
+                if !clean.starts_with(n) || clean == n {
+                    continue;
+                }
+            }
+            out.push(FilterSuggestion {
+                insert_text: format!("{prefix}{val} "),
+                label: val,
+                desc: "当前抓包",
+                kind: "value",
+            });
+        }
+    }
+    if out.is_empty() {
+        for (val, desc) in sample_values_for(kind) {
+            if let Some(n) = needle {
+                let clean = val.trim_matches('"').to_ascii_lowercase();
+                if !clean.starts_with(n) || clean == n {
+                    continue;
+                }
+            }
+            out.push(FilterSuggestion {
+                insert_text: format!("{prefix}{val} "),
+                label: (*val).to_string(),
+                desc,
+                kind: "value",
+            });
+        }
+    }
+    out
+}
+
+fn chip_suggestion(trimmed: &str) -> FilterSuggestion {
+    FilterSuggestion {
+        insert_text: trimmed.to_string(),
+        label: trimmed.to_string(),
+        desc: "按 Tab 转为条件标签并继续输入",
+        kind: "chip",
+    }
+}
+
 /// Produce step-by-step Wireshark display-filter completion suggestions for `input`.
+#[cfg(test)]
 pub fn suggest_completions(input: &str) -> Vec<FilterSuggestion> {
+    suggest_completions_with_context(input, &FilterSuggestContext::default())
+}
+
+/// Produce context-aware Wireshark display-filter completion suggestions using live flows.
+pub fn suggest_completions_with_context(
+    input: &str,
+    ctx: &FilterSuggestContext,
+) -> Vec<FilterSuggestion> {
     let trailing_space = input.ends_with(char::is_whitespace);
     let trimmed = input.trim();
 
@@ -1306,15 +2197,7 @@ pub fn suggest_completions(input: &str) -> Vec<FilterSuggestion> {
     if is_operator(last) {
         if let Some(field_tok) = prev {
             if let Some(spec) = find_field(field_tok) {
-                return sample_values_for(spec.kind)
-                    .iter()
-                    .map(|(val, desc)| FilterSuggestion {
-                        insert_text: format!("{prefix_all}{val} "),
-                        label: (*val).to_string(),
-                        desc,
-                        kind: "value",
-                    })
-                    .collect();
+                return value_suggestions_for(spec.kind, ctx, &prefix_all, None);
             }
         }
     }
@@ -1325,19 +2208,8 @@ pub fn suggest_completions(input: &str) -> Vec<FilterSuggestion> {
             if is_operator(op_tok) {
                 if let Some(spec) = find_field(field_tok) {
                     let needle = last.trim_matches('"').to_ascii_lowercase();
-                    let matches: Vec<FilterSuggestion> = sample_values_for(spec.kind)
-                        .iter()
-                        .filter(|(val, _)| {
-                            let clean = val.trim_matches('"').to_ascii_lowercase();
-                            clean.starts_with(&needle) && clean != needle
-                        })
-                        .map(|(val, desc)| FilterSuggestion {
-                            insert_text: format!("{prefix_before_last}{val} "),
-                            label: (*val).to_string(),
-                            desc,
-                            kind: "value",
-                        })
-                        .collect();
+                    let matches =
+                        value_suggestions_for(spec.kind, ctx, &prefix_before_last, Some(&needle));
                     if !matches.is_empty() {
                         return matches;
                     }
@@ -1350,7 +2222,6 @@ pub fn suggest_completions(input: &str) -> Vec<FilterSuggestion> {
     if let Some(spec) = find_field(last) {
         let ops = operators_for(spec.kind);
         if !ops.is_empty() {
-            // If no trailing space yet, still offer operators directly (inserting a space first)
             return ops
                 .iter()
                 .map(|(op, desc)| FilterSuggestion {
@@ -1361,61 +2232,65 @@ pub fn suggest_completions(input: &str) -> Vec<FilterSuggestion> {
                 })
                 .collect();
         } else if trailing_space {
-            // Bare protocol / flag followed by space -> offer boolean combinators
-            return vec![
-                FilterSuggestion {
-                    insert_text: format!("{prefix_all}&& "),
-                    label: "&&".to_string(),
-                    desc: "并且 (AND)",
-                    kind: "logic",
-                },
-                FilterSuggestion {
-                    insert_text: format!("{prefix_all}|| "),
-                    label: "||".to_string(),
-                    desc: "或者 (OR)",
-                    kind: "logic",
-                },
-            ];
-        } else {
-            // Bare protocol typed without trailing space (e.g. "sip", "http", "tcp"):
-            // surface sub-fields ("sip.method", "sip.status", "sip.call_id") alongside combinators!
-            let needle = last.to_ascii_lowercase();
-            let mut sub_matches: Vec<FilterSuggestion> = FIELD_SPECS
-                .iter()
-                .filter(|f| f.name != needle && f.name.starts_with(&needle))
-                .map(|f| FilterSuggestion {
-                    insert_text: format!("{prefix_before_last}{} ", f.name),
-                    label: f.name.to_string(),
-                    desc: f.desc,
-                    kind: if matches!(f.kind, FieldKind::BareProto) {
-                        "proto"
-                    } else {
-                        "field"
-                    },
-                })
-                .collect();
-            if !sub_matches.is_empty() {
-                sub_matches.push(FilterSuggestion {
-                    insert_text: format!("{prefix_all}&& "),
-                    label: "&&".to_string(),
-                    desc: "并且 (AND)",
-                    kind: "logic",
-                });
-                sub_matches.push(FilterSuggestion {
-                    insert_text: format!("{prefix_all}|| "),
-                    label: "||".to_string(),
-                    desc: "或者 (OR)",
-                    kind: "logic",
-                });
-                sub_matches.truncate(10);
-                return sub_matches;
+            let mut out = Vec::new();
+            if can_chipify(trimmed) {
+                out.push(chip_suggestion(trimmed));
             }
+            out.push(FilterSuggestion {
+                insert_text: format!("{prefix_all}&& "),
+                label: "&&".to_string(),
+                desc: "并且 (AND)",
+                kind: "logic",
+            });
+            out.push(FilterSuggestion {
+                insert_text: format!("{prefix_all}|| "),
+                label: "||".to_string(),
+                desc: "或者 (OR)",
+                kind: "logic",
+            });
+            return out;
+        } else {
+            let needle = last.to_ascii_lowercase();
+            let mut sub_matches: Vec<FilterSuggestion> = Vec::new();
+            if can_chipify(trimmed) {
+                sub_matches.push(chip_suggestion(trimmed));
+            }
+            sub_matches.extend(
+                FIELD_SPECS
+                    .iter()
+                    .filter(|f| f.name != needle && f.name.starts_with(&needle))
+                    .map(|f| FilterSuggestion {
+                        insert_text: format!("{prefix_before_last}{} ", f.name),
+                        label: f.name.to_string(),
+                        desc: f.desc,
+                        kind: if matches!(f.kind, FieldKind::BareProto) {
+                            "proto"
+                        } else {
+                            "field"
+                        },
+                    }),
+            );
+            sub_matches.push(FilterSuggestion {
+                insert_text: format!("{prefix_all}&& "),
+                label: "&&".to_string(),
+                desc: "并且 (AND)",
+                kind: "logic",
+            });
+            sub_matches.push(FilterSuggestion {
+                insert_text: format!("{prefix_all}|| "),
+                label: "||".to_string(),
+                desc: "或者 (OR)",
+                kind: "logic",
+            });
+            sub_matches.truncate(10);
+            return sub_matches;
         }
     }
 
-    // Case 5: Expression is already a valid complete Display Filter -> offer combinators
-    if matches!(parse_display_filter(trimmed), DisplayFilterStatus::Expr(_)) {
+    // Case 5: Expression is already a valid complete Display Filter -> chip + combinators
+    if can_chipify(trimmed) {
         return vec![
+            chip_suggestion(trimmed),
             FilterSuggestion {
                 insert_text: format!("{prefix_all}&& "),
                 label: "&&".to_string(),
@@ -1594,12 +2469,15 @@ mod tests {
         ));
 
         let s_sip_bare = suggest_completions("sip");
+        assert_eq!(s_sip_bare[0].kind, "chip");
+        assert_eq!(s_sip_bare[0].label, "sip");
         assert!(s_sip_bare.iter().any(|s| s.label == "sip.method"));
         assert!(s_sip_bare.iter().any(|s| s.label == "sip.status"));
         assert!(s_sip_bare.iter().any(|s| s.label == "sip.call_id"));
         assert!(s_sip_bare.iter().any(|s| s.label == "&&"));
 
         let s_sip = suggest_completions("sip.");
+        assert_ne!(s_sip[0].kind, "chip");
         assert!(s_sip.iter().any(|s| s.label == "sip.method"));
         assert!(s_sip.iter().any(|s| s.label == "sip.status"));
         assert!(s_sip.iter().any(|s| s.label == "sip.call_id"));
@@ -1607,5 +2485,364 @@ mod tests {
         let s_method = suggest_completions("sip.method == ");
         assert!(s_method.iter().any(|s| s.label == "INVITE"));
         assert!(s_method.iter().any(|s| s.label == "REGISTER"));
+    }
+
+    fn make_test_flow(
+        id: u64,
+        proto: TransportProto,
+        client_ip: &str,
+        client_port: u16,
+        server_ip: &str,
+        server_port: u16,
+        duration_ms: u64,
+        frame_no: u64,
+        service_name: &str,
+        summary: &str,
+        payload_preview: Option<&str>,
+    ) -> FlowChain {
+        use std::sync::Arc;
+        use wirefin_core::{
+            ByteRange, ByteSource, DecodedPacket, Endpoint, FieldSpan, FlowId, FlowKey, FlowStage,
+            LayerNode, LinkType, PacketId, ProcessInfo, Severity, StageId, StageKind,
+        };
+        let pkt = DecodedPacket {
+            id: PacketId(id),
+            frame_no,
+            timestamp_ns: 1_000_000,
+            link_type: LinkType::Ethernet,
+            rel_ns: 0,
+            delta_prev_ns: 0,
+            wire_len: 120,
+            direction: Direction::Outbound,
+            summary: summary.to_string(),
+            pair_id: None,
+            layers: vec![LayerNode {
+                level: LayerLevel::L7,
+                title: "SIP/2.0 INVITE".to_string(),
+                byte_range: ByteRange { start: 0, end: 10 },
+                source: ByteSource::Frame,
+                fields: vec![
+                    FieldSpan {
+                        name: "Call-ID".to_string(),
+                        value: "call-xyz-99".to_string(),
+                        byte_range: ByteRange { start: 0, end: 4 },
+                        source: ByteSource::Frame,
+                    },
+                    FieldSpan {
+                        name: "SSRC".to_string(),
+                        value: "0xdeadbeef".to_string(),
+                        byte_range: ByteRange { start: 4, end: 8 },
+                        source: ByteSource::Frame,
+                    },
+                    FieldSpan {
+                        name: "JA3 Fingerprint".to_string(),
+                        value: "abc123ja3".to_string(),
+                        byte_range: ByteRange { start: 8, end: 10 },
+                        source: ByteSource::Frame,
+                    },
+                ],
+            }],
+            payload_preview: payload_preview.map(ToString::to_string),
+            curl: None,
+            raw_bytes: Arc::from(vec![0u8; 10]),
+        };
+        FlowChain {
+            id: FlowId(id),
+            key: FlowKey {
+                proto,
+                client: Endpoint {
+                    ip: client_ip.parse().unwrap(),
+                    port: client_port,
+                },
+                server: Endpoint {
+                    ip: server_ip.parse().unwrap(),
+                    port: server_port,
+                },
+            },
+            app_proto: AppProto::Sip,
+            service_name: service_name.to_string(),
+            title: "SIP INVITE".to_string(),
+            process: Some(ProcessInfo {
+                pid: 42,
+                name: "wirefin-agent".to_string(),
+                exe_path: None,
+            }),
+            severity: Severity::Ok,
+            flag_text: None,
+            start_ns: 0,
+            end_ns: duration_ms * 1_000_000,
+            stages: vec![FlowStage {
+                id: StageId(id),
+                kind: StageKind::DataTransfer,
+                title: "Transfer".to_string(),
+                start_ns: 0,
+                end_ns: duration_ms * 1_000_000,
+                packets: vec![pkt],
+                break_event: None,
+            }],
+            ai_summary: String::new(),
+        }
+    }
+
+    #[test]
+    fn parses_parentheses_precedence_and_errors() {
+        let e1 = match parse_display_filter("(sip || rtp) && ip.addr == 10.0.0.1") {
+            DisplayFilterStatus::Expr(e) => e,
+            other => panic!("expected Expr, got {other:?}"),
+        };
+        assert!(matches!(e1, FilterExpr::And(lhs, _) if matches!(*lhs, FilterExpr::Or(_, _))));
+
+        let e2 = match parse_display_filter("sip || (rtp && ip.addr == 10.0.0.1)") {
+            DisplayFilterStatus::Expr(e) => e,
+            other => panic!("expected Expr, got {other:?}"),
+        };
+        assert!(matches!(e2, FilterExpr::Or(_, rhs) if matches!(*rhs, FilterExpr::And(_, _))));
+
+        assert!(matches!(
+            parse_display_filter("(sip || rtp"),
+            DisplayFilterStatus::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("()"),
+            DisplayFilterStatus::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("sip || rtp)"),
+            DisplayFilterStatus::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("not (arp || igmp)"),
+            DisplayFilterStatus::Expr(FilterExpr::Not(_))
+        ));
+    }
+
+    #[test]
+    fn parses_english_boolean_and_comparison_aliases() {
+        assert!(matches!(
+            parse_display_filter("tcp.port eq 443 and duration gt 500"),
+            DisplayFilterStatus::Expr(FilterExpr::And(_, _))
+        ));
+        assert!(matches!(
+            parse_display_filter("http.status ge 400 or http.status le 201"),
+            DisplayFilterStatus::Expr(FilterExpr::Or(_, _))
+        ));
+        assert!(matches!(
+            parse_display_filter("frame.number lt 10 and ip.addr ne 127.0.0.1"),
+            DisplayFilterStatus::Expr(FilterExpr::And(_, _))
+        ));
+        assert!(matches!(
+            parse_display_filter("NOT arp"),
+            DisplayFilterStatus::Expr(FilterExpr::Not(_))
+        ));
+        // Plain identifier starting with "not" must remain plain text.
+        assert_eq!(
+            parse_display_filter("nothing"),
+            DisplayFilterStatus::PlainText
+        );
+    }
+
+    #[test]
+    fn parses_in_set_membership_expressions() {
+        assert!(matches!(
+            parse_display_filter("tcp.port in {80 443 8080}"),
+            DisplayFilterStatus::Expr(FilterExpr::Or(_, _))
+        ));
+        assert!(matches!(
+            parse_display_filter("ip.addr in {10.0.0.1, 10.0.0.2}"),
+            DisplayFilterStatus::Expr(FilterExpr::Or(_, _))
+        ));
+        assert!(matches!(
+            parse_display_filter("http.status in {400 404 500}"),
+            DisplayFilterStatus::Expr(FilterExpr::Or(_, _))
+        ));
+        assert!(matches!(
+            parse_display_filter("sip.method in {\"INVITE\", BYE}"),
+            DisplayFilterStatus::Expr(FilterExpr::Or(_, _))
+        ));
+        assert!(matches!(
+            parse_display_filter("tcp.port in {}"),
+            DisplayFilterStatus::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_display_filter("tcp.port in {80 443"),
+            DisplayFilterStatus::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn evaluates_ipv6_duration_frame_number_and_payload_contains() {
+        let f_v6 = make_test_flow(
+            1,
+            TransportProto::Udp,
+            "2001:db8::1",
+            5060,
+            "2001:db8::2",
+            5060,
+            650,
+            7,
+            "sip.example.com",
+            "SIP INVITE keepalive",
+            Some("User-Agent: WirefinKeepAlive"),
+        );
+        let f_v4 = make_test_flow(
+            2,
+            TransportProto::Tcp,
+            "10.0.0.1",
+            12345,
+            "10.0.0.2",
+            443,
+            120,
+            2,
+            "api.internal",
+            "GET /health",
+            None,
+        );
+
+        let expr_v6 = match parse_display_filter("ipv6") {
+            DisplayFilterStatus::Expr(e) => e,
+            other => panic!("{other:?}"),
+        };
+        assert!(expr_v6.matches(&f_v6));
+        assert!(!expr_v6.matches(&f_v4));
+
+        let expr_dur = match parse_display_filter("duration > 500") {
+            DisplayFilterStatus::Expr(e) => e,
+            other => panic!("{other:?}"),
+        };
+        assert!(expr_dur.matches(&f_v6));
+        assert!(!expr_dur.matches(&f_v4));
+
+        let expr_fno = match parse_display_filter("frame.number == 2") {
+            DisplayFilterStatus::Expr(e) => e,
+            other => panic!("{other:?}"),
+        };
+        assert!(!expr_fno.matches(&f_v6));
+        assert!(expr_fno.matches(&f_v4));
+
+        let expr_payload = match parse_display_filter("payload contains \"keepalive\"") {
+            DisplayFilterStatus::Expr(e) => e,
+            other => panic!("{other:?}"),
+        };
+        assert!(expr_payload.matches(&f_v6));
+        assert!(!expr_payload.matches(&f_v4));
+    }
+
+    #[test]
+    fn detects_mutually_exclusive_proto_pairs() {
+        assert!(is_mutually_exclusive_proto_pair("arp", "icmp"));
+        assert!(is_mutually_exclusive_proto_pair("sip", "rtp"));
+        assert!(is_mutually_exclusive_proto_pair("http", "dns"));
+        assert!(is_mutually_exclusive_proto_pair("ipv6", "arp"));
+        assert!(is_mutually_exclusive_proto_pair("ipv6", "igmp"));
+
+        assert!(!is_mutually_exclusive_proto_pair("http", "http"));
+        assert!(!is_mutually_exclusive_proto_pair("tcp", "http"));
+        assert!(!is_mutually_exclusive_proto_pair("udp", "dns"));
+        assert!(!is_mutually_exclusive_proto_pair("tls", "https"));
+        assert!(!is_mutually_exclusive_proto_pair("sip", "sdp"));
+        assert!(!is_mutually_exclusive_proto_pair("rtp", "rtcp"));
+        assert!(!is_mutually_exclusive_proto_pair("ipv6", "tcp"));
+        assert!(!is_mutually_exclusive_proto_pair("ipv6", "icmpv6"));
+        assert!(!is_mutually_exclusive_proto_pair("!arp", "!icmpv6"));
+
+        assert_eq!(suggested_join_op(Some("sip"), "rtp"), FilterJoinOp::Or);
+        assert_eq!(suggested_join_op(Some("tcp"), "http"), FilterJoinOp::And);
+    }
+
+    #[test]
+    fn evaluates_combined_chips_and_pending_text() {
+        let chips = vec![
+            FilterChip {
+                expr: "sip || rtp".to_string(),
+                join: FilterJoinOp::And,
+            },
+            FilterChip {
+                expr: "duration > 500".to_string(),
+                join: FilterJoinOp::And,
+            },
+        ];
+        assert_eq!(
+            compose_chips_expression(&chips),
+            "(sip || rtp) && duration > 500"
+        );
+
+        match evaluate_combined_filter(&chips, "ip.addr == 10.0.0.1") {
+            CombinedFilterPlan::Expr {
+                expr,
+                extra_plain_text,
+                composed_text,
+            } => {
+                assert!(matches!(expr, FilterExpr::And(_, _)));
+                assert!(extra_plain_text.is_none());
+                assert!(composed_text.contains("ip.addr == 10.0.0.1"));
+            }
+            other => panic!("expected Expr, got {other:?}"),
+        }
+
+        match evaluate_combined_filter(&chips, "mysearch") {
+            CombinedFilterPlan::Expr {
+                extra_plain_text, ..
+            } => assert_eq!(extra_plain_text.as_deref(), Some("mysearch")),
+            other => panic!("expected Expr with plain text, got {other:?}"),
+        }
+
+        assert!(matches!(
+            evaluate_combined_filter(&chips, "ip.addr == bad"),
+            CombinedFilterPlan::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn extracts_live_context_and_prioritizes_chip_suggestions() {
+        let flows = vec![
+            make_test_flow(
+                1,
+                TransportProto::Tcp,
+                "10.1.2.3",
+                50000,
+                "10.9.9.9",
+                8443,
+                100,
+                1,
+                "edge.wirefin.dev",
+                "GET /",
+                None,
+            ),
+            make_test_flow(
+                2,
+                TransportProto::Udp,
+                "10.1.2.3",
+                5060,
+                "10.9.9.8",
+                5088,
+                200,
+                2,
+                "pbx.wirefin.dev",
+                "SIP INVITE",
+                None,
+            ),
+        ];
+        let ctx = FilterSuggestContext::from_flows(&flows);
+        assert_eq!(ctx.ips[0], "10.1.2.3");
+        assert!(ctx.tcp_ports.contains(&8443));
+        assert!(ctx.udp_ports.contains(&5088));
+        assert!(ctx.hosts.contains(&"edge.wirefin.dev".to_string()));
+        assert!(ctx.processes.contains(&"wirefin-agent".to_string()));
+        assert!(ctx.sip_call_ids.contains(&"call-xyz-99".to_string()));
+        assert!(ctx.rtp_ssrcs.contains(&"0xdeadbeef".to_string()));
+        assert!(ctx.tls_ja3s.contains(&"abc123ja3".to_string()));
+
+        let ip_sugs = suggest_completions_with_context("ip.addr == ", &ctx);
+        assert_eq!(ip_sugs[0].label, "10.1.2.3");
+        assert_eq!(ip_sugs[0].desc, "当前抓包");
+
+        let host_sugs = suggest_completions_with_context("host contains ", &ctx);
+        assert!(host_sugs.iter().any(|s| s.label == "\"edge.wirefin.dev\""));
+
+        let complete_sugs = suggest_completions_with_context("duration > 500", &ctx);
+        assert_eq!(complete_sugs[0].kind, "chip");
+        assert_eq!(complete_sugs[0].label, "duration > 500");
+
+        assert_eq!(FILTER_TEMPLATES.len(), 5);
     }
 }

@@ -88,6 +88,9 @@ pub struct AppSettings {
     /// Whether secondary/detail fields inside tall protocol layers (>7 fields) are expanded by default.
     #[serde(default)]
     pub expand_secondary_layer_fields: bool,
+    /// Recent committed display filter expressions (MRU, up to 8 entries).
+    #[serde(default)]
+    pub filter_history: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -102,6 +105,7 @@ impl Default for AppSettings {
             ai_floating: false,
             ai_float_rect: FloatingRect::default(),
             expand_secondary_layer_fields: false,
+            filter_history: Vec::new(),
         }
     }
 }
@@ -206,6 +210,7 @@ mod tests {
             ai_floating: true,
             ai_float_rect: FloatingRect::default(),
             expand_secondary_layer_fields: true,
+            filter_history: vec!["arp || icmp".to_string(), "duration > 500".to_string()],
         };
         let raw = serde_json::to_string(&s).unwrap();
         let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
@@ -219,6 +224,7 @@ mod tests {
         assert!(!parsed.decryption.tlcp_share_tls_keylog);
         assert_eq!(parsed.decryption.tlcp_sm2_keys.len(), 1);
         assert!(parsed.expand_secondary_layer_fields);
+        assert_eq!(parsed.filter_history.len(), 2);
     }
 
     #[test]
@@ -232,5 +238,6 @@ mod tests {
         assert!(parsed.decryption.tlcp_share_tls_keylog);
         assert!(parsed.decryption.tlcp_sm2_keys.is_empty());
         assert!(!parsed.expand_secondary_layer_fields);
+        assert!(parsed.filter_history.is_empty());
     }
 }

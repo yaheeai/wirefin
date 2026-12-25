@@ -136,6 +136,18 @@ pub fn tr(zh: &'static str) -> &'static str {
     }
 }
 
+/// Looks up the English phrase for a dynamic Chinese string when the active language is English.
+pub fn tr_str(zh: &str) -> String {
+    if current_lang() == UiLang::EnUs {
+        zh_to_en_map()
+            .get(zh)
+            .cloned()
+            .unwrap_or_else(|| zh.to_string())
+    } else {
+        zh.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
