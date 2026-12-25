@@ -49,6 +49,7 @@ pub enum ExpertCategory {
     HttpError,
     SipError,
     RtpError,
+    RoutingError,
 }
 
 impl ExpertCategory {
@@ -63,6 +64,7 @@ impl ExpertCategory {
             Self::HttpError => "HTTP",
             Self::SipError => "SIP",
             Self::RtpError => "RTP",
+            Self::RoutingError => crate::i18n::tr("路由"),
         }
     }
 }
@@ -219,7 +221,19 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
             && (lower.contains("nxdomain")
                 || lower.contains("servfail")
                 || lower.contains("refused"));
-        let (category, title) = if is_tls {
+        let is_bgp_notif = lower.contains("bgp notification");
+        let is_bfd_down = lower.contains("bfd down");
+        let (category, title) = if is_bgp_notif {
+            (
+                ExpertCategory::RoutingError,
+                crate::tr_fmt!("BGP 会话中断通知", "BGP Notification Error"),
+            )
+        } else if is_bfd_down {
+            (
+                ExpertCategory::RoutingError,
+                crate::tr_fmt!("BFD 链路检测 Down", "BFD Session Down"),
+            )
+        } else if is_tls {
             (
                 ExpertCategory::TlsError,
                 crate::tr_fmt!("TLS 告警", "TLS Alert"),
@@ -352,6 +366,27 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
                     category: ExpertCategory::RtpError,
                     title: crate::tr_fmt!("RTP 媒体流丢包", "RTP Media Packet Loss"),
                     detail: field.value.clone(),
+                });
+            } else if layer.title.starts_with("IS-IS")
+                && ((field.name == "Flags" && field.value.contains("OL"))
+                    || (field.name == "Remaining Lifetime" && field.value.contains("Purge"))
+                    || (field.name == "P2P Three-Way Adjacency" && field.value.contains("Down")))
+            {
+                findings.push(PacketFinding {
+                    severity: ExpertSeverity::Warning,
+                    category: ExpertCategory::RoutingError,
+                    title: crate::tr_fmt!("IS-IS 路由状态告警", "IS-IS Routing Warning"),
+                    detail: format!("{}: {}", field.name, field.value),
+                });
+            } else if layer.title.starts_with("VRRP")
+                && field.name == "Priority"
+                && field.value.contains("Step-Down")
+            {
+                findings.push(PacketFinding {
+                    severity: ExpertSeverity::Warning,
+                    category: ExpertCategory::RoutingError,
+                    title: crate::tr_fmt!("VRRP 主备切换 (Priority 0)", "VRRP Master Step-Down"),
+                    detail: format!("{} · {}", layer.title, field.value),
                 });
             }
         }

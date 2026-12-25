@@ -92,8 +92,24 @@ pub struct LowerLayers {
     pub tcp_wscale: Option<u8>,
     pub tcp_mss: Option<u16>,
     pub l4_payload_range: ByteRange,
+    pub l2_service_name: Option<String>,
+    pub routing_alert: Option<String>,
     /// Layers collected bottom-up (`L1 -> L2 -> L3 -> L4`).
     pub layers_bottom_up: Vec<LayerNode>,
+}
+
+fn mac_to_endpoint(mac: [u8; 6]) -> Endpoint {
+    let ip = IpAddr::V6(Ipv6Addr::from_segments([
+        0,
+        0,
+        0,
+        0,
+        0,
+        u16::from_be_bytes([mac[0], mac[1]]),
+        u16::from_be_bytes([mac[2], mac[3]]),
+        u16::from_be_bytes([mac[4], mac[5]]),
+    ]));
+    Endpoint { ip, port: 0 }
 }
 
 fn encapsulation_name(link_type: LinkType) -> &'static str {
@@ -147,7 +163,10 @@ fn ip_proto_name(proto: u8) -> Option<&'static str> {
         58 => Some("ICMPv6"),
         59 => Some("IPv6-NoNxt"),
         60 => Some("IPv6-Opts"),
+        88 => Some("EIGRP"),
         89 => Some("OSPF"),
+        103 => Some("PIM"),
+        112 => Some("VRRP"),
         132 => Some("SCTP"),
         _ => None,
     }
@@ -227,6 +246,13 @@ pub fn lookup_mac_oui(mac: &[u8; 6]) -> Option<&'static str> {
     }
     if mac[0] == 0x33 && mac[1] == 0x33 {
         return Some("IPv6 Multicast");
+    }
+    match *mac {
+        [0x01, 0x80, 0xc2, 0x00, 0x00, 0x00] => return Some("STP Bridge Group"),
+        [0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e] => return Some("LLDP Multicast"),
+        [0x01, 0x80, 0xc2, 0x00, 0x00, 0x14] => return Some("IS-IS AllL1ISs"),
+        [0x01, 0x80, 0xc2, 0x00, 0x00, 0x15] => return Some("IS-IS AllL2ISs"),
+        _ => {}
     }
     let oui = [mac[0], mac[1], mac[2]];
     let vendor = match oui {
@@ -450,6 +476,16 @@ pub fn dissect_lower_layers(
         LinkType::Unknown(code) => return Err(CoreError::UnsupportedLinkType(code)),
     };
 
+    let eth_macs = if link_type == LinkType::Ethernet && data.len() >= 14 {
+        let mut dst_m = [0u8; 6];
+        let mut src_m = [0u8; 6];
+        dst_m.copy_from_slice(&data[0..6]);
+        src_m.copy_from_slice(&data[6..12]);
+        Some((src_m, dst_m))
+    } else {
+        None
+    };
+
     // L3: Network
     let (src_ip, dst_ip, proto_num, l4_offset, l3_end) = match ether_type {
         0x0800 => dissect_ipv4(data, l3_offset, &mut layers)?,
@@ -475,6 +511,111 @@ pub fn dissect_lower_layers(
                 tcp_wscale: None,
                 tcp_mss: None,
                 l4_payload_range: ByteRange::new(end, end),
+                l2_service_name: None,
+                routing_alert: None,
+                layers_bottom_up: layers,
+            });
+        }
+        0x88CC => {
+            let end = data.len();
+            let out = crate::routing::dissect_lldp(data, l3_offset, end);
+            for ex in out.extra_layers {
+                layers.push(ex);
+            }
+            layers.push(out.layer);
+            let (src, dst) = eth_macs
+                .map(|(s, d)| (Some(mac_to_endpoint(s)), Some(mac_to_endpoint(d))))
+                .unwrap_or((None, None));
+            return Ok(LowerLayers {
+                src,
+                dst,
+                transport: Some(TransportProto::L2(0x88CC)),
+                tcp_flags: None,
+                tcp_seq: None,
+                tcp_ack: None,
+                tcp_wscale: None,
+                tcp_mss: None,
+                l4_payload_range: ByteRange::new(end, end),
+                l2_service_name: out.service_name,
+                routing_alert: out.alert,
+                layers_bottom_up: layers,
+            });
+        }
+        len if len <= 0x05DC => {
+            let end = (l3_offset + len as usize).min(data.len());
+            if data.len() >= l3_offset + 3 {
+                let llc = &data[l3_offset..l3_offset + 3];
+                if llc == [0xfe, 0xfe, 0x03] && data.len() > l3_offset + 3 {
+                    let nlpid = data[l3_offset + 3];
+                    if matches!(nlpid, 0x81 | 0x82 | 0x83) {
+                        let out = crate::routing::dissect_isis(data, l3_offset, end);
+                        for ex in out.extra_layers {
+                            layers.push(ex);
+                        }
+                        layers.push(out.layer);
+                        let (src, dst) = eth_macs
+                            .map(|(s, d)| (Some(mac_to_endpoint(s)), Some(mac_to_endpoint(d))))
+                            .unwrap_or((None, None));
+                        return Ok(LowerLayers {
+                            src,
+                            dst,
+                            transport: Some(TransportProto::Isis),
+                            tcp_flags: None,
+                            tcp_seq: None,
+                            tcp_ack: None,
+                            tcp_wscale: None,
+                            tcp_mss: None,
+                            l4_payload_range: ByteRange::new(end, end),
+                            l2_service_name: out.service_name,
+                            routing_alert: out.alert,
+                            layers_bottom_up: layers,
+                        });
+                    }
+                } else if llc == [0x42, 0x42, 0x03] {
+                    let out = crate::routing::dissect_stp(data, l3_offset, end);
+                    for ex in out.extra_layers {
+                        layers.push(ex);
+                    }
+                    layers.push(out.layer);
+                    let (src, dst) = eth_macs
+                        .map(|(s, d)| (Some(mac_to_endpoint(s)), Some(mac_to_endpoint(d))))
+                        .unwrap_or((None, None));
+                    return Ok(LowerLayers {
+                        src,
+                        dst,
+                        transport: Some(TransportProto::L2(0x0042)),
+                        tcp_flags: None,
+                        tcp_seq: None,
+                        tcp_ack: None,
+                        tcp_wscale: None,
+                        tcp_mss: None,
+                        l4_payload_range: ByteRange::new(end, end),
+                        l2_service_name: out.service_name,
+                        routing_alert: out.alert,
+                        layers_bottom_up: layers,
+                    });
+                }
+            }
+            let end = data.len();
+            layers.push(LayerNode {
+                level: LayerLevel::L3,
+                title: format!("IEEE 802.3 Payload (Length {len})"),
+                byte_range: ByteRange::new(l3_offset, end),
+                source: ByteSource::Frame,
+                fields: Vec::new(),
+            });
+            return Ok(LowerLayers {
+                src: None,
+                dst: None,
+                transport: None,
+                tcp_flags: None,
+                tcp_seq: None,
+                tcp_ack: None,
+                tcp_wscale: None,
+                tcp_mss: None,
+                l4_payload_range: ByteRange::new(end, end),
+                l2_service_name: None,
+                routing_alert: None,
                 layers_bottom_up: layers,
             });
         }
@@ -497,6 +638,8 @@ pub fn dissect_lower_layers(
                 tcp_wscale: None,
                 tcp_mss: None,
                 l4_payload_range: ByteRange::new(end, end),
+                l2_service_name: None,
+                routing_alert: None,
                 layers_bottom_up: layers,
             });
         }
@@ -509,6 +652,38 @@ pub fn dissect_lower_layers(
         17 => dissect_udp(data, l4_offset, l3_end, src_ip, dst_ip, layers),
         1 | 58 => dissect_icmp(data, l4_offset, l3_end, src_ip, dst_ip, proto_num, layers),
         2 => dissect_igmp(data, l4_offset, l3_end, src_ip, dst_ip, layers),
+        47 | 50 | 51 | 88 | 89 | 103 | 112 => {
+            let out = match proto_num {
+                47 => crate::routing::dissect_gre(data, l4_offset, l3_end),
+                50 | 51 => crate::routing::dissect_ipsec(data, l4_offset, l3_end, proto_num),
+                88 => crate::routing::dissect_eigrp(data, l4_offset, l3_end),
+                89 => crate::routing::dissect_ospf(data, l4_offset, l3_end),
+                103 => crate::routing::dissect_pim(data, l4_offset, l3_end),
+                112 => crate::routing::dissect_vrrp(data, l4_offset, l3_end),
+                _ => unreachable!(),
+            };
+            layers.push(out.layer);
+            Ok(LowerLayers {
+                src: Some(Endpoint {
+                    ip: src_ip,
+                    port: 0,
+                }),
+                dst: Some(Endpoint {
+                    ip: dst_ip,
+                    port: 0,
+                }),
+                transport: Some(TransportProto::Other(proto_num)),
+                tcp_flags: None,
+                tcp_seq: None,
+                tcp_ack: None,
+                tcp_wscale: None,
+                tcp_mss: None,
+                l4_payload_range: ByteRange::new(l4_offset, l3_end),
+                l2_service_name: out.service_name,
+                routing_alert: out.alert,
+                layers_bottom_up: layers,
+            })
+        }
         other => {
             layers.push(LayerNode {
                 level: LayerLevel::L4,
@@ -533,6 +708,8 @@ pub fn dissect_lower_layers(
                 tcp_wscale: None,
                 tcp_mss: None,
                 l4_payload_range: ByteRange::new(l4_offset, l3_end),
+                l2_service_name: None,
+                routing_alert: None,
                 layers_bottom_up: layers,
             })
         }
@@ -775,6 +952,8 @@ fn dissect_igmp(
         tcp_wscale: None,
         tcp_mss: None,
         l4_payload_range: ByteRange::new(l3_end, l3_end),
+        l2_service_name: None,
+        routing_alert: None,
         layers_bottom_up: layers,
     })
 }
@@ -1535,6 +1714,8 @@ fn dissect_tcp(
         tcp_wscale,
         tcp_mss,
         l4_payload_range: payload_range,
+        l2_service_name: None,
+        routing_alert: None,
         layers_bottom_up: layers,
     })
 }
@@ -1628,6 +1809,8 @@ fn dissect_udp(
         tcp_wscale: None,
         tcp_mss: None,
         l4_payload_range: payload_range,
+        l2_service_name: None,
+        routing_alert: None,
         layers_bottom_up: layers,
     })
 }
@@ -1874,6 +2057,8 @@ fn dissect_icmp(
         tcp_wscale: None,
         tcp_mss: None,
         l4_payload_range: ByteRange::new((offset + 4).min(l3_end), l3_end),
+        l2_service_name: None,
+        routing_alert: None,
         layers_bottom_up: layers,
     })
 }

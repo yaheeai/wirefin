@@ -2248,6 +2248,43 @@ fn flow_matches_protocol(flow: &FlowChain, proto: &str) -> bool {
         "arp" => {
             flow.app_proto == AppProto::Arp || flow.key.proto == wirefin_core::TransportProto::Arp
         }
+        "ospf" => {
+            flow.app_proto == AppProto::Ospf
+                || flow.key.proto == wirefin_core::TransportProto::Other(89)
+        }
+        "bgp" => flow.app_proto == AppProto::Bgp,
+        "isis" | "is-is" => {
+            flow.app_proto == AppProto::Isis || flow.key.proto == wirefin_core::TransportProto::Isis
+        }
+        "bfd" => flow.app_proto == AppProto::Bfd,
+        "vrrp" => {
+            flow.app_proto == AppProto::Vrrp
+                || flow.key.proto == wirefin_core::TransportProto::Other(112)
+        }
+        "eigrp" => {
+            flow.app_proto == AppProto::Eigrp
+                || flow.key.proto == wirefin_core::TransportProto::Other(88)
+        }
+        "gre" => {
+            flow.app_proto == AppProto::Gre
+                || flow.key.proto == wirefin_core::TransportProto::Other(47)
+        }
+        "ipsec" | "esp" | "ah" => {
+            flow.app_proto == AppProto::Ipsec
+                || matches!(flow.key.proto, wirefin_core::TransportProto::Other(50 | 51))
+        }
+        "pim" => {
+            flow.app_proto == AppProto::Pim
+                || flow.key.proto == wirefin_core::TransportProto::Other(103)
+        }
+        "lldp" => {
+            flow.app_proto == AppProto::Lldp
+                || flow.key.proto == wirefin_core::TransportProto::L2(0x88CC)
+        }
+        "stp" | "rstp" => {
+            flow.app_proto == AppProto::Stp
+                || flow.key.proto == wirefin_core::TransportProto::L2(0x0042)
+        }
         "tcp" => flow.key.proto == wirefin_core::TransportProto::Tcp,
         "udp" => flow.key.proto == wirefin_core::TransportProto::Udp,
         other => flow.app_proto.label().to_ascii_lowercase() == other,

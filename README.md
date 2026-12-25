@@ -61,6 +61,7 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
 | **WebSocket** | Frame opcode decoding, masking/unmasking, fragmented message reassembly & UTF-8 / JSON preview |
 | **SIP / SDP** | Port-agnostic RFC 3261 & RFC 4566 (+ GB/T 28181) over UDP/TCP/TLS, `Call-ID` + `CSeq` pairing, SDP media/codec tree, cross-flow dialog correlation & error/retransmit diagnostics |
 | **RTP / RTCP / PS** | SDP-correlated UDP & RFC 4571 `TCP/RTP/AVP` media stream detection (incl. GB/T 28181 MPEG-PS / H.264), SSRC attribution, packet loss & jitter stats |
+| **Routing & Control Plane** | **OSPFv2/v3**, **BGP-4** (OPEN/UPDATE/NOTIFICATION/AS_PATH/NLRI), **IS-IS** (IEEE 802.3 LLC + TLVs), **BFD**, **VRRP**, **EIGRP**, **GRE**, **IPsec ESP/AH**, **PIM**, **LLDP**, **STP/RSTP**, **ICMP/ICMPv6**, **IGMP**, **ARP** |
 | **L1–L4 & DNS / TLS Forensics** | Frame protocol stack, MAC OUI vendors, VLAN PCP/DEI, ARP, IPv4 DF/MF/Fragment/DSCP·ECN/checksum, TCP Relative Seq/Ack/Options (MSS/WScale/SACK/TS)/iRTT/Bytes-in-Flight, ICMP MTU, DNS `SRV`/`NAPTR`/`CNAME`, TLS `JA3` & X.509 certificate summary |
 | **Redis** | RESP2 & RESP3 command/response pairing, pipelining correlation, error detection & latency tracking |
 | **MySQL** | Client/server packet reassembly, SQL queries, prepared statements, result-set metadata & `ERR_Packet` diagnostics |

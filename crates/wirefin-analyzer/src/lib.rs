@@ -1453,4 +1453,198 @@ mod tests {
             .expect("ARP flow");
         assert!(f_arp.title.contains("Who has 192.168.1.1"));
     }
+
+    #[test]
+    fn analyzes_routing_and_control_plane_protocols_end_to_end() {
+        use wirefin_core::AppProto;
+
+        let eth_ip = |id: u64, ts: u64, proto: u8, src: [u8; 4], dst: [u8; 4], l4: &[u8]| {
+            let mut f = Vec::new();
+            f.extend_from_slice(&[0x01, 0x00, 0x5e, 0x00, 0x00, 0x05]);
+            f.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+            f.extend_from_slice(&0x0800u16.to_be_bytes());
+            f.push(0x45);
+            f.push(0x00);
+            f.extend_from_slice(&((20 + l4.len()) as u16).to_be_bytes());
+            f.extend_from_slice(&[0, 1, 0, 0, 1, proto, 0, 0]);
+            f.extend_from_slice(&src);
+            f.extend_from_slice(&dst);
+            f.extend_from_slice(l4);
+            let len = f.len() as u32;
+            RawPacket {
+                id: PacketId(id),
+                timestamp_ns: ts,
+                link_type: LinkType::Ethernet,
+                wire_len: len,
+                data: Arc::from(f),
+                process: None,
+                iface: Some("eth0".to_string()),
+            }
+        };
+
+        let eth_8023 = |id: u64, ts: u64, dst_mac: [u8; 6], src_mac: [u8; 6], payload: &[u8]| {
+            let mut f = Vec::new();
+            f.extend_from_slice(&dst_mac);
+            f.extend_from_slice(&src_mac);
+            f.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            f.extend_from_slice(payload);
+            let len = f.len() as u32;
+            RawPacket {
+                id: PacketId(id),
+                timestamp_ns: ts,
+                link_type: LinkType::Ethernet,
+                wire_len: len,
+                data: Arc::from(f),
+                process: None,
+                iface: Some("eth0".to_string()),
+            }
+        };
+
+        // 1. OSPF Hello
+        let mut ospf = vec![2, 1, 0, 44, 10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        ospf.extend_from_slice(&[0; 8]);
+        ospf.extend_from_slice(&[255, 255, 255, 0, 0, 10, 0x02, 1, 0, 0, 0, 40]);
+        ospf.extend_from_slice(&[10, 0, 0, 1, 0, 0, 0, 0]);
+        let p_ospf = eth_ip(1, 1000, 89, [10, 0, 0, 1], [224, 0, 0, 5], &ospf);
+
+        // 2. BGP OPEN + NOTIFICATION
+        let mut bgp_open = vec![0xff; 16];
+        bgp_open.extend_from_slice(&29u16.to_be_bytes());
+        bgp_open.extend_from_slice(&[1, 4, 0xfd, 0xe9, 0, 180, 10, 0, 0, 1, 0]);
+        let mut bgp_notif = vec![0xff; 16];
+        bgp_notif.extend_from_slice(&21u16.to_be_bytes());
+        bgp_notif.extend_from_slice(&[3, 6, 2]);
+        let p_bgp1 = eth_ipv4_tcp(
+            2,
+            2000,
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            50123,
+            179,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            &bgp_open,
+        );
+        let p_bgp2 = eth_ipv4_tcp(
+            3,
+            2100,
+            [10, 0, 0, 2],
+            [10, 0, 0, 1],
+            179,
+            50123,
+            1,
+            TcpFlags::PSH | TcpFlags::ACK,
+            &bgp_notif,
+        );
+
+        // 3. IS-IS L2 LSP with Overload bit + Hostname
+        let mut isis = vec![0xfe, 0xfe, 0x03, 0x83, 27, 1, 0, 20, 1, 0, 0];
+        isis.extend_from_slice(&[
+            0, 39, 0x04, 0xb0, 0x19, 0x21, 0x68, 0x00, 0x10, 0x01, 0x00, 0x00,
+        ]);
+        isis.extend_from_slice(&[0, 0, 0, 5, 0xab, 0xcd, 0x07]);
+        isis.extend_from_slice(&[137, 7, b'c', b'o', b'r', b'e', b'-', b'r', b'1']);
+        let p_isis = eth_8023(
+            4,
+            3000,
+            [0x01, 0x80, 0xc2, 0x00, 0x00, 0x15],
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            &isis,
+        );
+
+        // 4. BFD Down
+        let mut bfd = [0u8; 24];
+        bfd[0] = (1 << 5) | 1; // Control Detection Time Expired
+        bfd[1] = 1 << 6; // Down
+        bfd[2] = 3;
+        bfd[3] = 24;
+        bfd[4..8].copy_from_slice(&0x1111u32.to_be_bytes());
+        let p_bfd = eth_ipv4_udp(5, 4000, [10, 0, 0, 1], [10, 0, 0, 2], 49152, 3784, &bfd);
+
+        // 5. VRRPv2 Priority 0
+        let vrrp = [0x21, 10, 0, 1, 0, 1, 0, 0, 192, 168, 1, 254];
+        let p_vrrp = eth_ip(6, 5000, 112, [192, 168, 1, 2], [224, 0, 0, 18], &vrrp);
+
+        // 6. EIGRP Hello
+        let eigrp = [2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100];
+        let p_eigrp = eth_ip(7, 6000, 88, [10, 0, 0, 1], [224, 0, 0, 10], &eigrp);
+
+        // 7. GRE
+        let gre = [0x20, 0x00, 0x08, 0x00, 0, 0, 0, 99];
+        let p_gre = eth_ip(8, 7000, 47, [10, 0, 0, 1], [10, 0, 0, 2], &gre);
+
+        // 8. IPsec ESP
+        let esp = [0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 1, 1, 2, 3, 4];
+        let p_esp = eth_ip(9, 8000, 50, [10, 0, 0, 1], [10, 0, 0, 2], &esp);
+
+        // 9. PIMv2 Hello
+        let pim = [0x20, 0, 0, 0, 0, 1, 0, 2, 0, 105];
+        let p_pim = eth_ip(10, 9000, 103, [10, 0, 0, 1], [224, 0, 0, 13], &pim);
+
+        // 10. LLDP
+        let mut lldp = Vec::new();
+        lldp.extend_from_slice(&[0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e]);
+        lldp.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        lldp.extend_from_slice(&0x88CCu16.to_be_bytes());
+        lldp.extend_from_slice(&((5u16 << 9) | 7).to_be_bytes());
+        lldp.extend_from_slice(b"sw-01-a");
+        lldp.extend_from_slice(&0u16.to_be_bytes());
+        let p_lldp = RawPacket {
+            id: PacketId(11),
+            timestamp_ns: 10000,
+            link_type: LinkType::Ethernet,
+            wire_len: lldp.len() as u32,
+            data: Arc::from(lldp),
+            process: None,
+            iface: Some("eth0".to_string()),
+        };
+
+        // 11. RSTP
+        let mut stp = vec![0x42, 0x42, 0x03, 0, 0, 2, 0x02, 0x3c];
+        stp.extend_from_slice(&[0x80, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        stp.extend_from_slice(&20000u32.to_be_bytes());
+        stp.extend_from_slice(&[0x80, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        stp.extend_from_slice(&[0x80, 0x01, 0, 0, 20, 0, 2, 0, 15, 0]);
+        let p_stp = eth_8023(
+            12,
+            11000,
+            [0x01, 0x80, 0xc2, 0x00, 0x00, 0x00],
+            [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+            &stp,
+        );
+
+        let flows = analyze_packets(&[
+            p_ospf, p_bgp1, p_bgp2, p_isis, p_bfd, p_vrrp, p_eigrp, p_gre, p_esp, p_pim, p_lldp,
+            p_stp,
+        ]);
+
+        let by_proto = |p: AppProto| {
+            flows
+                .iter()
+                .find(|f| f.app_proto == p)
+                .expect("flow missing")
+        };
+
+        assert!(by_proto(AppProto::Ospf).title.contains("OSPFv2 Hello"));
+        let f_bgp = by_proto(AppProto::Bgp);
+        assert_eq!(f_bgp.severity, Severity::Error);
+        assert_eq!(f_bgp.flag_text.as_deref(), Some("BGP NOTIF"));
+        let f_isis = by_proto(AppProto::Isis);
+        assert_eq!(f_isis.service_name, "core-r1");
+        assert_eq!(f_isis.severity, Severity::Warn);
+        let f_bfd = by_proto(AppProto::Bfd);
+        assert_eq!(f_bfd.severity, Severity::Error);
+        assert_eq!(f_bfd.flag_text.as_deref(), Some("BFD DOWN"));
+        let f_vrrp = by_proto(AppProto::Vrrp);
+        assert_eq!(f_vrrp.severity, Severity::Warn);
+        assert!(by_proto(AppProto::Eigrp).title.contains("EIGRP Hello"));
+        assert!(by_proto(AppProto::Gre).title.contains("GRE"));
+        assert!(by_proto(AppProto::Ipsec).title.contains("IPsec ESP"));
+        assert!(by_proto(AppProto::Pim).title.contains("PIMv2 Hello"));
+        let f_lldp = by_proto(AppProto::Lldp);
+        assert_eq!(f_lldp.service_name, "sw-01-a");
+        let f_stp = by_proto(AppProto::Stp);
+        assert!(f_stp.service_name.starts_with("RSTP "));
+        assert!(f_stp.title.contains("RSTP"));
+    }
 }

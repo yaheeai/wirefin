@@ -14,6 +14,7 @@ pub mod postgres;
 pub mod protobuf;
 pub mod reassembly;
 pub mod redis;
+pub mod routing;
 pub mod rtp;
 pub mod sip;
 pub mod transaction;
@@ -58,6 +59,10 @@ pub use reassembly::{
     reassemble_tcp_flow, reassemble_udp_flow,
 };
 pub use redis::{dissect_redis_streams, looks_like_redis, looks_like_redis_packet};
+pub use routing::{
+    BfdDissector, BgpDissector, RoutingLayerOutput, dissect_eigrp, dissect_gre, dissect_ipsec,
+    dissect_isis, dissect_lldp, dissect_ospf, dissect_pim, dissect_stp, dissect_vrrp,
+};
 pub use rtp::{
     RtpParsed, SdpMediaEndpoint, dissect_rtp_or_rtcp, is_valid_rtp_v2_header, resolve_rtp_codec,
 };
@@ -266,6 +271,8 @@ pub struct ParsedPacket {
     pub tcp_ack: Option<u32>,
     pub tcp_wscale: Option<u8>,
     pub tcp_mss: Option<u16>,
+    pub l2_service_name: Option<String>,
+    pub routing_alert: Option<String>,
     pub l7_meta: L7Meta,
 }
 
@@ -304,7 +311,17 @@ pub fn parse_packet(
                         }
                     }
                     TransportProto::Arp => AppProto::Arp,
+                    TransportProto::Isis => AppProto::Isis,
+                    TransportProto::L2(0x88CC) => AppProto::Lldp,
+                    TransportProto::L2(0x0042) => AppProto::Stp,
+                    TransportProto::L2(_) => AppProto::Unknown,
                     TransportProto::Other(2) => AppProto::Igmp,
+                    TransportProto::Other(47) => AppProto::Gre,
+                    TransportProto::Other(50 | 51) => AppProto::Ipsec,
+                    TransportProto::Other(88) => AppProto::Eigrp,
+                    TransportProto::Other(89) => AppProto::Ospf,
+                    TransportProto::Other(103) => AppProto::Pim,
+                    TransportProto::Other(112) => AppProto::Vrrp,
                     TransportProto::Other(_) => AppProto::Unknown,
                 });
             (out, proto)
@@ -336,20 +353,30 @@ pub fn parse_packet(
                     lower.l4_payload_range.len()
                 )
             }
-            (Some(TransportProto::Icmp | TransportProto::Other(2)), _, _, _) => lower
+            (
+                Some(
+                    TransportProto::Icmp
+                    | TransportProto::Other(2 | 47 | 50 | 51 | 88 | 89 | 103 | 112),
+                ),
+                _,
+                _,
+                _,
+            ) => lower
                 .layers_bottom_up
                 .iter()
                 .rev()
                 .find(|l| l.level == wirefin_core::LayerLevel::L4)
                 .map(|l| l.title.clone())
                 .unwrap_or_else(|| format!("{} ({}B)", app_proto.label(), raw.data.len())),
-            (Some(TransportProto::Arp), _, _, _) => lower
-                .layers_bottom_up
-                .iter()
-                .rev()
-                .find(|l| l.level == wirefin_core::LayerLevel::L3)
-                .map(|l| l.title.clone())
-                .unwrap_or_else(|| format!("ARP ({}B)", raw.data.len())),
+            (Some(TransportProto::Arp | TransportProto::Isis | TransportProto::L2(_)), _, _, _) => {
+                lower
+                    .layers_bottom_up
+                    .iter()
+                    .rev()
+                    .find(|l| l.level == wirefin_core::LayerLevel::L3)
+                    .map(|l| l.title.clone())
+                    .unwrap_or_else(|| format!("{} ({}B)", app_proto.label(), raw.data.len()))
+            }
             _ => format!("{} ({}B)", app_proto.label(), raw.data.len()),
         };
         (s, None, None, L7Meta::default())
@@ -401,9 +428,16 @@ pub fn parse_packet(
     // Flip outer-to-inner dissection into strictly top-down `L7 -> L4 -> L3 -> L2 -> L1`.
     lower.layers_bottom_up.reverse();
 
+    let routing_alert = l7_meta.routing_alert.clone().or(lower.routing_alert);
+
+    let is_fatal_routing = routing_alert
+        .as_deref()
+        .is_some_and(|a| a.starts_with("BGP NOTIFICATION") || a.starts_with("BFD Down"));
+
     let direction = if lower.tcp_flags.is_some_and(|f| f.rst())
         || l7_meta.tls_alert_fatal.is_some()
         || l7_meta.sip_status.is_some_and(|s| s >= 500 || s == 408)
+        || is_fatal_routing
     {
         Direction::Error
     } else {
@@ -436,6 +470,8 @@ pub fn parse_packet(
         tcp_ack: lower.tcp_ack,
         tcp_wscale: lower.tcp_wscale,
         tcp_mss: lower.tcp_mss,
+        l2_service_name: lower.l2_service_name,
+        routing_alert,
         l7_meta,
     })
 }
@@ -464,6 +500,9 @@ fn build_protocols_in_frame(
                 if layer.fields.iter().any(|f| f.name.starts_with("VLAN ID")) {
                     parts.push("vlan");
                 }
+                if t.starts_with("IEEE 802.2 LLC") {
+                    parts.push("llc");
+                }
             }
             wirefin_core::LayerLevel::L3 => {
                 if t.starts_with("IPv4") {
@@ -472,6 +511,12 @@ fn build_protocols_in_frame(
                     parts.push("ipv6");
                 } else if t.starts_with("ARP") {
                     parts.push("arp");
+                } else if t.starts_with("IS-IS") {
+                    parts.push("isis");
+                } else if t.starts_with("LLDP") {
+                    parts.push("lldp");
+                } else if t.starts_with("STP") || t.starts_with("RSTP") || t.starts_with("MSTP") {
+                    parts.push("stp");
                 }
             }
             wirefin_core::LayerLevel::L4 => {
@@ -483,6 +528,20 @@ fn build_protocols_in_frame(
                     parts.push("icmpv6");
                 } else if t.starts_with("ICMP") {
                     parts.push("icmp");
+                } else if t.starts_with("OSPF") {
+                    parts.push("ospf");
+                } else if t.starts_with("VRRP") {
+                    parts.push("vrrp");
+                } else if t.starts_with("EIGRP") {
+                    parts.push("eigrp");
+                } else if t.starts_with("GRE") {
+                    parts.push("gre");
+                } else if t.starts_with("IPsec ESP") {
+                    parts.push("esp");
+                } else if t.starts_with("IPsec AH") {
+                    parts.push("ah");
+                } else if t.starts_with("PIM") {
+                    parts.push("pim");
                 }
             }
             wirefin_core::LayerLevel::L7 => {
@@ -504,6 +563,10 @@ fn build_protocols_in_frame(
                     parts.push("rtcp");
                 } else if t.starts_with("TCP/RTP") || t.starts_with("RTP") {
                     parts.push("rtp");
+                } else if t.starts_with("BGP") {
+                    parts.push("bgp");
+                } else if t.starts_with("BFD") {
+                    parts.push("bfd");
                 } else if t.starts_with("MySQL") {
                     parts.push("mysql");
                 } else if t.starts_with("PostgreSQL") {

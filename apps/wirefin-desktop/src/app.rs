@@ -76,7 +76,7 @@ use crate::flow_dissect::{
     FlowDeepAnalysis, PacketPayloadInspect, PacketTxRole, analyze_flow_deep, extract_sip_call_ids,
     find_correlated_dns_flow, find_correlated_rtp_flows, find_correlated_sip_flows,
     find_correlated_sip_for_rtp, find_flows_using_dns, is_pure_tcp_ack, packet_endpoints,
-    summarize_flow_meta,
+    packet_route_labels, summarize_flow_meta,
 };
 use crate::i18n::{self, LanguagePreference, UiLang};
 use crate::layout_tree::{
@@ -10212,7 +10212,7 @@ impl WirefinApp {
                         tx_role,
                         Some(PacketTxRole::RequestCont { .. } | PacketTxRole::ResponseCont { .. })
                     );
-                    let (pkt_src, pkt_dst, _) = packet_endpoints(flow, pkt);
+                    let (pkt_src, pkt_dst, _) = packet_route_labels(flow, pkt);
                     let route_tip = format!("{pkt_src} → {pkt_dst}");
                     let display_summary = match tx_role {
                         Some(PacketTxRole::RequestCont { tx_index })
@@ -11350,9 +11350,10 @@ impl WirefinApp {
         }
 
         // Wireshark 风格帧概览卡片：汇总方向、真实源→目标流向、协议、时间偏移、线长/捕获长度与关联进程
-        let pkt_route = self.current_flow().map(|f| packet_endpoints(f, pkt));
+        let pkt_route = self.current_flow().map(|f| packet_route_labels(f, pkt));
         let from_client = pkt_route
-            .map(|(_, _, fc)| fc)
+            .as_ref()
+            .map(|(_, _, fc)| *fc)
             .unwrap_or(pkt.direction != Direction::Inbound);
         let dir_label = format!(
             "{} {}",
@@ -11484,7 +11485,7 @@ impl WirefinApp {
                                             .truncate()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(pal.fg)
-                                            .child(SharedString::from(src_ep.to_string())),
+                                            .child(SharedString::from(src_ep)),
                                     )
                                     .child(
                                         div()
@@ -11504,7 +11505,7 @@ impl WirefinApp {
                                         div()
                                             .truncate()
                                             .text_color(pal.fg)
-                                            .child(SharedString::from(dst_ep.to_string())),
+                                            .child(SharedString::from(dst_ep)),
                                     ),
                             ),
                     )
@@ -22131,6 +22132,20 @@ fn is_core_layer_field(level: LayerLevel, name: &str) -> bool {
                 | "Total Length"
                 | "Payload Length"
                 | "Flags"
+                | "PDU Type"
+                | "Source ID"
+                | "Holding Timer"
+                | "LSP ID"
+                | "Remaining Lifetime"
+                | "Dynamic Hostname"
+                | "Area Addresses"
+                | "System Name"
+                | "Chassis ID"
+                | "Port ID"
+                | "Root Bridge ID"
+                | "Root Path Cost"
+                | "BPDU Type"
+                | "Protocol Version"
         ),
         LayerLevel::L4 => matches!(
             name,
@@ -22144,6 +22159,19 @@ fn is_core_layer_field(level: LayerLevel, name: &str) -> bool {
                 | "Payload Length"
                 | "Type"
                 | "Code"
+                | "Version"
+                | "Message Type"
+                | "Router ID"
+                | "Area ID"
+                | "Designated Router (DR)"
+                | "Number of LSAs"
+                | "Virtual Router ID (VRID)"
+                | "Priority"
+                | "Virtual IPs"
+                | "Opcode"
+                | "Autonomous System (AS)"
+                | "Protocol Type"
+                | "SPI"
         ),
         LayerLevel::L7 => matches!(
             name,
@@ -22158,6 +22186,22 @@ fn is_core_layer_field(level: LayerLevel, name: &str) -> bool {
                 | "Alert Description"
                 | "JA3 Fingerprint"
                 | "Certificate Subject"
+                | "Message Type"
+                | "My AS"
+                | "Hold Time"
+                | "BGP Identifier"
+                | "AS_PATH"
+                | "NEXT_HOP"
+                | "NLRI Prefixes"
+                | "Withdrawn Routes"
+                | "Error Code"
+                | "Error Subcode"
+                | "State"
+                | "Diagnostic"
+                | "My Discriminator"
+                | "Your Discriminator"
+                | "Desired Min TX"
+                | "Required Min RX"
                 | "Method"
                 | "Status"
                 | "Status Code"
@@ -22349,6 +22393,22 @@ fn classify_field_anomaly(
     }
     if name_l == "rtp stream stats" && val_l.contains("lost") && !val_l.contains("0 lost") {
         return Some((false, crate::i18n::tr("RTP 丢包")));
+    }
+    if layer_l.starts_with("bgp") && name_l == "error code" {
+        return Some((true, crate::i18n::tr("BGP 中断")));
+    }
+    if layer_l.starts_with("bfd") && name_l == "state" && val_l.contains("(down)") {
+        return Some((true, crate::i18n::tr("BFD Down")));
+    }
+    if layer_l.starts_with("is-is")
+        && ((name_l == "flags" && val_l.contains("overload"))
+            || (name_l == "remaining lifetime" && val_l.contains("purge"))
+            || (name_l == "p2p three-way adjacency" && val_l.contains("down")))
+    {
+        return Some((false, crate::i18n::tr("IS-IS 告警")));
+    }
+    if layer_l.starts_with("vrrp") && name_l == "priority" && val_l.contains("step-down") {
+        return Some((false, crate::i18n::tr("VRRP 切换")));
     }
     if name_l.contains("window") && (val_l.trim() == "0" || val_l.contains("zero window")) {
         return Some((false, crate::i18n::tr("零窗口")));

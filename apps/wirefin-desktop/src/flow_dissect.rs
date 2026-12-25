@@ -842,6 +842,40 @@ pub fn packet_endpoints(flow: &FlowChain, pkt: &DecodedPacket) -> (Endpoint, End
     }
 }
 
+/// Formats human-readable `(src_label, dst_label, from_client)` for Frame Overview and tooltips:
+/// - L2-only protocols (`IS-IS`, `LLDP`, `STP`): displays Ethernet `Source MAC` -> `Destination MAC`.
+/// - Portless L3/IP protocols (`OSPF`, `VRRP`, `EIGRP`, `GRE`, `IPsec`, `PIM`, `ICMP`, `IGMP`, `ARP`):
+///   displays bare IP addresses without a meaningless `:0` port suffix.
+/// - TCP/UDP protocols: displays full `ip:port`.
+pub fn packet_route_labels(flow: &FlowChain, pkt: &DecodedPacket) -> (String, String, bool) {
+    let (src_ep, dst_ep, from_client) = packet_endpoints(flow, pkt);
+    match flow.key.proto {
+        wirefin_core::TransportProto::Isis | wirefin_core::TransportProto::L2(_) => {
+            let l2_field = |name: &str| {
+                pkt.layers.iter().find_map(|l| {
+                    (l.level == LayerLevel::L2).then(|| {
+                        l.fields
+                            .iter()
+                            .find(|f| f.name == name)
+                            .map(|f| f.value.clone())
+                    })?
+                })
+            };
+            let smac = l2_field("Source MAC").unwrap_or_else(|| flow.service_name.clone());
+            let dmac = l2_field("Destination MAC").unwrap_or_else(|| flow.app_proto.label().into());
+            (smac, dmac, from_client)
+        }
+        wirefin_core::TransportProto::Tcp | wirefin_core::TransportProto::Udp => {
+            (src_ep.to_string(), dst_ep.to_string(), from_client)
+        }
+        wirefin_core::TransportProto::Icmp
+        | wirefin_core::TransportProto::Arp
+        | wirefin_core::TransportProto::Other(_) => {
+            (src_ep.ip.to_string(), dst_ep.ip.to_string(), from_client)
+        }
+    }
+}
+
 /// Computes lightweight HTTP/SIP request count & highest-severity status code for the left Flows list.
 pub fn summarize_flow_meta(flow: &FlowChain) -> FlowListMeta {
     let mut http_req_count = 0usize;

@@ -48,6 +48,7 @@ pub struct L7Meta {
     pub sip_via_branch: Option<String>,
     pub sip_has_sdp: bool,
     pub sip_sdp_media: Vec<crate::rtp::SdpMediaEndpoint>,
+    pub routing_alert: Option<String>,
 }
 
 /// Output produced by an L7 dissector.
@@ -68,16 +69,18 @@ pub trait ProtocolDissector {
     fn dissect(&self, ctx: &DissectContext<'_>) -> Option<L7Output>;
 }
 
-/// Runs built-in L7 dissectors in deterministic order (`DNS -> TLS -> HTTP/1.1 -> SIP -> Enterprise TCP L7`).
+/// Runs built-in L7 dissectors in deterministic order (`DNS -> TLS -> HTTP/1.1 -> SIP -> BGP -> BFD -> Enterprise TCP L7`).
 pub fn dissect_builtin_l7(ctx: &DissectContext<'_>) -> Option<L7Output> {
     if ctx.payload_range.is_empty() {
         return None;
     }
-    let dissectors: [&dyn ProtocolDissector; 5] = [
+    let dissectors: [&dyn ProtocolDissector; 7] = [
         &DnsDissector,
         &TlsDissector,
         &Http1Dissector,
         &crate::sip::SipDissector,
+        &crate::routing::BgpDissector,
+        &crate::routing::BfdDissector,
         &EnterpriseTcpL7Dissector,
     ];
     for dissector in dissectors {

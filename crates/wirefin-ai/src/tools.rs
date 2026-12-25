@@ -271,7 +271,7 @@ pub fn build_forensic_tool_system_prompt(
              - get_flow_timeline {\"flow_id\":1,\"max_packets\":40}: 获取指定流的时间线阶段、报文间隔与异常断点。\n\
              - search_payloads {\"query\":\"keyword\",\"flow_id\":null,\"limit\":20}: 在解码载荷、Header、URL、SQL、Call-ID/SSRC 与文本内容中搜索关键词。\n\
              - get_expert_findings {\"severity\":\"all|error|warn\",\"limit\":25}: 获取专家诊断发现（高延迟、RST、重传、校验和异常、分片、证书过期、RTP 丢包、错误响应等）。\n\
-             - get_packet_layers {\"packet_id\":1}: 查看指定帧号/包 ID 的协议分层解析详情（含 L1–L4 字段、TCP Options/iRTT/Bytes in Flight、DNS RR、TLS JA3/证书摘要、RTP/RTCP/GB28181 PS）。\n\
+             - get_packet_layers {\"packet_id\":1}: 查看指定帧号/包 ID 的协议分层解析详情（含 L1–L4 字段、OSPF/BGP/IS-IS/BFD/VRRP/EIGRP/GRE/IPsec/PIM/LLDP/STP 路由与控制面字段、TCP Options/iRTT/Bytes in Flight、DNS RR、TLS JA3/证书摘要、RTP/RTCP/GB28181 PS）。\n\
              - get_dns_correlations {\"flow_id\":1}: 查看指定流的 DNS 解析关联、SIP Call-ID 跨流关联及 SDP ↔ RTP/RTCP/GB28181 媒体流关联。\n\
              - follow_stream {\"flow_id\":1,\"format\":\"text|json|hex\",\"max_chars\":4096}: 读取指定流的重组应用层双向文本流（已脱敏）。\n\
              - compare_flows {\"flow_a\":1,\"flow_b\":2}: 对比两条流的耗时、阶段、状态与关键差异。\n\n\

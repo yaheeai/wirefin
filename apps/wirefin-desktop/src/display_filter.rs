@@ -67,6 +67,17 @@ pub enum ProtoFilter {
     Icmp,
     Icmpv6,
     Igmp,
+    Ospf,
+    Bgp,
+    Isis,
+    Bfd,
+    Vrrp,
+    Eigrp,
+    Gre,
+    Ipsec,
+    Pim,
+    Lldp,
+    Stp,
     WebSocket,
     Grpc,
     Redis,
@@ -180,6 +191,44 @@ impl FilterExpr {
                 ProtoFilter::Igmp => {
                     matches!(flow.app_proto, AppProto::Igmp)
                         || flow.key.proto == TransportProto::Other(2)
+                }
+                ProtoFilter::Ospf => {
+                    matches!(flow.app_proto, AppProto::Ospf)
+                        || flow.key.proto == TransportProto::Other(89)
+                }
+                ProtoFilter::Bgp => matches!(flow.app_proto, AppProto::Bgp),
+                ProtoFilter::Isis => {
+                    matches!(flow.app_proto, AppProto::Isis)
+                        || flow.key.proto == TransportProto::Isis
+                }
+                ProtoFilter::Bfd => matches!(flow.app_proto, AppProto::Bfd),
+                ProtoFilter::Vrrp => {
+                    matches!(flow.app_proto, AppProto::Vrrp)
+                        || flow.key.proto == TransportProto::Other(112)
+                }
+                ProtoFilter::Eigrp => {
+                    matches!(flow.app_proto, AppProto::Eigrp)
+                        || flow.key.proto == TransportProto::Other(88)
+                }
+                ProtoFilter::Gre => {
+                    matches!(flow.app_proto, AppProto::Gre)
+                        || flow.key.proto == TransportProto::Other(47)
+                }
+                ProtoFilter::Ipsec => {
+                    matches!(flow.app_proto, AppProto::Ipsec)
+                        || matches!(flow.key.proto, TransportProto::Other(50 | 51))
+                }
+                ProtoFilter::Pim => {
+                    matches!(flow.app_proto, AppProto::Pim)
+                        || flow.key.proto == TransportProto::Other(103)
+                }
+                ProtoFilter::Lldp => {
+                    matches!(flow.app_proto, AppProto::Lldp)
+                        || flow.key.proto == TransportProto::L2(0x88CC)
+                }
+                ProtoFilter::Stp => {
+                    matches!(flow.app_proto, AppProto::Stp)
+                        || flow.key.proto == TransportProto::L2(0x0042)
                 }
                 ProtoFilter::WebSocket => matches!(flow.app_proto, AppProto::WebSocket),
                 ProtoFilter::Grpc => matches!(flow.app_proto, AppProto::Grpc),
@@ -593,6 +642,21 @@ fn looks_like_filter(input: &str) -> bool {
             | "icmp"
             | "icmpv6"
             | "igmp"
+            | "ospf"
+            | "bgp"
+            | "isis"
+            | "is-is"
+            | "bfd"
+            | "vrrp"
+            | "eigrp"
+            | "gre"
+            | "ipsec"
+            | "esp"
+            | "ah"
+            | "pim"
+            | "lldp"
+            | "stp"
+            | "rstp"
             | "ws"
             | "websocket"
             | "grpc"
@@ -948,6 +1012,17 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
         "icmp" => return Ok(FilterExpr::Proto(ProtoFilter::Icmp)),
         "icmpv6" => return Ok(FilterExpr::Proto(ProtoFilter::Icmpv6)),
         "igmp" => return Ok(FilterExpr::Proto(ProtoFilter::Igmp)),
+        "ospf" => return Ok(FilterExpr::Proto(ProtoFilter::Ospf)),
+        "bgp" => return Ok(FilterExpr::Proto(ProtoFilter::Bgp)),
+        "isis" | "is-is" => return Ok(FilterExpr::Proto(ProtoFilter::Isis)),
+        "bfd" => return Ok(FilterExpr::Proto(ProtoFilter::Bfd)),
+        "vrrp" => return Ok(FilterExpr::Proto(ProtoFilter::Vrrp)),
+        "eigrp" => return Ok(FilterExpr::Proto(ProtoFilter::Eigrp)),
+        "gre" => return Ok(FilterExpr::Proto(ProtoFilter::Gre)),
+        "ipsec" | "esp" | "ah" => return Ok(FilterExpr::Proto(ProtoFilter::Ipsec)),
+        "pim" => return Ok(FilterExpr::Proto(ProtoFilter::Pim)),
+        "lldp" => return Ok(FilterExpr::Proto(ProtoFilter::Lldp)),
+        "stp" | "rstp" => return Ok(FilterExpr::Proto(ProtoFilter::Stp)),
         "ip.frag" | "ip.flags.mf" => return Ok(FilterExpr::IpFragmented(true)),
         "ws" | "websocket" => return Ok(FilterExpr::Proto(ProtoFilter::WebSocket)),
         "grpc" => return Ok(FilterExpr::Proto(ProtoFilter::Grpc)),
@@ -1481,6 +1556,72 @@ const FIELD_SPECS: &[FieldSpec] = &[
         starter: false,
     },
     FieldSpec {
+        name: "ospf",
+        desc: "仅 OSPF 路由协议流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "bgp",
+        desc: "仅 BGP 边界网关路由流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "isis",
+        desc: "仅 IS-IS (802.3 LLC) 路由流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "bfd",
+        desc: "仅 BFD 双向转发检测流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "vrrp",
+        desc: "仅 VRRP 网关冗余协议流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "eigrp",
+        desc: "仅 EIGRP 路由协议流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "gre",
+        desc: "仅 GRE 隧道封装流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "ipsec",
+        desc: "仅 IPsec ESP / AH 加密隧道",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "pim",
+        desc: "仅 PIM 组播路由流量",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "lldp",
+        desc: "仅 LLDP 链路层邻居发现",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
+        name: "stp",
+        desc: "仅 STP / RSTP 生成树协议",
+        kind: FieldKind::BareProto,
+        starter: false,
+    },
+    FieldSpec {
         name: "tcp",
         desc: "仅 TCP 流量",
         kind: FieldKind::BareProto,
@@ -1670,7 +1811,19 @@ pub struct FilterChip {
 fn is_l3_control_proto(p: ProtoFilter) -> bool {
     matches!(
         p,
-        ProtoFilter::Arp | ProtoFilter::Icmp | ProtoFilter::Icmpv6 | ProtoFilter::Igmp
+        ProtoFilter::Arp
+            | ProtoFilter::Icmp
+            | ProtoFilter::Icmpv6
+            | ProtoFilter::Igmp
+            | ProtoFilter::Ospf
+            | ProtoFilter::Isis
+            | ProtoFilter::Vrrp
+            | ProtoFilter::Eigrp
+            | ProtoFilter::Gre
+            | ProtoFilter::Ipsec
+            | ProtoFilter::Pim
+            | ProtoFilter::Lldp
+            | ProtoFilter::Stp
     )
 }
 
@@ -1690,6 +1843,8 @@ fn is_distinct_l7_app(p: ProtoFilter) -> bool {
             | ProtoFilter::Dns
             | ProtoFilter::Sip
             | ProtoFilter::Rtp
+            | ProtoFilter::Bgp
+            | ProtoFilter::Bfd
             | ProtoFilter::WebSocket
             | ProtoFilter::Grpc
             | ProtoFilter::Redis
@@ -1708,6 +1863,7 @@ fn is_tcp_capable_l7(p: ProtoFilter) -> bool {
             | ProtoFilter::Tls
             | ProtoFilter::Sip
             | ProtoFilter::Rtp
+            | ProtoFilter::Bgp
             | ProtoFilter::WebSocket
             | ProtoFilter::Grpc
             | ProtoFilter::Redis
@@ -1726,6 +1882,7 @@ fn is_udp_capable_l7(p: ProtoFilter) -> bool {
             | ProtoFilter::Sdp
             | ProtoFilter::Rtp
             | ProtoFilter::Rtcp
+            | ProtoFilter::Bfd
     )
 }
 
@@ -1744,7 +1901,14 @@ pub fn is_mutually_exclusive_proto_pair(a: &str, b: &str) -> bool {
     }
     if pa == ProtoFilter::Ipv6 || pb == ProtoFilter::Ipv6 {
         let other = if pa == ProtoFilter::Ipv6 { pb } else { pa };
-        return matches!(other, ProtoFilter::Arp | ProtoFilter::Igmp);
+        return matches!(
+            other,
+            ProtoFilter::Arp
+                | ProtoFilter::Igmp
+                | ProtoFilter::Isis
+                | ProtoFilter::Lldp
+                | ProtoFilter::Stp
+        );
     }
     if (is_l3_control_proto(pa) || is_transport_proto(pa))
         && (is_l3_control_proto(pb) || is_transport_proto(pb))

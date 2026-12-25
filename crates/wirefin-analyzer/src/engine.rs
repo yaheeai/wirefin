@@ -209,24 +209,31 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 detected_service = Some(host.clone());
             }
         }
-        if pkt.app_proto == AppProto::WebSocket {
-            detected_app = Some(AppProto::WebSocket);
-        } else if pkt.app_proto == AppProto::Grpc {
-            detected_app = Some(AppProto::Grpc);
-        } else if matches!(
+        if matches!(
             pkt.app_proto,
             AppProto::Redis
                 | AppProto::MySql
                 | AppProto::Postgres
                 | AppProto::Kafka
                 | AppProto::Oracle
+                | AppProto::Bgp
+                | AppProto::Bfd
         ) && detected_app.is_none()
         {
             detected_app = Some(pkt.app_proto);
+        } else if pkt.app_proto == AppProto::WebSocket {
+            detected_app = Some(AppProto::WebSocket);
+        } else if pkt.app_proto == AppProto::Grpc {
+            detected_app = Some(AppProto::Grpc);
         } else if pkt.app_proto == AppProto::Http1 && detected_app.is_none() {
             detected_app = Some(AppProto::Http1);
         } else if pkt.app_proto == AppProto::Tls && detected_app.is_none() {
             detected_app = Some(AppProto::Tls);
+        }
+        if let Some(ref svc) = pkt.l2_service_name
+            && detected_service.is_none()
+        {
+            detected_service = Some(svc.clone());
         }
         if title_hint.is_none() {
             if let (Some(method), Some(path)) = (&pkt.l7_meta.http_method, &pkt.l7_meta.http_path) {
@@ -248,6 +255,17 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                     | AppProto::Kafka
                     | AppProto::Oracle
                     | AppProto::Grpc
+                    | AppProto::Ospf
+                    | AppProto::Bgp
+                    | AppProto::Isis
+                    | AppProto::Bfd
+                    | AppProto::Vrrp
+                    | AppProto::Eigrp
+                    | AppProto::Gre
+                    | AppProto::Ipsec
+                    | AppProto::Pim
+                    | AppProto::Lldp
+                    | AppProto::Stp
             ) {
                 title_hint = Some(pkt.decoded.summary.clone());
             }
@@ -336,6 +354,23 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
         {
             direction = Direction::Error;
             has_error = true;
+        }
+        if let Some(ref alert) = pkt.routing_alert {
+            if alert.starts_with("BGP NOTIFICATION") {
+                direction = Direction::Error;
+                has_error = true;
+                if break_flag.is_none() {
+                    break_flag = Some("BGP NOTIF".to_string());
+                }
+            } else if alert.starts_with("BFD Down") {
+                direction = Direction::Error;
+                has_error = true;
+                if break_flag.is_none() {
+                    break_flag = Some("BFD DOWN".to_string());
+                }
+            } else {
+                has_warn = true;
+            }
         }
         pkt.decoded.direction = direction;
 
@@ -915,7 +950,17 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
             }
         }
         TransportProto::Arp => AppProto::Arp,
+        TransportProto::Isis => AppProto::Isis,
+        TransportProto::L2(0x88CC) => AppProto::Lldp,
+        TransportProto::L2(0x0042) => AppProto::Stp,
+        TransportProto::L2(_) => AppProto::Unknown,
         TransportProto::Other(2) => AppProto::Igmp,
+        TransportProto::Other(47) => AppProto::Gre,
+        TransportProto::Other(50 | 51) => AppProto::Ipsec,
+        TransportProto::Other(88) => AppProto::Eigrp,
+        TransportProto::Other(89) => AppProto::Ospf,
+        TransportProto::Other(103) => AppProto::Pim,
+        TransportProto::Other(112) => AppProto::Vrrp,
         TransportProto::Other(_) => AppProto::Unknown,
     });
     let service_name = detected_service.unwrap_or_else(|| builder.key.server.ip.to_string());
