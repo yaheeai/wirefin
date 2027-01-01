@@ -70,6 +70,12 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
   - Supports **OpenAI**, **Anthropic**, **Gemini**, and **OpenAI Responses** APIs alongside locally installed CLI agents, with auto-collapsing thought/tool traces, flow dragging / `#flow_id` references, and autonomous local read-only tool calls.
   - Built-in `SecretRedactor` strips tokens, PEM private keys, cloud API keys, DB/Redis credentials, and validated PII across both AI prompts and MCP tool/hex responses, backed by local `0600`-permission auto-rotated NDJSON audit logs (`audit.jsonl` & `wirefin.log.jsonl`).
 
+## Live capture and optional local history
+
+On macOS the route recommendation is read-only. Select a tunnel, a physical interface or both. A packet may appear on both sides of the tunnel. The live preview retains up to 8192 recent frames and 2048 per flow. Preview skips are counted separately from kernel and queue drops.
+
+Disk history is **off by default**. With capture stopped, enable it in Settings to retain local and SSH frames in an **unencrypted** rolling file (100 MB by default, 1–2048 MB). Use the status bar to browse, filter or export retained frames. Shrinking the limit evicts the oldest frames. Disabling stops writes and keeps the file. Clear history before disabling to remove its contents.
+
 ## Supported Protocols & Decryption
 
 | Layer / Protocol | Deep Dissection & Analysis Features |

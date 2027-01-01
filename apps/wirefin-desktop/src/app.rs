@@ -1,3 +1,4 @@
+mod history_ui;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
@@ -901,6 +902,11 @@ impl AnalysisScope {
 }
 
 struct CaptureRollbackSnapshot {
+    loaded_raw_packets: Vec<RawPacket>,
+    primary_capture_node_hint: Option<String>,
+    node_clock_offsets: HashMap<String, i64>,
+    live_node_workers: Vec<LiveNodeWorker>,
+    live: crate::live::Live,
     flows: Vec<FlowChain>,
     source_label: String,
     active_capture_label: Option<String>,
@@ -1354,9 +1360,36 @@ struct LiveNodeWorker {
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+// Probe sequence numbers are independent of the incremental packet analyzer.
+#[derive(Default)]
+struct ProbeChanges {
+    updated: HashMap<FlowId, FlowChain>,
+    expired: std::collections::HashSet<FlowId>,
+}
+impl ProbeChanges {
+    fn update(&mut self, flow: FlowChain) {
+        self.expired.remove(&flow.id);
+        self.updated.insert(flow.id, flow);
+    }
+    fn remove(&mut self, id: FlowId) {
+        self.updated.remove(&id);
+        self.expired.insert(id);
+    }
+    fn finish(self) -> Option<wirefin_analyzer::engine::FlowChanges> {
+        if self.updated.is_empty() && self.expired.is_empty() {
+            return None;
+        }
+        Some(wirefin_analyzer::engine::FlowChanges {
+            updated: self.updated.into_values().collect(),
+            expired: self.expired,
+        })
+    }
+}
+const PROBE_FLOW_BASE: u64 = 1 << 63;
 #[derive(Clone)]
 enum LastCaptureResume {
     Local {
+        secondary: Option<String>,
         iface: String,
         bpf: String,
     },
@@ -1523,6 +1556,10 @@ fn suggest_bpf_completions(input: &str, lang: UiLang) -> Vec<BpfSuggestion> {
 }
 
 pub(crate) struct WirefinApp {
+    window_active: bool,
+    last_capture_input: Instant,
+    last_pointer: Option<Point<Pixels>>,
+    history: history_ui::HistoryUi,
     focus_handle: FocusHandle,
     pub(crate) search_input: Entity<InputState>,
     source_label: String,
@@ -1588,24 +1625,19 @@ pub(crate) struct WirefinApp {
     update_feed_input: Entity<InputState>,
     capture_perm: PermissionState,
     capture_ifaces: Vec<InterfaceInfo>,
+    routes: crate::routes::Routes,
+    secondary_iface: Option<String>,
     selected_iface: String,
     selected_local_ifaces: BTreeSet<String>,
     capture_running: bool,
     capture_generation: u64,
     capture_rollback: Option<CaptureRollbackSnapshot>,
     capture_stop: Arc<AtomicBool>,
-    capture_packets: Arc<Mutex<Vec<RawPacket>>>,
-    capture_bytes_counter: Arc<AtomicU64>,
-    capture_rate_samples: VecDeque<(Instant, u64)>,
-    capture_bytes_per_sec: f64,
-    capture_total_bytes: u64,
+    live: crate::live::Live,
     capture_keylogs: Arc<Mutex<Vec<String>>>,
     capture_ebpf_status: Arc<Mutex<Option<String>>>,
     capture_error: Arc<Mutex<Option<String>>>,
     capture_disconnect_notice: Option<String>,
-    bg_analyze_in_flight: Arc<AtomicBool>,
-    bg_analyze_result: Arc<Mutex<Option<(u64, usize, Vec<FlowChain>)>>>,
-    bg_analyze_last_start: Instant,
     capture_thread: Option<std::thread::JoinHandle<()>>,
     live_node_workers: Vec<LiveNodeWorker>,
     last_capture_resume: Option<LastCaptureResume>,
@@ -1622,8 +1654,7 @@ pub(crate) struct WirefinApp {
     ssh_slot_probe_gens: HashMap<u64, u64>,
     ssh_last_auto_probe_at: Option<Instant>,
     ssh_save_notice: Option<String>,
-    last_capture_flush: Instant,
-    last_captured_len: usize,
+    multi_feed: Option<Arc<Mutex<crate::live::Feed>>>,
     app_settings: AppSettings,
     ai_settings_subtab: &'static str,
     iface_picker_open: bool,
@@ -1679,6 +1710,7 @@ pub(crate) struct WirefinApp {
     expert_info_scope: AnalysisScope,
     stats_scope: AnalysisScope,
     tcp_trend_open: bool,
+    capture_filter_once: Option<String>,
     bpf_filter_input: Entity<InputState>,
     bpf_filter: String,
     active_capture_label: Option<String>,
@@ -1722,9 +1754,8 @@ pub(crate) struct WirefinApp {
     capture_probe_senders: Arc<Mutex<HashMap<String, ProbeCommandSender>>>,
     probe_flow_id_map: HashMap<(String, u64), FlowId>,
     probe_reverse_map: HashMap<FlowId, (String, u64)>,
-    probe_flow_chains: HashMap<FlowId, FlowChain>,
     probe_hydrated_flows: BTreeSet<FlowId>,
-    probe_pending_fetches: HashMap<u64, FlowId>,
+    probe_pending_fetches: HashMap<(String, u64), FlowId>,
     probe_stats: HashMap<String, ProbeStats>,
     next_probe_local_flow_id: u64,
     ssh_probing: bool,
@@ -1842,6 +1873,14 @@ impl WirefinApp {
             &format!("Wirefin Desktop v{APP_VERSION} started"),
             &[("version", APP_VERSION)],
         );
+        cx.observe_window_activation(window, |this, window, _| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                this.last_capture_input = Instant::now();
+            }
+            this.update_live_activity();
+        })
+        .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             if this.app_settings.theme == ThemePreference::System {
                 let mode = this.app_settings.theme.resolve(window.appearance());
@@ -2027,6 +2066,22 @@ impl WirefinApp {
             }
         }
         let initial_lang = initial_settings.language.resolve();
+        cx.on_app_quit(|app, _| {
+            app.capture_stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = app.capture_thread.take() {
+                let _ = thread.join();
+            }
+            for worker in &mut app.live_node_workers {
+                for reader in worker.threads.drain(..) {
+                    let _ = reader.join();
+                }
+            }
+            app.multi_feed.take();
+            app.live = Default::default();
+            app.capture_rollback = None;
+            async {}
+        })
+        .detach();
         let initial_feed_url = initial_settings.update_feed_url.clone();
         let update_feed_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx)
@@ -2107,7 +2162,8 @@ impl WirefinApp {
         let source_label = crate::i18n::tr("就绪").to_string();
         let capture_perm = check_capture_permission();
         let capture_ifaces = load_capture_interfaces();
-        let selected_iface = pick_default_interface(&capture_ifaces);
+        let routes = crate::routes::Routes::probe();
+        let selected_iface = routes.recommend(&capture_ifaces);
         let selection = SelectionState::new();
         #[cfg(not(target_os = "macos"))]
         let app_menu_bar = AppMenuBar::new(cx);
@@ -2358,6 +2414,9 @@ impl WirefinApp {
         }
 
         Self {
+            window_active: window.is_window_active(),
+            last_capture_input: Instant::now(),
+            last_pointer: None,
             focus_handle: cx.focus_handle(),
             search_input,
             source_label,
@@ -2420,25 +2479,26 @@ impl WirefinApp {
             update_feed_input,
             capture_perm,
             capture_ifaces,
+            routes,
+            secondary_iface: None,
             selected_iface,
             selected_local_ifaces,
             capture_running: false,
             capture_generation: 0,
             capture_rollback: None,
             capture_stop: Arc::new(AtomicBool::new(false)),
-            capture_packets: Arc::new(Mutex::new(Vec::new())),
-            capture_bytes_counter: Arc::new(AtomicU64::new(0)),
-            capture_rate_samples: VecDeque::new(),
-            capture_bytes_per_sec: 0.0,
-            capture_total_bytes: 0,
+            live: Default::default(),
             capture_keylogs: Arc::new(Mutex::new(Vec::new())),
             capture_ebpf_status: Arc::new(Mutex::new(None)),
             capture_error: Arc::new(Mutex::new(None)),
             capture_disconnect_notice: None,
-            bg_analyze_in_flight: Arc::new(AtomicBool::new(false)),
-            bg_analyze_result: Arc::new(Mutex::new(None)),
-            bg_analyze_last_start: Instant::now() - Duration::from_secs(10),
             capture_thread: None,
+            history: history_ui::HistoryUi::new(
+                initial_settings.history_mb,
+                initial_settings.history_enabled,
+                window,
+                cx,
+            ),
             live_node_workers: Vec::new(),
             last_capture_resume: None,
             capture_nodes_popover_open: false,
@@ -2454,8 +2514,7 @@ impl WirefinApp {
             ssh_slot_probe_gens: HashMap::new(),
             ssh_last_auto_probe_at: None,
             ssh_save_notice: None,
-            last_capture_flush: Instant::now(),
-            last_captured_len: 0,
+            multi_feed: None,
             app_settings: initial_settings,
             ai_settings_subtab: "providers",
             iface_picker_open: false,
@@ -2504,6 +2563,7 @@ impl WirefinApp {
             stats_scope: AnalysisScope::All,
             tcp_trend_open: false,
             bpf_filter_input,
+            capture_filter_once: None,
             bpf_filter: "not port 5353".to_string(),
             active_capture_label: None,
             iface_picker_tab: "local",
@@ -2546,11 +2606,10 @@ impl WirefinApp {
             capture_probe_senders: Arc::new(Mutex::new(HashMap::new())),
             probe_flow_id_map: HashMap::new(),
             probe_reverse_map: HashMap::new(),
-            probe_flow_chains: HashMap::new(),
             probe_hydrated_flows: BTreeSet::new(),
             probe_pending_fetches: HashMap::new(),
             probe_stats: HashMap::new(),
-            next_probe_local_flow_id: 900_000,
+            next_probe_local_flow_id: PROBE_FLOW_BASE,
             ssh_probing: false,
             ssh_probe_generation: 0,
             ssh_probe_result: None,
@@ -2610,8 +2669,16 @@ impl WirefinApp {
     }
 
     fn invalidate_deep_flow_cache(&mut self) {
+        self.invalidate_flow_caches(true);
+    }
+
+    fn invalidate_flow_caches(&mut self, clear_deep: bool) {
         self.decrypt_cache_epoch = self.decrypt_cache_epoch.wrapping_add(1);
-        self.cached_deep_flow = None;
+        if clear_deep {
+            self.cached_deep_flow = None;
+        } else if let Some(entry) = &mut self.cached_deep_flow {
+            entry.2 = self.decrypt_cache_epoch;
+        }
         self.cached_trace_list = None;
         self.cached_trace_waterfall = None;
         self.topology_state.invalidate_cache();
@@ -2621,7 +2688,7 @@ impl WirefinApp {
     /// Synchronizes current Desktop flows, source label, and decrypted TLS/TLCP plaintexts
     /// into the live loopback HTTP MCP mirror whenever the HTTP server is running.
     fn sync_live_mcp_snapshot(&self) {
-        if self.mcp_http_handle.is_none() {
+        if self.history.saved.is_some() || self.mcp_http_handle.is_none() {
             return;
         }
         let redact = self.mcp_local_settings.redact_secrets;
@@ -3840,7 +3907,7 @@ impl WirefinApp {
                 redactor.redact_text(&f.detail)
             ));
         }
-        for layer in &pkt.layers {
+        for layer in pkt.layers.iter() {
             if matches!(layer.level, LayerLevel::L7 | LayerLevel::L4) {
                 let fields: Vec<String> = layer
                     .fields
@@ -5108,6 +5175,14 @@ impl WirefinApp {
                 cx.notify();
             }
         }
+        if self.history.saved.is_some()
+            && !matches!(
+                evaluate_combined_filter(&self.filter_chips, &self.search_draft),
+                CombinedFilterPlan::Invalid(_)
+            )
+        {
+            self.browse_history(None, true, None, cx);
+        }
     }
 
     fn apply_filter_preset(&mut self, expr: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -5182,11 +5257,22 @@ impl WirefinApp {
     }
 
     fn snapshot_capture_for_rollback(&mut self) {
+        self.capture_nodes_popover_open = false;
+        self.capture_rollback = None;
+        let loaded_raw_packets = std::mem::take(&mut self.loaded_raw_packets);
+        let primary_capture_node_hint = self.primary_capture_node_hint.take();
+        let node_clock_offsets = std::mem::take(&mut self.node_clock_offsets);
+        let live_node_workers = std::mem::take(&mut self.live_node_workers);
         if self.flows.is_empty() {
             return;
         }
         self.capture_rollback = Some(CaptureRollbackSnapshot {
-            flows: self.flows.clone(),
+            loaded_raw_packets,
+            primary_capture_node_hint,
+            node_clock_offsets,
+            live_node_workers,
+            live: std::mem::take(&mut self.live),
+            flows: std::mem::take(&mut self.flows),
             source_label: self.source_label.clone(),
             active_capture_label: self.active_capture_label.clone(),
             selection: self.selection.clone(),
@@ -5203,6 +5289,11 @@ impl WirefinApp {
         if !self.flows.is_empty() {
             return false;
         }
+        self.loaded_raw_packets = snap.loaded_raw_packets;
+        self.primary_capture_node_hint = snap.primary_capture_node_hint;
+        self.node_clock_offsets = snap.node_clock_offsets;
+        self.live_node_workers = snap.live_node_workers;
+        self.live = snap.live;
         self.flows = snap.flows;
         self.source_label = snap.source_label;
         self.active_capture_label = snap.active_capture_label;
@@ -5216,6 +5307,7 @@ impl WirefinApp {
     }
 
     fn close_capture(&mut self, cx: &mut Context<Self>) {
+        self.leave_history();
         if self.capture_running {
             self.stop_live_capture(cx);
         }
@@ -5240,10 +5332,7 @@ impl WirefinApp {
         self.applied_filter_chips.clear();
         self.filter.clear_all();
         self.selection = SelectionState::new();
-        if let Ok(mut guard) = self.capture_packets.lock() {
-            guard.clear();
-        }
-        self.last_captured_len = 0;
+        self.live = Default::default();
         self.loaded_raw_packets.clear();
         self.primary_capture_node_hint = None;
         self.pending_drop_path = None;
@@ -5254,7 +5343,6 @@ impl WirefinApp {
         if self.flow_group_mode == "node" {
             self.flow_group_mode = "flat";
         }
-        self.reset_capture_traffic_metrics();
         self.embedded_keylog = None;
         self.flow_sslkeylogs.clear();
         self.ai_attachments.clear();
@@ -5326,12 +5414,6 @@ impl WirefinApp {
         if !self.loaded_raw_packets.is_empty() {
             return;
         }
-        if let Ok(guard) = self.capture_packets.lock()
-            && !guard.is_empty()
-        {
-            self.loaded_raw_packets = guard.clone();
-            return;
-        }
         let mut rebuilt = Vec::new();
         for flow in &self.flows {
             for stage in &flow.stages {
@@ -5343,7 +5425,7 @@ impl WirefinApp {
                         wire_len: pkt.wire_len,
                         data: Arc::clone(&pkt.raw_bytes),
                         process: flow.process.clone(),
-                        iface: Some(self.selected_iface.clone()),
+                        iface: flow.iface.clone(),
                         capture_node: pkt
                             .capture_node
                             .clone()
@@ -5357,6 +5439,7 @@ impl WirefinApp {
     }
 
     fn load_capture_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.leave_history();
         if self.capture_running {
             self.stop_live_capture(cx);
         }
@@ -5365,13 +5448,10 @@ impl WirefinApp {
         self.active_capture_label = None;
         self.pending_drop_path = None;
         self.live_node_workers.clear();
-        if let Ok(mut buf) = self.capture_packets.lock() {
-            buf.clear();
-        }
+
         self.clear_probe_session_state();
         self.capture_nodes_popover_open = false;
         self.node_clock_offsets.clear();
-        self.reset_capture_traffic_metrics();
         self.open_menu = None;
         self.ai_model_picker_open = false;
         self.ai_history_open = false;
@@ -5383,6 +5463,7 @@ impl WirefinApp {
             .and_then(|bytes| read_capture_with_secrets(&bytes).map_err(|e| e.to_string()))
         {
             Ok(capture) => {
+                self.live = Default::default();
                 let stem = Self::infer_node_label_from_path(path);
                 self.primary_capture_node_hint = Some(stem);
                 self.loaded_raw_packets = capture.packets;
@@ -5573,21 +5654,10 @@ impl WirefinApp {
     fn refresh_capture_probe(&mut self, cx: &mut Context<Self>) {
         self.capture_perm = check_capture_permission();
         self.capture_ifaces = load_capture_interfaces();
-        let selected_missing = !self
-            .capture_ifaces
-            .iter()
-            .any(|i| i.name == self.selected_iface);
-        let selected_is_loopback = self
-            .capture_ifaces
-            .iter()
-            .find(|i| i.name == self.selected_iface)
-            .is_some_and(|i| i.is_loopback);
-        let has_up_non_loopback = self
-            .capture_ifaces
-            .iter()
-            .any(|i| i.is_up && !i.is_loopback);
-        if selected_missing || (selected_is_loopback && has_up_non_loopback) {
-            self.selected_iface = pick_default_interface(&self.capture_ifaces);
+        self.routes = crate::routes::Routes::probe();
+        if !self.capture_running {
+            self.selected_iface = self.routes.recommend(&self.capture_ifaces);
+            self.secondary_iface = None;
         }
         self.selected_local_ifaces
             .retain(|name| self.capture_ifaces.iter().any(|i| &i.name == name));
@@ -5611,7 +5681,9 @@ impl WirefinApp {
                 .iter()
                 .any(|i| i.name == self.selected_iface)
         {
-            self.selected_iface = pick_default_interface(&self.capture_ifaces);
+            self.routes = crate::routes::Routes::probe();
+            self.selected_iface = self.routes.recommend(&self.capture_ifaces);
+            self.secondary_iface = None;
         }
         if !self.capture_perm.is_ready() || self.selected_iface.is_empty() {
             self.iface_picker_open = true;
@@ -5622,6 +5694,7 @@ impl WirefinApp {
     }
 
     fn start_live_capture(&mut self, cx: &mut Context<Self>) {
+        self.leave_history();
         if self.capture_running {
             return;
         }
@@ -5659,9 +5732,6 @@ impl WirefinApp {
         }
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         {
-            if let Ok(mut buf) = self.capture_packets.lock() {
-                buf.clear();
-            }
             self.live_node_workers.clear();
             self.clear_probe_session_state();
             if let Ok(mut err) = self.capture_error.lock() {
@@ -5669,70 +5739,27 @@ impl WirefinApp {
             }
             self.capture_stop.store(false, Ordering::Relaxed);
             self.capture_disconnect_notice = None;
-            if let Ok(mut slot) = self.bg_analyze_result.lock() {
-                *slot = None;
-            }
-            self.reset_capture_traffic_metrics();
             let stop = Arc::clone(&self.capture_stop);
-            let packets = Arc::clone(&self.capture_packets);
-            let bytes_counter = Arc::clone(&self.capture_bytes_counter);
+            let (live, mut feed) = crate::live::Live::start(true, self.history.store.clone());
             let err_slot = Arc::clone(&self.capture_error);
-            let iface = self.selected_iface.clone();
-            let bpf_filter_val = self.bpf_filter_input.read(cx).value().to_string();
+            let names = std::iter::once(self.selected_iface.clone())
+                .chain(self.secondary_iface.clone())
+                .collect();
+            let bpf_filter_val = self
+                .capture_filter_once
+                .take()
+                .unwrap_or_else(|| self.bpf_filter_input.read(cx).value().to_string());
             self.bpf_filter = bpf_filter_val.clone();
             let handle = std::thread::spawn(move || {
-                let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
-                    iface,
-                    bpf_filter: bpf_filter_val,
-                    ..Default::default()
-                });
-                if let Err(err) = src.start() {
-                    if let Ok(mut slot) = err_slot.lock() {
-                        *slot = Some(err.to_string());
-                    }
-                    return;
+                if let Err(err) = crate::live::read_local(names, bpf_filter_val, &stop, &mut feed)
+                    && let Ok(mut slot) = err_slot.lock()
+                {
+                    *slot = Some(err);
                 }
-                while !stop.load(Ordering::Relaxed) {
-                    let mut drained_any = false;
-                    loop {
-                        let batch = src.poll_batch(LIVE_DRAIN_BATCH_SIZE);
-                        if batch.is_empty() {
-                            break;
-                        }
-                        drained_any = true;
-                        let count = batch.len();
-                        let batch_bytes: u64 = batch.iter().map(|p| p.data.len() as u64).sum();
-                        bytes_counter.fetch_add(batch_bytes, Ordering::Relaxed);
-                        if let Ok(mut buf) = packets.lock() {
-                            buf.extend(batch);
-                        }
-                        if count < LIVE_DRAIN_BATCH_SIZE || stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-                    match src.status() {
-                        CaptureStatus::Running | CaptureStatus::Paused => {}
-                        CaptureStatus::Error(msg) => {
-                            if let Ok(mut slot) = err_slot.lock() {
-                                *slot = Some(msg.clone());
-                            }
-                            break;
-                        }
-                        CaptureStatus::PermissionRequired { hint } => {
-                            if let Ok(mut slot) = err_slot.lock() {
-                                *slot = Some(hint.clone());
-                            }
-                            break;
-                        }
-                        CaptureStatus::Stopped | CaptureStatus::Idle => break,
-                    }
-                    if !drained_any {
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                }
-                src.stop();
             });
             self.snapshot_capture_for_rollback();
+            self.live = live;
+            self.update_live_activity();
             self.capture_generation = self.capture_generation.wrapping_add(1);
             let cap_gen = self.capture_generation;
             self.flows.clear();
@@ -5758,12 +5785,11 @@ impl WirefinApp {
             self.invalidate_deep_flow_cache();
             self.capture_thread = Some(handle);
             self.last_capture_resume = Some(LastCaptureResume::Local {
+                secondary: self.secondary_iface.clone(),
                 iface: self.selected_iface.clone(),
                 bpf: self.bpf_filter.clone(),
             });
             self.capture_running = true;
-            self.last_capture_flush = Instant::now();
-            self.last_captured_len = 0;
             self.update_status =
                 crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", iface_disp);
             audit_event(
@@ -5782,7 +5808,7 @@ impl WirefinApp {
                     ),
                 ],
             );
-            // Periodic 400ms UI flush task (also detects early startup / runtime capture errors)
+            // Poll for ready deltas; analysis cadence adapts to traffic off the UI thread.
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -5805,6 +5831,7 @@ impl WirefinApp {
                                     let _ = handle.join();
                                 }
                                 app.capture_running = false;
+                                app.flush_captured_packets_live();
                                 if !app.restore_capture_rollback() {
                                     app.source_label = crate::tr_fmt!(
                                         "抓包失败 · {msg}",
@@ -5822,12 +5849,7 @@ impl WirefinApp {
                                 cx.notify();
                                 return false;
                             }
-                            let pkts_updated = app.flush_captured_packets_live();
-                            let rate_updated = app.update_live_capture_throughput();
-                            if pkts_updated || rate_updated {
-                                if pkts_updated {
-                                    app.last_capture_flush = Instant::now();
-                                }
+                            if app.flush_captured_packets_live() {
                                 cx.notify();
                             }
                             if thread_finished {
@@ -5835,7 +5857,7 @@ impl WirefinApp {
                                     let _ = handle.join();
                                 }
                                 app.capture_running = false;
-                                app.finalize_capture_traffic_metrics();
+                                app.flush_captured_packets_live();
                                 if app.flows.is_empty() {
                                     let _ = app.restore_capture_rollback();
                                 }
@@ -6564,7 +6586,8 @@ impl WirefinApp {
         let total_channels = usize::from(include_local) + validated_remotes.len();
         if total_channels <= 1 {
             if include_local {
-                if local_ifaces.len() <= 1 {
+                if local_ifaces.len() <= 2 {
+                    self.secondary_iface = local_ifaces.get(1).cloned();
                     if let Some(first) = local_ifaces.first() {
                         self.selected_iface = first.clone();
                     }
@@ -6982,7 +7005,7 @@ impl WirefinApp {
         local_ifaces: Vec<String>,
         local_bpf: String,
         global_stop: Arc<AtomicBool>,
-        shared_packets: Arc<Mutex<Vec<RawPacket>>>,
+        shared_packets: Arc<Mutex<crate::live::Feed>>,
     ) -> LiveNodeWorker {
         use std::sync::atomic::AtomicUsize;
 
@@ -7041,7 +7064,7 @@ impl WirefinApp {
                             pkt.capture_node = Some(worker_label.clone());
                         }
                         if let Ok(mut buf) = t_packets.lock() {
-                            buf.extend(batch);
+                            buf.send(batch, None);
                         }
                         if count < LIVE_DRAIN_BATCH_SIZE
                             || g_stop.load(Ordering::Relaxed)
@@ -7281,7 +7304,7 @@ impl WirefinApp {
         worker_auth: SshRuntimeAuth,
         prefer_dumpcap: bool,
         global_stop: Arc<AtomicBool>,
-        shared_packets: Arc<Mutex<Vec<RawPacket>>>,
+        shared_packets: Arc<Mutex<crate::live::Feed>>,
         shared_keylogs: Arc<Mutex<Vec<String>>>,
     ) -> LiveNodeWorker {
         use std::sync::atomic::AtomicUsize;
@@ -7363,7 +7386,7 @@ impl WirefinApp {
                         let count = batch.len();
                         t_pkts.fetch_add(count as u64, Ordering::Relaxed);
                         if let Ok(mut buf) = t_packets.lock() {
-                            buf.extend(batch);
+                            buf.send(batch, None);
                         }
                         if count < LIVE_DRAIN_BATCH_SIZE
                             || g_stop.load(Ordering::Relaxed)
@@ -7463,8 +7486,12 @@ impl WirefinApp {
                         let keys_updated = app.drain_live_ebpf_keylogs();
                         let probe_updated = app.drain_live_probe_events();
                         let pkts_updated = app.flush_captured_packets_live();
-                        let rate_updated = app.update_live_capture_throughput();
 
+                        reported_errors.retain(|label| {
+                            app.live_node_workers
+                                .iter()
+                                .any(|w| &w.label == label && w.stopped.load(Ordering::Relaxed))
+                        });
                         // Surface per-node disconnect errors immediately without stopping sibling nodes.
                         let mut new_notice = None;
                         for w in &app.live_node_workers {
@@ -7499,15 +7526,7 @@ impl WirefinApp {
                             .live_node_workers
                             .iter()
                             .any(|w| !w.stopped.load(Ordering::Relaxed));
-                        if pkts_updated
-                            || probe_updated
-                            || keys_updated
-                            || rate_updated
-                            || notice_updated
-                        {
-                            if pkts_updated || probe_updated || keys_updated {
-                                app.last_capture_flush = Instant::now();
-                            }
+                        if pkts_updated || probe_updated || keys_updated || notice_updated {
                             cx.notify();
                         }
                         if !any_running {
@@ -7517,9 +7536,12 @@ impl WirefinApp {
                                 }
                             }
                             let _ = app.drain_live_ebpf_keylogs();
-                            app.flush_captured_packets();
+                            app.leave_history();
+                            app.sample_multi_channel_bytes();
+                            app.multi_feed.take();
+                            app.drain_live_probe_events();
                             app.capture_running = false;
-                            app.finalize_capture_traffic_metrics();
+                            app.flush_captured_packets_live();
                             app.active_ebpf_enabled = false;
                             app.active_ebpf_status = None;
                             let all_errs: Vec<String> = app
@@ -7601,9 +7623,9 @@ impl WirefinApp {
             self.stop_live_capture(cx);
         }
 
-        if let Ok(mut buf) = self.capture_packets.lock() {
-            buf.clear();
-        }
+        self.leave_history();
+        let (live, feed) = crate::live::Live::start(false, self.history.store.clone());
+        let feed = Arc::new(Mutex::new(feed));
         if let Ok(mut kl) = self.capture_keylogs.lock() {
             kl.clear();
         }
@@ -7613,14 +7635,10 @@ impl WirefinApp {
         if let Ok(mut err) = self.capture_error.lock() {
             *err = None;
         }
-        if let Ok(mut slot) = self.bg_analyze_result.lock() {
-            *slot = None;
-        }
         self.capture_disconnect_notice = None;
         self.capture_stop.store(false, Ordering::Relaxed);
-        self.reset_capture_traffic_metrics();
+        self.snapshot_capture_for_rollback();
         self.live_node_workers.clear();
-        self.loaded_raw_packets.clear();
         self.node_clock_offsets.clear();
         self.clear_probe_session_state();
 
@@ -7661,7 +7679,7 @@ impl WirefinApp {
                 local_ifaces,
                 local_bpf,
                 Arc::clone(&self.capture_stop),
-                Arc::clone(&self.capture_packets),
+                Arc::clone(&feed),
             ));
         }
 
@@ -7706,7 +7724,7 @@ impl WirefinApp {
                     worker_auth,
                     prefer_dumpcap,
                     Arc::clone(&self.capture_stop),
-                    Arc::clone(&self.capture_packets),
+                    Arc::clone(&feed),
                     Arc::clone(&self.capture_keylogs),
                 ));
             }
@@ -7745,7 +7763,6 @@ impl WirefinApp {
             ],
         );
 
-        self.snapshot_capture_for_rollback();
         self.capture_generation = self.capture_generation.wrapping_add(1);
         let cap_gen = self.capture_generation;
         self.iface_picker_open = false;
@@ -7753,6 +7770,9 @@ impl WirefinApp {
         self.active_ebpf_enabled = any_ebpf;
         self.active_ebpf_key_count = 0;
         self.active_ebpf_status = None;
+        self.live = live;
+        self.update_live_activity();
+        self.multi_feed = Some(feed);
         self.live_node_workers = workers;
         self.flows.clear();
         self.embedded_keylog = None;
@@ -7775,8 +7795,6 @@ impl WirefinApp {
         self.refresh_expert_counts();
         self.invalidate_deep_flow_cache();
         self.capture_running = true;
-        self.last_capture_flush = Instant::now();
-        self.last_captured_len = 0;
         self.update_status = crate::tr_fmt!(
             "正在 {} 个通道上联合抓包…",
             "Capturing live across {} channels…",
@@ -7813,6 +7831,9 @@ impl WirefinApp {
     }
 
     fn reconnect_single_node_worker(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(feed) = self.multi_feed.clone() else {
+            return;
+        };
         let Some(pos) = self.live_node_workers.iter().position(|w| w.label == label) else {
             return;
         };
@@ -7848,7 +7869,7 @@ impl WirefinApp {
                     auth,
                     prefer_dumpcap,
                     Arc::clone(&self.capture_stop),
-                    Arc::clone(&self.capture_packets),
+                    Arc::clone(&feed),
                     Arc::clone(&self.capture_keylogs),
                 ))
             }
@@ -7867,7 +7888,7 @@ impl WirefinApp {
                         ifaces,
                         bpf,
                         Arc::clone(&self.capture_stop),
-                        Arc::clone(&self.capture_packets),
+                        Arc::clone(&feed),
                     )
                 })
             }
@@ -7880,6 +7901,13 @@ impl WirefinApp {
             return;
         };
         let any_ebpf = worker.ebpf_enabled;
+        let old = &self.live_node_workers[pos];
+        worker
+            .bytes_counter
+            .fetch_add(old.bytes_counter.load(Ordering::Relaxed), Ordering::Relaxed);
+        worker
+            .packets_count
+            .fetch_add(old.packets_count.load(Ordering::Relaxed), Ordering::Relaxed);
         self.live_node_workers[pos] = worker;
         if self
             .live_node_workers
@@ -7911,6 +7939,7 @@ impl WirefinApp {
     }
 
     fn start_remote_ssh_capture(&mut self, override_iface: Option<String>, cx: &mut Context<Self>) {
+        self.leave_history();
         // Validate target & interface BEFORE stopping any existing capture so validation errors
         // never disrupt an active workspace or capture session.
         let target = match self.build_ssh_target_from_inputs(cx) {
@@ -8024,9 +8053,6 @@ impl WirefinApp {
             ebpf_tls: ebpf_cfg,
         };
 
-        if let Ok(mut buf) = self.capture_packets.lock() {
-            buf.clear();
-        }
         self.live_node_workers.clear();
         self.clear_probe_session_state();
         if let Ok(mut kl) = self.capture_keylogs.lock() {
@@ -8040,13 +8066,8 @@ impl WirefinApp {
         }
         self.capture_stop.store(false, Ordering::Relaxed);
         self.capture_disconnect_notice = None;
-        if let Ok(mut slot) = self.bg_analyze_result.lock() {
-            *slot = None;
-        }
-        self.reset_capture_traffic_metrics();
         let stop = Arc::clone(&self.capture_stop);
-        let packets = Arc::clone(&self.capture_packets);
-        let bytes_counter = Arc::clone(&self.capture_bytes_counter);
+        let (live, mut feed) = crate::live::Live::start(false, self.history.store.clone());
         let keylogs = Arc::clone(&self.capture_keylogs);
         let ebpf_status_slot = Arc::clone(&self.capture_ebpf_status);
         let err_slot = Arc::clone(&self.capture_error);
@@ -8066,22 +8087,12 @@ impl WirefinApp {
                 *st = Some(format!("engine:{}", engine.label()));
             }
             while !stop.load(Ordering::Relaxed) {
-                let mut drained_any = false;
-                loop {
-                    let batch = src.poll_batch(LIVE_DRAIN_BATCH_SIZE);
-                    if batch.is_empty() {
-                        break;
-                    }
-                    drained_any = true;
-                    let count = batch.len();
-                    if let Ok(mut buf) = packets.lock() {
-                        buf.extend(batch);
-                    }
-                    if count < LIVE_DRAIN_BATCH_SIZE || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
+                let batch = src.poll_batch(LIVE_DRAIN_BATCH_SIZE);
+                feed.set_remote_bytes(src.bytes_received());
+                let idle = batch.is_empty();
+                if !idle {
+                    feed.send(batch, None);
                 }
-                bytes_counter.store(src.bytes_received(), Ordering::Relaxed);
                 let new_keys = src.poll_keylog_lines();
                 if !new_keys.is_empty()
                     && let Ok(mut kl) = keylogs.lock()
@@ -8109,11 +8120,11 @@ impl WirefinApp {
                     }
                     CaptureStatus::Stopped | CaptureStatus::Idle => break,
                 }
-                if !drained_any {
-                    std::thread::sleep(Duration::from_millis(15));
+                if idle {
+                    std::thread::sleep(Duration::from_millis(16));
                 }
             }
-            bytes_counter.store(src.bytes_received(), Ordering::Relaxed);
+            feed.set_remote_bytes(src.bytes_received());
             let trailing_keys = src.poll_keylog_lines();
             if !trailing_keys.is_empty()
                 && let Ok(mut kl) = keylogs.lock()
@@ -8129,6 +8140,8 @@ impl WirefinApp {
             format!("SSH · {label} ({iface})")
         };
         self.snapshot_capture_for_rollback();
+        self.live = live;
+        self.update_live_activity();
         self.capture_generation = self.capture_generation.wrapping_add(1);
         let cap_gen = self.capture_generation;
         self.iface_picker_open = false;
@@ -8158,8 +8171,6 @@ impl WirefinApp {
         self.invalidate_deep_flow_cache();
         self.capture_thread = Some(handle);
         self.capture_running = true;
-        self.last_capture_flush = Instant::now();
-        self.last_captured_len = 0;
         self.update_status =
             crate::tr_fmt!("正在 {} 上实时抓包…", "Capturing live on {}…", cap_label);
 
@@ -8185,9 +8196,9 @@ impl WirefinApp {
                                 let _ = handle.join();
                             }
                             let _ = app.drain_live_ebpf_keylogs();
-                            app.flush_captured_packets();
+                            app.leave_history();
                             app.capture_running = false;
-                            app.finalize_capture_traffic_metrics();
+                            app.flush_captured_packets_live();
                             let was_ebpf = app.active_ebpf_enabled;
                             app.active_ebpf_enabled = false;
                             app.active_ebpf_status = None;
@@ -8236,11 +8247,7 @@ impl WirefinApp {
                         let keys_updated = app.drain_live_ebpf_keylogs();
                         let probe_updated = app.drain_live_probe_events();
                         let pkts_updated = app.flush_captured_packets_live();
-                        let rate_updated = app.update_live_capture_throughput();
-                        if pkts_updated || probe_updated || keys_updated || rate_updated {
-                            if pkts_updated || probe_updated || keys_updated {
-                                app.last_capture_flush = Instant::now();
-                            }
+                        if pkts_updated || probe_updated || keys_updated {
                             cx.notify();
                         }
                         if thread_finished {
@@ -8249,7 +8256,7 @@ impl WirefinApp {
                             }
                             let _ = app.drain_live_ebpf_keylogs();
                             app.capture_running = false;
-                            app.finalize_capture_traffic_metrics();
+                            app.flush_captured_packets_live();
                             if app.active_ebpf_enabled {
                                 audit_event(
                                     "capture.ssh.ebpf.stop",
@@ -8330,6 +8337,7 @@ impl WirefinApp {
     }
 
     fn stop_live_capture(&mut self, cx: &mut Context<Self>) {
+        self.leave_history();
         if !self.capture_running {
             return;
         }
@@ -8353,10 +8361,10 @@ impl WirefinApp {
             w.stopped.store(true, Ordering::Relaxed);
             w.bytes_per_sec = 0.0;
         }
-        if let Ok(mut slot) = self.bg_analyze_result.lock() {
-            *slot = None;
-        }
+        self.sample_multi_channel_bytes();
+        self.multi_feed.take();
         self.capture_running = false;
+        self.flush_captured_packets_live();
         let err_msg = self
             .capture_error
             .lock()
@@ -8370,8 +8378,7 @@ impl WirefinApp {
         }
         let _ = self.drain_live_ebpf_keylogs();
         let _ = self.drain_live_probe_events();
-        self.flush_captured_packets();
-        self.finalize_capture_traffic_metrics();
+        self.flush_captured_packets_live();
         if self.active_ebpf_enabled {
             audit_event(
                 "capture.ssh.ebpf.stop",
@@ -8392,7 +8399,7 @@ impl WirefinApp {
         let is_ssh = self
             .active_capture_label
             .as_deref()
-            .is_some_and(|l| l.starts_with("SSH"));
+            .is_some_and(|l| l.contains("SSH"));
         audit_event(
             if is_ssh {
                 "capture.ssh.stop"
@@ -8432,7 +8439,7 @@ impl WirefinApp {
             return false;
         }
         let mut changed = false;
-        let mut flow_list_dirty = false;
+        let mut pending = ProbeChanges::default();
         for (node, evt) in events {
             match evt {
                 ProbeClientEvent::Hello(hello) => {
@@ -8455,8 +8462,7 @@ impl WirefinApp {
                         if let Some(fid) = self.probe_flow_id_map.remove(&(node.clone(), removed)) {
                             self.probe_reverse_map.remove(&fid);
                             if !self.probe_hydrated_flows.contains(&fid) {
-                                self.probe_flow_chains.remove(&fid);
-                                flow_list_dirty = true;
+                                pending.remove(fid);
                             }
                         }
                     }
@@ -8476,8 +8482,7 @@ impl WirefinApp {
                             continue;
                         }
                         let chain = probe_delta_to_flow_chain(&delta, local_id, &node);
-                        self.probe_flow_chains.insert(local_id, chain);
-                        flow_list_dirty = true;
+                        pending.update(chain);
                     }
                     changed = true;
                 }
@@ -8486,7 +8491,10 @@ impl WirefinApp {
                     changed = true;
                 }
                 ProbeClientEvent::FlowRaw(raw) => {
-                    if let Some(local_fid) = self.probe_pending_fetches.remove(&raw.req_id) {
+                    if let Some(local_fid) = self
+                        .probe_pending_fetches
+                        .remove(&(node.clone(), raw.req_id))
+                    {
                         match raw.status {
                             FlowRawStatus::Ok => {
                                 match gunzip_bytes(&raw.pcapng_gz, MAX_FRAME_BYTES)
@@ -8502,9 +8510,8 @@ impl WirefinApp {
                                         let mut analyzed = analyze_packets(&pkts);
                                         if let Some(mut hydrated) = analyzed.pop() {
                                             hydrated.id = local_fid;
-                                            self.probe_flow_chains.insert(local_fid, hydrated);
+                                            pending.update(hydrated);
                                             self.probe_hydrated_flows.insert(local_fid);
-                                            flow_list_dirty = true;
                                             self.update_status = crate::tr_fmt!(
                                                 "已按需拉取 {} 帧原始报文",
                                                 "Fetched {} raw packets on demand",
@@ -8537,19 +8544,19 @@ impl WirefinApp {
                         changed = true;
                     }
                 }
-                ProbeClientEvent::Bye(bye) => {
+                ProbeClientEvent::Bye(_) => {
                     app_log(
                         LogLevel::Info,
                         "probe.bye",
-                        &format!("Edge probe stopped: {}", bye.reason),
+                        "Edge probe stopped",
                         &[("node", &node)],
                     );
                 }
-                ProbeClientEvent::Error(msg) => {
+                ProbeClientEvent::Error(_) => {
                     app_log(
                         LogLevel::Warn,
                         "probe.error",
-                        &format!("Edge probe error: {msg}"),
+                        "Edge probe reported an error",
                         &[("node", &node)],
                     );
                     changed = true;
@@ -8559,22 +8566,23 @@ impl WirefinApp {
                 }
             }
         }
-        if flow_list_dirty {
+        if let Some(delta) = pending.finish() {
             self.capture_rollback = None;
-            let mut merged: Vec<FlowChain> = self
-                .flows
-                .iter()
-                .filter(|f| !self.probe_flow_chains.contains_key(&f.id))
-                .cloned()
-                .collect();
-            merged.extend(self.probe_flow_chains.values().cloned());
-            merged.sort_by_key(|f| f.start_ns);
-            self.flows = merged;
-            self.invalidate_deep_flow_cache();
-            self.refresh_expert_counts();
-            self.sync_live_mcp_snapshot();
+            let clear_deep = self.apply_live_delta(delta);
+            if let Some(saved) = &mut self.history.saved {
+                saved.flows.sort_by_key(|f| (f.start_ns, f.id));
+            } else {
+                self.flows.sort_by_key(|f| (f.start_ns, f.id));
+                self.invalidate_flow_caches(clear_deep);
+                self.refresh_expert_counts();
+                self.reconcile_selection();
+            }
         }
-        if changed && self.capture_running && !self.live_node_workers.is_empty() {
+        if changed
+            && self.history.saved.is_none()
+            && self.capture_running
+            && !self.live_node_workers.is_empty()
+        {
             let ch_count = self.live_node_workers.len();
             let raw_pkts = self.total_live_captured_packets();
             let flow_n = self.flows.len();
@@ -8604,11 +8612,10 @@ impl WirefinApp {
         }
         self.probe_flow_id_map.clear();
         self.probe_reverse_map.clear();
-        self.probe_flow_chains.clear();
         self.probe_hydrated_flows.clear();
         self.probe_pending_fetches.clear();
         self.probe_stats.clear();
-        self.next_probe_local_flow_id = 900_000;
+        self.next_probe_local_flow_id = PROBE_FLOW_BASE;
     }
 
     fn is_probe_flow_fetchable(&self, local_flow_id: FlowId) -> bool {
@@ -8629,10 +8636,16 @@ impl WirefinApp {
             return;
         };
         match spec {
-            LastCaptureResume::Local { iface, bpf } => {
+            LastCaptureResume::Local {
+                iface,
+                secondary,
+                bpf,
+            } => {
+                self.secondary_iface = secondary;
                 self.selected_iface = iface;
-                self.bpf_filter = bpf;
+                self.capture_filter_once = Some(bpf);
                 self.start_live_capture(cx);
+                self.capture_filter_once = None;
             }
             LastCaptureResume::RemoteSingle { override_iface } => {
                 self.start_remote_ssh_capture(override_iface, cx);
@@ -9066,7 +9079,8 @@ impl WirefinApp {
         };
         match sender.fetch_flow(remote_fid) {
             Ok(req_id) => {
-                self.probe_pending_fetches.insert(req_id, local_flow_id);
+                self.probe_pending_fetches
+                    .insert((node, req_id), local_flow_id);
                 self.update_status =
                     crate::i18n::tr("正在从远端环形缓冲按需拉取原始包…").to_string();
             }
@@ -9078,85 +9092,23 @@ impl WirefinApp {
         cx.notify();
     }
 
-    fn apply_analyzed_live_flows(&mut self, pkt_count: usize, mut flows: Vec<FlowChain>) {
-        self.capture_rollback = None;
-        let prev_flow = self.selection.selected_flow;
-        let prev_pkt = self.selection.selected_packet;
-        if !self.probe_flow_chains.is_empty() {
-            flows.extend(self.probe_flow_chains.values().cloned());
-            flows.sort_by_key(|f| f.start_ns);
-        }
-        self.flows = flows;
-        self.invalidate_deep_flow_cache();
-        self.refresh_expert_counts();
-        self.last_captured_len = pkt_count;
-        let display_pkts = self.total_live_captured_packets().max(pkt_count as u64);
-        let iface_disp = self
-            .active_capture_label
-            .clone()
-            .unwrap_or_else(|| self.selected_iface_display());
-        self.source_label = crate::tr_fmt!(
-            "实时抓包 · {} ({display_pkts} pkts)",
-            "Live capture · {} ({display_pkts} pkts)",
-            iface_disp
-        );
-        self.sync_live_mcp_snapshot();
-        if let Some(fid) = prev_flow
-            && self.flows.iter().any(|f| f.id == fid)
-        {
-            self.selection.selected_flow = Some(fid);
-            self.selection.selected_packet = prev_pkt;
-        } else {
-            self.selection = SelectionState::new();
-            self.selection.selected_flow = self.flows.first().map(|f| f.id);
-        }
-        self.update_status = crate::tr_fmt!(
-            "已分析 {} 条实时会话（{display_pkts} pkts）",
-            "Analyzed {} live flows ({display_pkts} pkts)",
-            self.flows.len()
+    fn record_capture_input(&mut self) {
+        self.last_capture_input = Instant::now();
+        self.update_live_activity();
+    }
+
+    fn update_live_activity(&self) {
+        self.live.set_eco(self.app_settings.capture_eco);
+        self.live.set_background(
+            (!self.window_active || self.last_capture_input.elapsed() >= Duration::from_secs(15))
+                && self.mcp_http_handle.is_none(),
         );
     }
 
-    fn flush_captured_packets(&mut self) {
-        let snapshot = self
-            .capture_packets
-            .lock()
-            .map(|buf| buf.clone())
-            .unwrap_or_default();
-        if snapshot.is_empty() {
-            let probe_pkts = self.total_live_captured_packets();
-            if !self.probe_flow_chains.is_empty() || probe_pkts > 0 {
-                let flow_n = self.flows.len();
-                let ch_n = self.live_node_workers.len().max(1);
-                self.source_label = crate::tr_fmt!(
-                    "蜂群抓包 · {ch_n} 个通道 ({flow_n} flows · {probe_pkts} pkts)",
-                    "Swarm capture · {ch_n} channels ({flow_n} flows · {probe_pkts} pkts)"
-                );
-                self.update_status = crate::tr_fmt!(
-                    "已停止抓包（{flow_n} 条会话 · {probe_pkts} pkts）",
-                    "Capture stopped ({flow_n} flows · {probe_pkts} pkts)"
-                );
-            } else {
-                self.update_status = crate::i18n::tr("实时抓包已停止（0 个报文）").to_string();
-            }
-            return;
-        }
-        let pkt_count = snapshot.len();
-        let flows = analyze_packets(&snapshot);
-        self.apply_analyzed_live_flows(pkt_count, flows);
-    }
-
-    fn reset_capture_traffic_metrics(&mut self) {
-        self.capture_bytes_counter.store(0, Ordering::Relaxed);
-        self.capture_rate_samples.clear();
-        self.capture_bytes_per_sec = 0.0;
-        self.capture_total_bytes = 0;
-    }
-
-    fn update_live_capture_throughput(&mut self) -> bool {
-        let now = Instant::now();
-        let window = Duration::from_secs(2);
-        let total = if !self.live_node_workers.is_empty() {
+    fn sample_multi_channel_bytes(&mut self) {
+        if let Some(feed) = &self.multi_feed {
+            let now = Instant::now();
+            let window = Duration::from_secs(2);
             let mut sum_total = 0u64;
             for w in &mut self.live_node_workers {
                 let wt = w.bytes_counter.load(Ordering::Relaxed);
@@ -9185,104 +9137,111 @@ impl WirefinApp {
                     0.0
                 };
             }
-            self.capture_bytes_counter
-                .store(sum_total, Ordering::Relaxed);
-            sum_total
-        } else {
-            self.capture_bytes_counter.load(Ordering::Relaxed)
-        };
-        let prev_total = self.capture_total_bytes;
-        let prev_rate_label = format_traffic_rate(self.capture_bytes_per_sec);
-
-        self.capture_rate_samples.push_back((now, total));
-        while self.capture_rate_samples.len() > 2
-            && self
-                .capture_rate_samples
-                .get(1)
-                .is_some_and(|(t, _)| now.saturating_duration_since(*t) >= window)
-        {
-            self.capture_rate_samples.pop_front();
+            feed.lock().unwrap().set_remote_bytes(sum_total);
         }
+    }
 
-        let new_rate = if let Some(&(oldest_t, oldest_bytes)) = self.capture_rate_samples.front() {
-            let dt = now.saturating_duration_since(oldest_t).as_secs_f64();
-            if dt >= 0.05 && total >= oldest_bytes {
-                (total - oldest_bytes) as f64 / dt
-            } else {
-                0.0
-            }
+    fn apply_live_delta(&mut self, delta: wirefin_analyzer::engine::FlowChanges) -> bool {
+        let (flows, pinned, keys) = if let Some(saved) = &mut self.history.saved {
+            (
+                &mut saved.flows,
+                &mut saved.pinned_flows,
+                &mut saved.flow_sslkeylogs,
+            )
         } else {
-            0.0
+            (
+                &mut self.flows,
+                &mut self.pinned_flows,
+                &mut self.flow_sslkeylogs,
+            )
         };
-
-        self.capture_total_bytes = total;
-        self.capture_bytes_per_sec = new_rate;
-        total != prev_total || format_traffic_rate(new_rate) != prev_rate_label
+        for id in &delta.expired {
+            self.live.diagnostics.remove(id);
+        }
+        for flow in &delta.updated {
+            self.live
+                .diagnostics
+                .insert(flow.id, crate::expert_info::flow_counts(flow));
+        }
+        let mut replaced = delta.expired;
+        pinned.retain(|id| !replaced.contains(id));
+        keys.retain(|id, _| !replaced.contains(id));
+        replaced.extend(delta.updated.iter().map(|f| f.id));
+        let clear_deep = self
+            .cached_deep_flow
+            .as_ref()
+            .is_some_and(|entry| replaced.contains(&entry.0));
+        flows.retain(|f| !replaced.contains(&f.id));
+        flows.extend(delta.updated);
+        clear_deep
     }
-
-    fn finalize_capture_traffic_metrics(&mut self) {
-        self.capture_total_bytes = self.capture_bytes_counter.load(Ordering::Relaxed);
-        self.capture_bytes_per_sec = 0.0;
-        self.capture_rate_samples.clear();
-    }
-
     fn flush_captured_packets_live(&mut self) -> bool {
-        let mut applied = false;
-        if let Some((res_gen, pkt_count, flows)) = self
-            .bg_analyze_result
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-            && res_gen == self.capture_generation
-        {
-            self.apply_analyzed_live_flows(pkt_count, flows);
-            applied = true;
+        self.update_live_activity();
+        self.sample_multi_channel_bytes();
+        self.live.sample_traffic(self.capture_running);
+        let updates = self.live.drain();
+        if updates.is_empty() {
+            return false;
         }
-
-        if self.bg_analyze_in_flight.load(Ordering::Relaxed) {
-            return applied;
-        }
-
-        let cur_len = self.capture_packets.lock().map(|b| b.len()).unwrap_or(0);
-        if cur_len == 0 || cur_len == self.last_captured_len {
-            return applied;
-        }
-
-        let min_interval = if cur_len >= 50_000 {
-            Duration::from_millis(2000)
-        } else if cur_len >= 10_000 {
-            Duration::from_millis(1100)
-        } else {
-            Duration::from_millis(450)
-        };
-        if self.bg_analyze_last_start.elapsed() < min_interval {
-            return applied;
-        }
-
-        let cap_gen = self.capture_generation;
-        let packets_arc = Arc::clone(&self.capture_packets);
-        let in_flight = Arc::clone(&self.bg_analyze_in_flight);
-        let result_slot = Arc::clone(&self.bg_analyze_result);
-        in_flight.store(true, Ordering::Relaxed);
-        self.bg_analyze_last_start = Instant::now();
-        std::thread::spawn(move || {
-            let snapshot = packets_arc
-                .lock()
-                .map(|buf| buf.clone())
-                .unwrap_or_default();
-            let pkt_count = snapshot.len();
-            if pkt_count > 0 {
-                let flows = analyze_packets(&snapshot);
-                if let Ok(mut slot) = result_slot.lock() {
-                    *slot = Some((cap_gen, pkt_count, flows));
-                }
+        let mut changed = false;
+        let mut clear_deep = false;
+        for update in updates {
+            self.live.metrics = update.metrics;
+            let delta = update.changes;
+            if delta.expired.is_empty() && delta.updated.is_empty() {
+                continue;
             }
-            in_flight.store(false, Ordering::Relaxed);
-        });
-        applied
+            changed = true;
+            clear_deep |= self.apply_live_delta(delta);
+        }
+        if !changed {
+            return true;
+        }
+        self.capture_rollback = None;
+        let count = self.live.metrics.total;
+        let iface = self
+            .active_capture_label
+            .clone()
+            .unwrap_or_else(|| self.selected_iface_display());
+        let label = crate::tr_fmt!(
+            "实时抓包 · {iface}（累计 {count}）",
+            "Live capture · {iface} ({count} total)"
+        );
+        if let Some(saved) = &mut self.history.saved {
+            saved.flows.sort_by_key(|f| (f.start_ns, f.id));
+            saved.source_label = label;
+            return true;
+        }
+        self.flows.sort_by_key(|f| (f.start_ns, f.id));
+        self.source_label = label;
+        if let Some(flow) = self.current_flow() {
+            if self
+                .selection
+                .selected_packet
+                .is_some_and(|id| flow.find_packet(id).is_none())
+            {
+                self.selection.selected_packet = None;
+            }
+        } else {
+            self.selection = SelectionState::new();
+            self.selection.selected_flow = self.flows.first().map(|f| f.id);
+        }
+        self.cached_expert_counts = self
+            .live
+            .diagnostics
+            .values()
+            .fold((0, 0, 0), |(e, w, t), &(de, dw, dt)| {
+                (e + de, w + dw, t + dt)
+            });
+
+        self.invalidate_flow_caches(clear_deep);
+        true
     }
 
     fn selected_iface_display(&self) -> String {
+        if let Some(wan) = &self.secondary_iface {
+            return format!("{} + {wan}", self.selected_iface);
+        }
         if self.selected_iface.starts_with("\\Device\\")
             && let Some(iface) = self
                 .capture_ifaces
@@ -9309,11 +9268,7 @@ impl WirefinApp {
     }
 
     fn total_live_captured_packets(&self) -> u64 {
-        let raw_buf = self
-            .capture_packets
-            .lock()
-            .map(|b| b.len() as u64)
-            .unwrap_or(0);
+        let raw_buf = self.live.metrics.total;
         let worker_sum: u64 = self
             .live_node_workers
             .iter()
@@ -9520,7 +9475,7 @@ impl WirefinApp {
                     wire_len: pkt.wire_len,
                     data: Arc::clone(&pkt.raw_bytes),
                     process: flow.process.clone(),
-                    iface: Some(self.selected_iface.clone()),
+                    iface: flow.iface.clone(),
                     capture_node: pkt
                         .capture_node
                         .clone()
@@ -9567,7 +9522,7 @@ impl WirefinApp {
                         wire_len: pkt.wire_len,
                         data: Arc::clone(&pkt.raw_bytes),
                         process: flow.process.clone(),
-                        iface: Some(self.selected_iface.clone()),
+                        iface: flow.iface.clone(),
                         capture_node: pkt
                             .capture_node
                             .clone()
@@ -9996,7 +9951,7 @@ impl WirefinApp {
         let lang = self.app_settings.language.resolve();
         self.search_input.update(cx, |inp, cx| {
             inp.set_placeholder(
-                crate::i18n::tr("搜索 Host/端口/Call-ID，或 tcp.port == 443 / sip"),
+                crate::i18n::tr("搜索 Host/端口/Call-ID，或 tcp.port == 443 / iface == en1"),
                 window,
                 cx,
             );
@@ -10155,6 +10110,7 @@ impl WirefinApp {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.confirm = false;
         self.settings_open = true;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -11799,6 +11755,7 @@ impl WirefinApp {
 
         v_flex()
             .gap_4()
+            .child(self.history_settings(cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -14466,6 +14423,11 @@ impl WirefinApp {
             } else {
                 flow.service_name.clone()
             };
+            let subtitle = flow
+                .iface
+                .as_ref()
+                .map(|name| format!("{name} · {subtitle}"))
+                .unwrap_or(subtitle);
             let flag_text = flow.flag_text.clone();
             let dur = format_duration_ns(flow.duration_ns());
             let title = flow.title.clone();
@@ -26648,7 +26610,7 @@ impl WirefinApp {
         for (idx, iface) in self.capture_ifaces.iter().enumerate() {
             let name = iface.name.clone();
             let name_go = name.clone();
-            let label = iface.label.clone();
+            let label = self.routes.label(iface);
             let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             let is_sel = self.selected_local_ifaces.contains(&iface.name);
@@ -26771,6 +26733,7 @@ impl WirefinApp {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _window, cx| {
                                             cx.stop_propagation();
+                                            this.secondary_iface = None;
                                             this.selected_iface = name_go.clone();
                                             this.iface_picker_open = false;
                                             this.start_live_capture(cx);
@@ -28304,6 +28267,23 @@ impl WirefinApp {
                         cx,
                     )),
             )
+            .child(
+                h_flex().px_4().gap_2().items_center()
+                    .child(div().flex_1().min_w_0().truncate()
+                        .text_size(tokens::FONT_CAPTION).text_color(muted)
+                        .child(self.routes.summary(self.t("capture.clash"))))
+                    .when_some(self.routes.pair(&self.capture_ifaces), |row, (tun, wan)| {
+                        let label = crate::tr_fmt!("联合抓包 {tun} + {wan}", "Capture {tun} + {wan}");
+                        row.child(action_btn_ghost("dual-iface", label, pal)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_local_ifaces = BTreeSet::from([tun.clone(), wan.clone()]);
+                                this.local_channel_enabled = true;
+                                this.selected_iface = tun.clone();
+                                this.secondary_iface = Some(wan.clone());
+                                this.iface_picker_open = false;
+                                this.start_live_capture(cx);
+                            })))
+                    }))
             .child(local_iface_list);
 
         // ---- Unified Modal Footer ----
@@ -32201,368 +32181,469 @@ impl WirefinApp {
         let flow_pkt_sum: u64 = self.flows.iter().map(|f| f.packet_count() as u64).sum();
         let pkt_count: u64 = flow_pkt_sum.max(self.total_live_captured_packets());
 
+        // 所有状态项同处一行参与收缩：固定项不收缩，长文案（更新/代理提示 → 抓包指标 →
+        // 抓包状态）按权重依次截断，避免某一侧内容过长时压到另一侧上。
         h_flex()
             .h(tokens::STATUS_BAR_H)
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .px(tokens::SPACE_3)
-            .justify_between()
             .items_center()
             .gap(tokens::SPACE_3)
             .border_t_1()
             .border_color(border)
             .bg(bg)
-            .child(
+            .when(self.app_settings.history_enabled, |el| {
+                el.child(div().flex_shrink_0().child(
+                    action_btn_ghost("history-open", self.t("history.title"), pal).on_click(
+                        cx.listener(|app, _, _, cx| app.browse_history(None, true, None, cx)),
+                    ),
+                ))
+            })
+            .child({
+                let mcp_http_on = self
+                    .mcp_http_handle
+                    .as_ref()
+                    .is_some_and(|h| h.is_running());
+                let mcp_active = mcp_http_on || self.mcp_local_settings.stdio_enabled;
                 h_flex()
-                    .flex_1()
-                    .min_w_0()
+                    .id("status-mcp-indicator")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .h(px(18.))
+                    .px(tokens::SPACE_1)
+                    .gap(tokens::SPACE_1)
                     .items_center()
-                    .gap(tokens::SPACE_3)
-                    .child({
-                        let mcp_http_on = self
-                            .mcp_http_handle
-                            .as_ref()
-                            .is_some_and(|h| h.is_running());
-                        let mcp_active = mcp_http_on || self.mcp_local_settings.stdio_enabled;
-                        h_flex()
-                            .id("status-mcp-indicator")
-                            .h(px(18.))
-                            .px(tokens::SPACE_1)
-                            .gap(tokens::SPACE_1)
-                            .items_center()
-                            .rounded(tokens::RADIUS_SM)
-                            .cursor_pointer()
+                    .rounded(tokens::RADIUS_SM)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.settings_tab = "mcp";
+                        this.open_settings(window, cx);
+                    }))
+                    .child(status_dot(if mcp_active { ok } else { pal.placeholder }))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(muted)
+                            .child(if mcp_active {
+                                self.t("status.mcp_ready")
+                            } else {
+                                self.t("status.mcp_off")
+                            }),
+                    )
+            })
+            .child(div().flex_shrink_0().w(px(1.)).h(px(12.)).bg(border))
+            .child({
+                let ebpf_tip_text = self.active_ebpf_status.clone().map(|st| {
+                    format!(
+                        "eBPF TLS: {st}\n{} {}",
+                        crate::i18n::tr("已提取密钥："),
+                        self.active_ebpf_key_count
+                    )
+                });
+                let ebpf_has_warn = self
+                    .active_ebpf_status
+                    .as_deref()
+                    .is_some_and(|st| st.starts_with("ERROR:") || st == "no-targets");
+                let has_multi_workers = self.live_node_workers.len() >= 2;
+                h_flex()
+                    .id("status-capture-indicator")
+                    .flex_shrink(0.2)
+                    .min_w_0()
+                    .h(px(18.))
+                    .px(tokens::SPACE_1)
+                    .gap(tokens::SPACE_1)
+                    .items_center()
+                    .rounded(tokens::RADIUS_SM)
+                    .when(has_multi_workers, |el| {
+                        el.cursor_pointer()
                             .hover(move |s| s.bg(pal.surface_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings_tab = "mcp";
-                                this.open_settings(window, cx);
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.capture_nodes_popover_open = !this.capture_nodes_popover_open;
+                                cx.notify();
                             }))
-                            .child(status_dot(if mcp_active { ok } else { pal.placeholder }))
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .text_color(muted)
-                                    .child(if mcp_active {
-                                        self.t("status.mcp_ready")
-                                    } else {
-                                        self.t("status.mcp_off")
-                                    }),
-                            )
                     })
-                    .child(div().w(px(1.)).h(px(12.)).bg(border))
-                    .child({
-                        let ebpf_tip_text = self.active_ebpf_status.clone().map(|st| {
-                            format!(
-                                "eBPF TLS: {st}\n{} {}",
-                                crate::i18n::tr("已提取密钥："),
-                                self.active_ebpf_key_count
-                            )
-                        });
-                        let ebpf_has_warn = self
-                            .active_ebpf_status
-                            .as_deref()
-                            .is_some_and(|st| st.starts_with("ERROR:") || st == "no-targets");
-                        let has_multi_workers = self.live_node_workers.len() >= 2;
-                        h_flex()
-                            .id("status-capture-indicator")
-                            .h(px(18.))
-                            .px(tokens::SPACE_1)
-                            .gap(tokens::SPACE_1)
-                            .items_center()
-                            .rounded(tokens::RADIUS_SM)
-                            .when(has_multi_workers, |el| {
-                                el.cursor_pointer()
-                                    .hover(move |s| s.bg(pal.surface_hover))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
-                                        this.capture_nodes_popover_open =
-                                            !this.capture_nodes_popover_open;
-                                        cx.notify();
-                                    }))
-                            })
-                            .when_some(ebpf_tip_text, |el, tip| {
-                                el.tooltip(move |window, cx| {
-                                    wf_help_tooltip(tip.clone(), pal, window, cx)
-                                })
-                            })
+                    .when_some(ebpf_tip_text, |el, tip| {
+                        el.tooltip(move |window, cx| wf_help_tooltip(tip.clone(), pal, window, cx))
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .child(status_dot(if self.capture_running {
                                 if ebpf_has_warn { pal.amber } else { pal.red }
                             } else if self.capture_perm.is_ready() {
                                 ok
                             } else {
                                 pal.amber
-                            }))
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .text_color(if self.capture_running {
-                                        if ebpf_has_warn { pal.amber } else { pal.red }
-                                    } else {
-                                        muted
-                                    })
-                                    .child(SharedString::from(self.capture_status_text())),
-                            )
-                    })
-                    .child(div().w(px(1.)).h(px(12.)).bg(border))
-                    .child({
-                        let is_live_session_stopped = !self.capture_running
-                            && self.last_capture_resume.is_some()
-                            && self.active_capture_label.is_some();
-                        if self.capture_running {
-                            #[cfg(target_os = "macos")]
-                            let stop_tip = crate::i18n::tr("停止当前抓包 (⌘R)").to_string();
-                            #[cfg(not(target_os = "macos"))]
-                            let stop_tip = crate::i18n::tr("停止当前抓包 (Ctrl+R)").to_string();
-                            h_flex()
-                                .id("status-stop-capture-btn")
-                                .flex_shrink_0()
-                                .h(px(18.))
-                                .px(tokens::SPACE_1_5)
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .rounded(tokens::RADIUS_SM)
-                                .border_1()
-                                .border_color(pal.red_bd)
-                                .bg(pal.red_bg)
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(pal.red))
-                                .tooltip(move |window, cx| {
-                                    wf_help_tooltip(stop_tip.clone(), pal, window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.stop_live_capture(cx);
-                                }))
-                                .child(wf_icon_colored(IconName::Square, px(8.), pal.red))
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_MICRO)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.red)
-                                        .child(self.t("status.btn.stop_capture")),
-                                )
-                                .into_any_element()
-                        } else if is_live_session_stopped {
-                            #[cfg(target_os = "macos")]
-                            let resume_tip = crate::i18n::tr("按当前通道恢复抓包 (⌘R)").to_string();
-                            #[cfg(not(target_os = "macos"))]
-                            let resume_tip =
-                                crate::i18n::tr("按当前通道恢复抓包 (Ctrl+R)").to_string();
-                            h_flex()
-                                .id("status-resume-capture-btn")
-                                .flex_shrink_0()
-                                .h(px(18.))
-                                .px(tokens::SPACE_1_5)
-                                .gap(tokens::SPACE_1)
-                                .items_center()
-                                .rounded(tokens::RADIUS_SM)
-                                .border_1()
-                                .border_color(pal.green_bd)
-                                .bg(pal.green_bg)
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(pal.green))
-                                .tooltip(move |window, cx| {
-                                    wf_help_tooltip(resume_tip.clone(), pal, window, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.resume_last_capture(cx);
-                                }))
-                                .child(wf_icon_colored(IconName::Play, px(9.), pal.green))
-                                .child(
-                                    div()
-                                        .text_size(tokens::FONT_MICRO)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.green)
-                                        .child(self.t("status.btn.resume_capture")),
-                                )
-                                .into_any_element()
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(if self.capture_running {
+                                if ebpf_has_warn { pal.amber } else { pal.red }
+                            } else {
+                                muted
+                            })
+                            .child(SharedString::from(self.capture_status_text())),
+                    )
+            })
+            .child(div().flex_shrink_0().w(px(1.)).h(px(12.)).bg(border))
+            .when(self.capture_running || self.live.metrics.total > 0, |el| {
+                let metrics = &self.live.metrics;
+                let loss = if metrics.kernel.is_some() {
+                    self.t("status.capture_loss")
+                } else {
+                    self.t("status.queue_loss")
+                };
+                let mut summary = format!(
+                    "{loss} {} ({:.2}%)",
+                    metrics.drops(),
+                    metrics.loss_percent()
+                );
+                if self.capture_running {
+                    summary.push_str(&format!(" · CPU {:.0}% · {} MiB", metrics.cpu, metrics.rss));
+                }
+                let enabled = self.app_settings.history_enabled;
+                let failed = enabled && (metrics.disk_error || self.history.store.is_none());
+                let cache = if failed {
+                    self.t("status.cache_failed")
+                } else if metrics.rotated {
+                    self.t("status.cache_rotated")
+                } else {
+                    self.t("status.cache")
+                };
+                if metrics.skipped > 0 {
+                    summary.push_str(&format!(
+                        " · {} {}",
+                        self.t("status.preview_skip"),
+                        metrics.skipped
+                    ));
+                }
+                let summary = if enabled {
+                    format!("{summary} · {cache} {} MiB", metrics.disk)
+                } else {
+                    format!("{summary} · {}", self.t("history.off"))
+                };
+                let breakdown = self
+                    .t("status.capture_breakdown")
+                    .replace(
+                        "{kernel}",
+                        &metrics
+                            .kernel
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "—".into()),
+                    )
+                    .replace("{queue}", &metrics.queue.to_string())
+                    .replace("{saved}", &metrics.archived.to_string())
+                    .replace("{failed}", &metrics.unarchived.to_string())
+                    + " "
+                    + self.t(if enabled {
+                        "status.cache_tip"
+                    } else {
+                        "history.preview"
+                    });
+                // 窄窗口下文案会被截断，提示里保留完整指标。
+                let tip = format!("{summary}\n{breakdown}");
+                el.child(
+                    div()
+                        .id("capture-metrics")
+                        .flex_shrink(1.0)
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tokens::FONT_CAPTION)
+                        .text_color(if metrics.drops() > 0 || failed {
+                            pal.amber
                         } else {
+                            muted
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .when(enabled, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.text_color(pal.primary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.browse_history(None, true, None, cx);
+                                }))
+                        })
+                        .child(summary),
+                )
+            })
+            .child({
+                let is_live_session_stopped = !self.capture_running
+                    && self.last_capture_resume.is_some()
+                    && self.active_capture_label.is_some();
+                if self.capture_running {
+                    #[cfg(target_os = "macos")]
+                    let stop_tip = crate::i18n::tr("停止当前抓包 (⌘R)").to_string();
+                    #[cfg(not(target_os = "macos"))]
+                    let stop_tip = crate::i18n::tr("停止当前抓包 (Ctrl+R)").to_string();
+                    h_flex()
+                        .id("status-stop-capture-btn")
+                        .flex_shrink_0()
+                        .h(px(18.))
+                        .px(tokens::SPACE_1_5)
+                        .gap(tokens::SPACE_1)
+                        .items_center()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.red_bd)
+                        .bg(pal.red_bg)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(pal.red))
+                        .tooltip(move |window, cx| {
+                            wf_help_tooltip(stop_tip.clone(), pal, window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.stop_live_capture(cx);
+                        }))
+                        .child(wf_icon_colored(IconName::Square, px(8.), pal.red))
+                        .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
+                                .text_size(tokens::FONT_MICRO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.red)
+                                .child(self.t("status.btn.stop_capture")),
+                        )
+                        .into_any_element()
+                } else if is_live_session_stopped {
+                    #[cfg(target_os = "macos")]
+                    let resume_tip = crate::i18n::tr("按当前通道恢复抓包 (⌘R)").to_string();
+                    #[cfg(not(target_os = "macos"))]
+                    let resume_tip = crate::i18n::tr("按当前通道恢复抓包 (Ctrl+R)").to_string();
+                    h_flex()
+                        .id("status-resume-capture-btn")
+                        .flex_shrink_0()
+                        .h(px(18.))
+                        .px(tokens::SPACE_1_5)
+                        .gap(tokens::SPACE_1)
+                        .items_center()
+                        .rounded(tokens::RADIUS_SM)
+                        .border_1()
+                        .border_color(pal.green_bd)
+                        .bg(pal.green_bg)
+                        .cursor_pointer()
+                        .hover(|s| s.border_color(pal.green))
+                        .tooltip(move |window, cx| {
+                            wf_help_tooltip(resume_tip.clone(), pal, window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.resume_last_capture(cx);
+                        }))
+                        .child(wf_icon_colored(IconName::Play, px(9.), pal.green))
+                        .child(
+                            div()
+                                .text_size(tokens::FONT_MICRO)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.green)
+                                .child(self.t("status.btn.resume_capture")),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(tokens::FONT_CAPTION)
+                        .text_color(muted)
+                        .child(SharedString::from(
+                            if self.source_label == crate::i18n::tr("就绪") {
+                                self.t("status.ready").to_string()
+                            } else {
+                                self.source_label.clone()
+                            },
+                        ))
+                        .into_any_element()
+                }
+            })
+            .when(self.capture_running || self.live.traffic.total > 0, |row| {
+                let is_ssh = self
+                    .active_capture_label
+                    .as_deref()
+                    .is_some_and(|l| l.contains("SSH"));
+                let rate_bps = self.live.traffic.bytes_per_sec;
+                let rate_str = format_traffic_rate(rate_bps);
+                let mbps_str = format_traffic_mbps(rate_bps);
+                let total_str = format_bytes(self.live.traffic.total);
+                let (icon_col, text_col) = if !self.capture_running {
+                    (muted, muted)
+                } else if rate_bps >= 10.0 * 1024.0 * 1024.0 {
+                    (pal.red, pal.red)
+                } else if rate_bps >= 2.0 * 1024.0 * 1024.0 {
+                    (pal.amber, pal.amber)
+                } else {
+                    (pal.blue, pal.fg)
+                };
+                let label = if self.capture_running {
+                    let prefix = if is_ssh {
+                        self.t("status.traffic.ssh")
+                    } else {
+                        self.t("status.traffic.local_rate")
+                    };
+                    format!("{prefix} {rate_str} · {total_str}")
+                } else {
+                    let prefix = if is_ssh {
+                        self.t("status.traffic.ssh")
+                    } else {
+                        self.t("status.traffic.local_total")
+                    };
+                    format!("{prefix} {total_str}")
+                };
+                let tip_tpl = if is_ssh {
+                    self.t("status.traffic.tip_ssh")
+                } else {
+                    self.t("status.traffic.tip_local")
+                };
+                let mut tip_text = tip_tpl
+                    .replace("{rate}", &rate_str)
+                    .replace("{mbps}", &mbps_str)
+                    .replace("{total}", &total_str);
+                if !self.probe_stats.is_empty() {
+                    let raw_total: u64 = self.probe_stats.values().map(|s| s.raw_bytes_in).sum();
+                    let wire_total: u64 = self.probe_stats.values().map(|s| s.wire_bytes_out).sum();
+                    let ratio = if wire_total > 0 {
+                        raw_total as f64 / wire_total as f64
+                    } else {
+                        1.0
+                    };
+                    tip_text.push_str(&format!(
+                        "\nProbe: {} raw → {} wire ({ratio:.1}×)",
+                        format_bytes(raw_total),
+                        format_bytes(wire_total)
+                    ));
+                }
+                row.child(
+                    h_flex()
+                        .id("status-live-traffic")
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .h(px(18.))
+                        .gap(tokens::SPACE_1)
+                        .items_center()
+                        .px(tokens::SPACE_1_5)
+                        .rounded(tokens::RADIUS_SM)
+                        .tooltip(move |window, cx| {
+                            wf_help_tooltip(tip_text.clone(), pal, window, cx)
+                        })
+                        .child(wf_icon_colored(
+                            IconName::Activity,
+                            tokens::ICON_XS,
+                            icon_col,
+                        ))
+                        .child(
+                            div()
                                 .font_family(mono.clone())
                                 .text_size(tokens::FONT_CAPTION)
-                                .text_color(muted)
-                                .child(SharedString::from(
-                                    if self.source_label == crate::i18n::tr("就绪") {
-                                        self.t("status.ready").to_string()
-                                    } else {
-                                        self.source_label.clone()
-                                    },
-                                ))
-                                .into_any_element()
+                                .text_color(text_col)
+                                .child(SharedString::from(label)),
+                        ),
+                )
+                .child(div().flex_shrink_0().w(px(1.)).h(px(12.)).bg(border))
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(mono.clone())
+                    .text_size(tokens::FONT_CAPTION)
+                    .text_color(muted)
+                    .child(SharedString::from(format!(
+                        "{} {flow_count} flows · {pkt_count} pkts",
+                        if self.live.metrics.total > 0 {
+                            self.t("status.recent")
+                        } else {
+                            ""
                         }
-                    }),
+                    ))),
             )
+            .child(div().flex_shrink_0().w(px(1.)).h(px(12.)).bg(border))
+            .child({
+                let (err_count, warn_count, total_count) = self.cached_expert_counts;
+                let dot_col = if err_count > 0 {
+                    pal.red
+                } else if warn_count > 0 {
+                    pal.amber
+                } else {
+                    pal.green
+                };
+                let label = if total_count > 0 {
+                    format!("{}{}", self.t("status.expert_prefix"), total_count)
+                } else {
+                    format!("{}0", self.t("status.expert_prefix"))
+                };
+                h_flex()
+                    .id("status-expert-info")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .h(px(18.))
+                    .gap(tokens::SPACE_1)
+                    .items_center()
+                    .px(tokens::SPACE_1_5)
+                    .rounded(tokens::RADIUS_SM)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface_hover))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.expert_info_open = true;
+                        cx.notify();
+                    }))
+                    .child(status_dot(dot_col))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(if err_count > 0 { pal.red } else { muted })
+                            .child(SharedString::from(label)),
+                    )
+            })
+            .child(div().flex_shrink_0().w(px(1.)).h(px(12.)).bg(border))
             .child(
                 h_flex()
+                    .id("status-stats-btn")
                     .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .h(px(18.))
+                    .gap(tokens::SPACE_1)
                     .items_center()
-                    .gap(tokens::SPACE_3)
-                    .when(
-                        self.capture_running || self.capture_total_bytes > 0,
-                        |row| {
-                            let is_ssh = self
-                                .active_capture_label
-                                .as_deref()
-                                .is_some_and(|l| l.contains("SSH"));
-                            let rate_bps = self.capture_bytes_per_sec;
-                            let rate_str = format_traffic_rate(rate_bps);
-                            let mbps_str = format_traffic_mbps(rate_bps);
-                            let total_str = format_bytes(self.capture_total_bytes);
-                            let (icon_col, text_col) = if !self.capture_running {
-                                (muted, muted)
-                            } else if rate_bps >= 10.0 * 1024.0 * 1024.0 {
-                                (pal.red, pal.red)
-                            } else if rate_bps >= 2.0 * 1024.0 * 1024.0 {
-                                (pal.amber, pal.amber)
-                            } else {
-                                (pal.blue, pal.fg)
-                            };
-                            let label = if self.capture_running {
-                                let prefix = if is_ssh {
-                                    self.t("status.traffic.ssh")
-                                } else {
-                                    self.t("status.traffic.local_rate")
-                                };
-                                format!("{prefix} {rate_str} · {total_str}")
-                            } else {
-                                let prefix = if is_ssh {
-                                    self.t("status.traffic.ssh")
-                                } else {
-                                    self.t("status.traffic.local_total")
-                                };
-                                format!("{prefix} {total_str}")
-                            };
-                            let tip_tpl = if is_ssh {
-                                self.t("status.traffic.tip_ssh")
-                            } else {
-                                self.t("status.traffic.tip_local")
-                            };
-                            let mut tip_text = tip_tpl
-                                .replace("{rate}", &rate_str)
-                                .replace("{mbps}", &mbps_str)
-                                .replace("{total}", &total_str);
-                            if !self.probe_stats.is_empty() {
-                                let raw_total: u64 =
-                                    self.probe_stats.values().map(|s| s.raw_bytes_in).sum();
-                                let wire_total: u64 =
-                                    self.probe_stats.values().map(|s| s.wire_bytes_out).sum();
-                                let ratio = if wire_total > 0 {
-                                    raw_total as f64 / wire_total as f64
-                                } else {
-                                    1.0
-                                };
-                                tip_text.push_str(&format!(
-                                    "\nProbe: {} raw → {} wire ({ratio:.1}×)",
-                                    format_bytes(raw_total),
-                                    format_bytes(wire_total)
-                                ));
-                            }
-                            row.child(
-                                h_flex()
-                                    .id("status-live-traffic")
-                                    .h(px(18.))
-                                    .gap(tokens::SPACE_1)
-                                    .items_center()
-                                    .px(tokens::SPACE_1_5)
-                                    .rounded(tokens::RADIUS_SM)
-                                    .tooltip(move |window, cx| {
-                                        wf_help_tooltip(tip_text.clone(), pal, window, cx)
-                                    })
-                                    .child(wf_icon_colored(
-                                        IconName::Activity,
-                                        tokens::ICON_XS,
-                                        icon_col,
-                                    ))
-                                    .child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_size(tokens::FONT_CAPTION)
-                                            .text_color(text_col)
-                                            .child(SharedString::from(label)),
-                                    ),
-                            )
-                            .child(div().w(px(1.)).h(px(12.)).bg(border))
-                        },
-                    )
+                    .px(tokens::SPACE_1_5)
+                    .rounded(tokens::RADIUS_SM)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(pal.surface_hover))
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.stats_open = true;
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .font_family(mono.clone())
                             .text_size(tokens::FONT_CAPTION)
                             .text_color(muted)
-                            .child(SharedString::from(format!(
-                                "{flow_count} flows · {pkt_count} pkts"
-                            ))),
-                    )
-                    .child(div().w(px(1.)).h(px(12.)).bg(border))
-                    .child({
-                        let (err_count, warn_count, total_count) = self.cached_expert_counts;
-                        let dot_col = if err_count > 0 {
-                            pal.red
-                        } else if warn_count > 0 {
-                            pal.amber
-                        } else {
-                            pal.green
-                        };
-                        let label = if total_count > 0 {
-                            format!("{}{}", self.t("status.expert_prefix"), total_count)
-                        } else {
-                            format!("{}0", self.t("status.expert_prefix"))
-                        };
-                        h_flex()
-                            .id("status-expert-info")
-                            .h(px(18.))
-                            .gap(tokens::SPACE_1)
-                            .items_center()
-                            .px(tokens::SPACE_1_5)
-                            .rounded(tokens::RADIUS_SM)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.surface_hover))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.expert_info_open = true;
-                                cx.notify();
-                            }))
-                            .child(status_dot(dot_col))
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .text_color(if err_count > 0 { pal.red } else { muted })
-                                    .child(SharedString::from(label)),
-                            )
-                    })
-                    .child(div().w(px(1.)).h(px(12.)).bg(border))
-                    .child(
-                        h_flex()
-                            .id("status-stats-btn")
-                            .h(px(18.))
-                            .gap(tokens::SPACE_1)
-                            .items_center()
-                            .px(tokens::SPACE_1_5)
-                            .rounded(tokens::RADIUS_SM)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.surface_hover))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.stats_open = true;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .font_family(mono.clone())
-                                    .text_size(tokens::FONT_CAPTION)
-                                    .text_color(muted)
-                                    .child(self.t("status.stats")),
-                            ),
-                    )
-                    .child(div().w(px(1.)).h(px(12.)).bg(border))
+                            .child(self.t("status.stats")),
+                    ),
+            )
+            .when(!self.update_status.is_empty(), |row| {
+                let tip = self.update_status.clone();
+                row.child(div().flex_shrink_0().w(px(1.)).h(px(12.)).bg(border))
                     .child(
                         div()
+                            .id("status-notice")
+                            .flex_shrink(4.0)
+                            .min_w_0()
+                            .truncate()
                             .font_family(mono)
                             .text_size(tokens::FONT_CAPTION)
                             .text_color(muted)
+                            .tooltip(move |window, cx| {
+                                wf_help_tooltip(tip.clone(), pal, window, cx)
+                            })
                             .child(SharedString::from(self.update_status.clone())),
-                    ),
-            )
+                    )
+            })
     }
 
     fn render_node_filter_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -33104,24 +33185,18 @@ impl WirefinApp {
         let mut quick_ifaces: Vec<&InterfaceInfo> = self
             .capture_ifaces
             .iter()
-            .filter(|i| i.is_up && i.is_running && i.has_routable_ip())
-            .take(4)
+            .filter(|i| i.is_active() || i.has_routable_ip())
             .collect();
-        if quick_ifaces.len() < 4 {
-            for iface in &self.capture_ifaces {
-                if quick_ifaces.len() >= 4 {
-                    break;
-                }
-                if !quick_ifaces.iter().any(|q| q.name == iface.name) {
-                    quick_ifaces.push(iface);
-                }
-            }
+        quick_ifaces.sort_by_key(|i| (i.name != self.selected_iface, !i.has_routable_ip()));
+        quick_ifaces.truncate(4);
+        if quick_ifaces.is_empty() {
+            quick_ifaces = self.capture_ifaces.iter().take(4).collect();
         }
 
         let mut iface_list = v_flex().gap_1();
         for (idx, iface) in quick_ifaces.iter().enumerate() {
             let name = iface.name.clone();
-            let label = iface.label.clone();
+            let label = self.routes.label(iface);
             let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             iface_list = iface_list.child(
@@ -33139,6 +33214,8 @@ impl WirefinApp {
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.surface_hover).border_color(pal.border_strong))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.secondary_iface = None;
+                        this.selected_local_ifaces = BTreeSet::from([name.clone()]);
                         this.selected_iface = name.clone();
                         this.capture_perm = check_capture_permission();
                         if !this.capture_perm.is_ready() {
@@ -33572,6 +33649,15 @@ impl Render for WirefinApp {
 
         v_flex()
             .id("wirefin-root")
+            .capture_key_down(cx.listener(|this, _, _, _| this.record_capture_input()))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.record_capture_input()))
+            .on_scroll(cx.listener(|this, _, _, _| this.record_capture_input()))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                // GPUI may replay the last mouse position on redraw.
+                if this.last_pointer.replace(event.position) != Some(event.position) {
+                    this.record_capture_input();
+                }
+            }))
             .key_context(ROOT_CONTEXT)
             .track_focus(&self.focus_handle)
             .relative()
@@ -33671,6 +33757,10 @@ impl Render for WirefinApp {
                     .child(workspace_el)
                     .into_any_element()
             })
+            .when(
+                self.history.saved.is_some() || !self.history.message.is_empty(),
+                |el| el.child(self.history_bar(cx)),
+            )
             .child(self.render_status_bar(cx))
             .when(
                 !is_empty_start && self.ai_open && self.ai_floating && !self.ai_float_dragging,
@@ -34217,10 +34307,6 @@ pub(crate) fn copy_text_to_clipboard(text: &str, cx: &App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
 }
 
-fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
-    wirefin_capture::pick_default_interface(ifaces)
-}
-
 fn load_capture_interfaces() -> Vec<InterfaceInfo> {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
@@ -34762,6 +34848,27 @@ fn format_traffic_mbps(bytes_per_sec: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_changes_coalesce_updates_and_expire_only_probe_ids() {
+        let mut flows = analyze_packets(&wirefin_analyzer::build_demo_packets());
+        let raw_id = flows[0].id;
+        let mut summary = flows[0].clone();
+        summary.id = FlowId(PROBE_FLOW_BASE);
+        let mut pending = ProbeChanges::default();
+        pending.update(summary.clone());
+        pending.update(summary.clone());
+        let delta = pending.finish().unwrap();
+        assert_eq!(delta.updated.len(), 1);
+        flows.extend(delta.updated);
+        let mut pending = ProbeChanges::default();
+        pending.update(summary.clone());
+        pending.remove(summary.id);
+        let delta = pending.finish().unwrap();
+        assert!(delta.updated.is_empty());
+        assert!(delta.expired.contains(&summary.id));
+        assert!(!delta.expired.contains(&raw_id));
+    }
 
     #[test]
     fn extracts_unique_flow_id_mentions_from_ai_prompt() {

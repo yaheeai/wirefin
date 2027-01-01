@@ -583,7 +583,8 @@ mod tests {
                         source: ByteSource::Frame,
                     }],
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(frame),
@@ -630,7 +631,8 @@ mod tests {
                             source: ByteSource::Frame,
                         },
                     ],
-                }],
+                }]
+                .into(),
                 payload_preview: None,
                 curl: None,
                 raw_bytes: Arc::from(raw),
@@ -639,6 +641,7 @@ mod tests {
         };
 
         let flow = FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,
@@ -723,7 +726,8 @@ mod tests {
                         source: ByteSource::Frame,
                     }],
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw_v4),
@@ -772,7 +776,8 @@ mod tests {
                         source: ByteSource::Frame,
                     }],
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw_v6),

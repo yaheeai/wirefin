@@ -290,7 +290,8 @@ pub fn probe_delta_to_flow_chain(
             byte_range: ByteRange::new(0, 0),
             source: ByteSource::Frame,
             fields,
-        }],
+        }]
+        .into(),
         payload_preview: None,
         curl: None,
         raw_bytes: Arc::from([]),
@@ -322,6 +323,7 @@ pub fn probe_delta_to_flow_chain(
 
     FlowChain {
         id: local_flow_id,
+        iface: None,
         key: FlowKey {
             proto,
             client: Endpoint {

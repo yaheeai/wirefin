@@ -1477,7 +1477,8 @@ mod tests {
                 },
                 source: ByteSource::Frame,
                 fields: Vec::new(),
-            }],
+            }]
+            .into(),
             raw_bytes: Arc::from(raw),
             payload_preview: None,
             curl: None,
@@ -1485,6 +1486,7 @@ mod tests {
         };
 
         let flow = FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,

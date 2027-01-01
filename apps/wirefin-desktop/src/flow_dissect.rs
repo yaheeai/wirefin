@@ -889,7 +889,7 @@ pub fn summarize_flow_meta(flow: &FlowChain) -> FlowListMeta {
             http_req_count += 1;
         }
         for pkt in &st.packets {
-            for layer in &pkt.layers {
+            for layer in pkt.layers.iter() {
                 if layer.level != LayerLevel::L7 {
                     continue;
                 }
@@ -954,7 +954,7 @@ pub fn extract_sip_call_ids(flow: &FlowChain) -> Vec<String> {
     let mut call_ids = Vec::new();
     for st in &flow.stages {
         for pkt in &st.packets {
-            for layer in &pkt.layers {
+            for layer in pkt.layers.iter() {
                 if layer.level != LayerLevel::L7 || !layer.title.starts_with("SIP") {
                     continue;
                 }
@@ -1004,7 +1004,7 @@ pub fn extract_rtp_sip_links(flow: &FlowChain) -> (Option<FlowId>, Vec<String>) 
     let mut call_ids = Vec::new();
     for st in &flow.stages {
         for pkt in &st.packets {
-            for layer in &pkt.layers {
+            for layer in pkt.layers.iter() {
                 if layer.level != LayerLevel::L7 {
                     continue;
                 }
@@ -1092,7 +1092,7 @@ fn dns_flow_domains_and_ips(flow: &FlowChain) -> (Vec<String>, Vec<String>) {
     }
     for st in &flow.stages {
         for pkt in &st.packets {
-            for layer in &pkt.layers {
+            for layer in pkt.layers.iter() {
                 if layer.level != LayerLevel::L7 {
                     continue;
                 }
@@ -1276,7 +1276,8 @@ mod tests {
                         source: ByteSource::Frame,
                     },
                 ],
-            }],
+            }]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from(raw),
@@ -1286,6 +1287,7 @@ mod tests {
 
     fn wrap_flow(app_proto: AppProto, packets: Vec<DecodedPacket>) -> FlowChain {
         FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,
@@ -1452,7 +1454,7 @@ mod tests {
     #[test]
     fn correlates_dns_flow_and_detects_pure_ack_and_endpoints() {
         let mut dns_pkt = make_flow_packet(10, Direction::Inbound, 0, 53, 51000, b"");
-        dns_pkt.layers.insert(
+        std::sync::Arc::make_mut(&mut dns_pkt.layers).insert(
             0,
             LayerNode {
                 level: LayerLevel::L7,

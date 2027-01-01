@@ -468,7 +468,7 @@ pub fn parse_packet(
             direction,
             summary,
             pair_id: None,
-            layers: lower.layers_bottom_up,
+            layers: lower.layers_bottom_up.into(),
             payload_preview,
             curl,
             raw_bytes: Arc::clone(&raw.data),

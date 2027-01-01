@@ -1147,7 +1147,7 @@ mod tests {
         let user_mock = MockTransport {
             commands: Mutex::new(Vec::new()),
             uploaded_len: Mutex::new(0),
-            mock_dest: "/home/alice/.local/bin/wirefin-probe".into(),
+            mock_dest: "/srv/fixture/.local/bin/wirefin-probe".into(),
         };
         let (dest, ver) = install_remote_edge_probe(
             &user_mock,
@@ -1158,7 +1158,7 @@ mod tests {
             "test-user",
         )
         .expect("non-root fallback install should succeed");
-        assert_eq!(dest, "/home/alice/.local/bin/wirefin-probe");
+        assert_eq!(dest, "/srv/fixture/.local/bin/wirefin-probe");
         assert_eq!(ver, "wirefin-probe 0.1.12");
         assert_eq!(*user_mock.uploaded_len.lock().unwrap(), 22);
 
@@ -1167,7 +1167,7 @@ mod tests {
             &target,
             &auth,
             RemotePrivilegeMode::Auto,
-            Some("/home/alice/.local/bin/wirefin-probe"),
+            Some("/srv/fixture/.local/bin/wirefin-probe"),
         )
         .expect("user-local uninstall should succeed");
         {
@@ -1178,7 +1178,7 @@ mod tests {
                         && c.contains("/usr/local/bin/wirefin-probe"))
             );
             let uninstall_cmd = cmds.last().unwrap();
-            assert!(uninstall_cmd.contains("/home/alice/.local/bin/wirefin-probe"));
+            assert!(uninstall_cmd.contains("/srv/fixture/.local/bin/wirefin-probe"));
             assert!(!uninstall_cmd.contains("sudo"));
         }
 

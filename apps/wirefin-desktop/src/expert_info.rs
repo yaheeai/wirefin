@@ -113,8 +113,7 @@ impl ExpertSummary {
     }
 }
 
-fn extract_http_error_status(summary: &str) -> Option<u16> {
-    let lower = summary.to_ascii_lowercase();
+fn extract_http_error_status(lower: &str) -> Option<u16> {
     if let Some(pos) = lower.find("http/1.") {
         let code_str = lower[pos..].split_whitespace().nth(1)?;
         if code_str.len() == 3 && code_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -135,8 +134,8 @@ fn is_sip_packet(pkt: &DecodedPacket) -> bool {
         || pkt.summary.starts_with("SIP/2.0 ")
 }
 
-fn extract_sip_error_status(pkt: &DecodedPacket) -> Option<u16> {
-    for layer in &pkt.layers {
+fn extract_sip_error_status(pkt: &DecodedPacket, lower: &str) -> Option<u16> {
+    for layer in pkt.layers.iter() {
         if layer.level == wirefin_core::LayerLevel::L7 && layer.title.starts_with("SIP") {
             for field in &layer.fields {
                 if field.name == "Status"
@@ -148,7 +147,6 @@ fn extract_sip_error_status(pkt: &DecodedPacket) -> Option<u16> {
             }
         }
     }
-    let lower = pkt.summary.to_ascii_lowercase();
     if let Some(pos) = lower.find("sip/2.0 ") {
         let code_str = lower[pos + "sip/2.0 ".len()..].split_whitespace().next()?;
         if code_str.len() == 3 && code_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -180,7 +178,7 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
     let lower = pkt.summary.to_ascii_lowercase();
 
     // 1. Protocol-level errors & warnings
-    if let Some(code) = extract_sip_error_status(pkt) {
+    if let Some(code) = extract_sip_error_status(pkt, &lower) {
         let (severity, title) = if code >= 500 {
             (
                 ExpertSeverity::Error,
@@ -276,7 +274,7 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
             title: crate::tr_fmt!("DNS 错误", "DNS Error"),
             detail: pkt.summary.clone(),
         });
-    } else if let Some(code) = extract_http_error_status(&pkt.summary) {
+    } else if let Some(code) = extract_http_error_status(&lower) {
         let is_5xx = code >= 500;
         findings.push(PacketFinding {
             severity: if is_5xx {
@@ -328,7 +326,7 @@ pub fn diagnose_packet(pkt: &DecodedPacket, flow_duration_ns: u64) -> Vec<Packet
     }
 
     // 2. Derived L3/L4/L7 field anomalies (bad IPv4 checksum, IP fragmentation, expired TLS cert, RTP loss)
-    for layer in &pkt.layers {
+    for layer in pkt.layers.iter() {
         for field in &layer.fields {
             if layer.title.starts_with("IPv4")
                 && field.name == "Header Checksum"
@@ -436,6 +434,27 @@ pub fn highest_packet_severity(
         .map(|f| f.severity)
 }
 
+pub fn flow_counts(flow: &FlowChain) -> (usize, usize, usize) {
+    let (mut errors, mut warnings, mut total) = (0, 0, 0);
+    for stage in &flow.stages {
+        if stage.break_event.is_some() {
+            errors += 1;
+            total += 1;
+        }
+        for pkt in &stage.packets {
+            for finding in diagnose_packet(pkt, flow.duration_ns()) {
+                total += 1;
+                match finding.severity {
+                    ExpertSeverity::Error => errors += 1,
+                    ExpertSeverity::Warning => warnings += 1,
+                    ExpertSeverity::Note => {}
+                }
+            }
+        }
+    }
+    (errors, warnings, total)
+}
+
 pub fn collect_expert_info(flows: &[FlowChain]) -> ExpertSummary {
     let mut summary = ExpertSummary::default();
 
@@ -517,7 +536,7 @@ mod tests {
             direction: dir,
             pair_id: None,
             summary: summary.to_string(),
-            layers: Vec::new(),
+            layers: Default::default(),
             raw_bytes: Arc::from([]),
             payload_preview: None,
             curl: None,
@@ -527,17 +546,32 @@ mod tests {
 
     #[test]
     fn extracts_http_error_codes_only_for_4xx_5xx() {
-        assert_eq!(extract_http_error_status("HTTP/1.1 200 OK"), None);
+        assert_eq!(extract_http_error_status("http/1.1 200 OK"), None);
         assert_eq!(
-            extract_http_error_status("HTTP/1.1 404 Not Found"),
+            extract_http_error_status("http/1.1 404 Not Found"),
             Some(404)
         );
         assert_eq!(
-            extract_http_error_status("HTTP/1.1 502 Bad Gateway"),
+            extract_http_error_status("http/1.1 502 Bad Gateway"),
             Some(502)
         );
     }
 
+    #[test]
+    fn counts_match_full_diagnostics() {
+        let flows = wirefin_analyzer::analyze_packets(&wirefin_analyzer::build_demo_packets());
+        for flow in flows {
+            let expected = collect_expert_info(std::slice::from_ref(&flow));
+            assert_eq!(
+                flow_counts(&flow),
+                (
+                    expected.error_count,
+                    expected.warn_count,
+                    expected.total_count()
+                )
+            )
+        }
+    }
     #[test]
     fn empty_flows_yields_empty_summary() {
         let s = collect_expert_info(&[]);

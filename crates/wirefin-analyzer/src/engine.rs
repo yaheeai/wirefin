@@ -13,13 +13,13 @@ use wirefin_protocol::{
 
 const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
 
+type CaptureKey = (FlowKey, Option<String>, Option<String>);
 struct AnnouncedMedia {
+    iface: Option<String>,
     sip_flow_id: FlowId,
     capture_node: Option<String>,
     endpoint: SdpMediaEndpoint,
 }
-
-type FlowBucketKey = (Option<String>, FlowKey);
 
 struct FlowBuilder {
     id: FlowId,
@@ -30,6 +30,42 @@ struct FlowBuilder {
     packets: Vec<ParsedPacket>,
     process: Option<wirefin_core::ProcessInfo>,
 }
+
+fn new_flow(id: FlowId, canonical: FlowKey, parsed: &ParsedPacket) -> FlowBuilder {
+    let (src, dst, proto) = (parsed.src.unwrap(), parsed.dst.unwrap(), canonical.proto);
+    let is_syn_only = parsed.tcp_flags.is_some_and(|f| f.syn() && !f.ack());
+    // Mid-stream captures may start on a server reply; prefer explicit SIP roles or lower port as server.
+    let (client, server) = if parsed.app_proto == AppProto::Sip {
+        if parsed.l7_meta.sip_method.is_some() {
+            (src, dst)
+        } else if parsed.l7_meta.sip_status.is_some() {
+            (dst, src)
+        } else if src.port < dst.port {
+            (dst, src)
+        } else {
+            (src, dst)
+        }
+    } else if !is_syn_only && src.port < dst.port {
+        (dst, src)
+    } else {
+        (src, dst)
+    };
+    FlowBuilder {
+        id,
+        key: FlowKey {
+            proto,
+            client,
+            server,
+        },
+        client,
+        capture_node: parsed.decoded.capture_node.clone(),
+        packets: Vec::new(),
+        process: None,
+    }
+}
+
+mod rolling;
+pub use rolling::{FlowChanges, LiveAnalyzer};
 
 /// Applies a signed nanosecond clock offset to a raw Unix timestamp without underflow.
 pub fn apply_clock_offset_ns(ts_ns: u64, offset_ns: i64) -> u64 {
@@ -160,11 +196,11 @@ pub fn estimate_dual_vantage_clock_offsets(flows: &[FlowChain]) -> HashMap<Strin
 /// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
 /// TCP derived analysis, L7 RTT linkage, SDP -> RTP correlation, and break-event diagnostics.
 ///
-/// Flows are partitioned by `(capture_node, FlowKey)` so dual-vantage multi-node captures of
+/// Flows are partitioned by `(FlowKey, iface, capture_node)` so dual-vantage multi-node captures of
 /// the same 5-tuple never collide or produce false TCP retransmission/out-of-order alerts.
 pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
-    let mut order: Vec<FlowBucketKey> = Vec::new();
-    let mut builders: HashMap<FlowBucketKey, FlowBuilder> = HashMap::new();
+    let mut order: Vec<CaptureKey> = Vec::new();
+    let mut builders: HashMap<CaptureKey, FlowBuilder> = HashMap::new();
     let mut next_flow_id = 1u64;
     let mut announced_media: Vec<AnnouncedMedia> = Vec::new();
 
@@ -181,41 +217,13 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             server: dst,
         }
         .canonical();
-        let bucket_key: FlowBucketKey = (raw.capture_node.clone(), canonical);
+        let bucket_key: CaptureKey = (canonical, raw.iface.clone(), raw.capture_node.clone());
 
         let builder = builders.entry(bucket_key.clone()).or_insert_with(|| {
             let id = FlowId(next_flow_id);
             next_flow_id += 1;
             order.push(bucket_key);
-            let is_syn_only = parsed.tcp_flags.is_some_and(|f| f.syn() && !f.ack());
-            // Mid-stream captures may start on a server reply; prefer explicit SIP roles or lower port as server.
-            let (client, server) = if parsed.app_proto == AppProto::Sip {
-                if parsed.l7_meta.sip_method.is_some() {
-                    (src, dst)
-                } else if parsed.l7_meta.sip_status.is_some() {
-                    (dst, src)
-                } else if src.port < dst.port {
-                    (dst, src)
-                } else {
-                    (src, dst)
-                }
-            } else if !is_syn_only && src.port < dst.port {
-                (dst, src)
-            } else {
-                (src, dst)
-            };
-            FlowBuilder {
-                id,
-                key: FlowKey {
-                    proto,
-                    client,
-                    server,
-                },
-                capture_node: raw.capture_node.clone(),
-                client,
-                packets: Vec::new(),
-                process: None,
-            }
+            new_flow(id, canonical, &parsed)
         });
 
         if !parsed.l7_meta.sip_sdp_media.is_empty() {
@@ -223,6 +231,7 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             let sip_node = builder.capture_node.clone();
             for ep in &parsed.l7_meta.sip_sdp_media {
                 announced_media.push(AnnouncedMedia {
+                    iface: raw.iface.clone(),
                     sip_flow_id,
                     capture_node: sip_node.clone(),
                     endpoint: ep.clone(),
@@ -240,7 +249,9 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
     let mut flows = Vec::with_capacity(order.len());
     for key in order {
         if let Some(builder) = builders.remove(&key) {
-            flows.push(finalize_flow(builder, &mut next_stage_id));
+            let mut flow = finalize_flow(builder, &mut next_stage_id);
+            flow.iface = key.1;
+            flows.push(flow);
         }
     }
 
@@ -708,7 +719,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                 && let Some(l4) = pkt
                     .decoded
                     .layers
-                    .iter_mut()
+                    .iter()
                     .find(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"))
             {
                 let base_ack = if is_client {
@@ -726,11 +737,9 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                         source: ByteSource::Frame,
                     });
                 }
-                l4.fields.extend(derived_fields);
-            } else if !derived_fields.is_empty()
-                && let Some(l4) = pkt
-                    .decoded
-                    .layers
+            }
+            if !derived_fields.is_empty()
+                && let Some(l4) = std::sync::Arc::make_mut(&mut pkt.decoded.layers)
                     .iter_mut()
                     .find(|l| l.level == LayerLevel::L4 && l.title.starts_with("TCP"))
             {
@@ -998,9 +1007,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
                     || pkt.l7_meta.sip_status.is_some();
                 if is_resp
                     && req_frame != pkt.decoded.frame_no
-                    && let Some(l7) = pkt
-                        .decoded
-                        .layers
+                    && let Some(l7) = std::sync::Arc::make_mut(&mut pkt.decoded.layers)
                         .iter_mut()
                         .find(|l| l.level == LayerLevel::L7)
                 {
@@ -1157,6 +1164,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     };
 
     let mut flow = FlowChain {
+        iface: None,
         id: builder.id,
         key: builder.key,
         app_proto,
@@ -1324,7 +1332,8 @@ fn find_matching_sdp_media<'a>(
     announced
         .iter()
         .find(|m| {
-            m.capture_node == flow.capture_node
+            m.iface == flow.iface
+                && m.capture_node == flow.capture_node
                 && m.endpoint.is_tcp == is_tcp
                 && m.endpoint.port > 0
                 && m.endpoint.ip.is_some_and(|ip| {
@@ -1334,7 +1343,10 @@ fn find_matching_sdp_media<'a>(
         })
         .or_else(|| {
             announced.iter().find(|m| {
-                m.endpoint.is_tcp == is_tcp
+                m.capture_node != flow.capture_node
+                    && m.capture_node.is_some()
+                    && flow.capture_node.is_some()
+                    && m.endpoint.is_tcp == is_tcp
                     && m.endpoint.port > 0
                     && m.endpoint.ip.is_some_and(|ip| {
                         (ip == c.ip && m.endpoint.port == c.port)
@@ -1344,7 +1356,9 @@ fn find_matching_sdp_media<'a>(
         })
         .or_else(|| {
             announced.iter().find(|m| {
-                m.endpoint.is_tcp == is_tcp
+                m.iface == flow.iface
+                    && m.capture_node == flow.capture_node
+                    && m.endpoint.is_tcp == is_tcp
                     && m.endpoint.port > 0
                     && m.endpoint.ip.is_none()
                     && (m.endpoint.port == c.port || m.endpoint.port == s.port)
@@ -1461,7 +1475,9 @@ fn correlate_rtp_flows(flows: &mut [FlowChain], announced: &[AnnouncedMedia]) {
                 pkt.summary = parsed.summary;
                 // Update L1 Protocols in Frame to append rtp/rtcp if not already present.
                 let proto_tag = if parsed.is_rtcp { "rtcp" } else { "rtp" };
-                if let Some(l1) = pkt.layers.iter_mut().find(|l| l.level == LayerLevel::L1)
+                if let Some(l1) = std::sync::Arc::make_mut(&mut pkt.layers)
+                    .iter_mut()
+                    .find(|l| l.level == LayerLevel::L1)
                     && let Some(pf) = l1
                         .fields
                         .iter_mut()
@@ -1472,7 +1488,7 @@ fn correlate_rtp_flows(flows: &mut [FlowChain], announced: &[AnnouncedMedia]) {
                     pf.value.push_str(proto_tag);
                 }
                 // Prepend L7 RTP/RTCP layer at top (strictly L7 -> L4 -> L3 -> L2 -> L1).
-                pkt.layers.insert(0, parsed.layer);
+                std::sync::Arc::make_mut(&mut pkt.layers).insert(0, parsed.layer);
             }
         }
 
@@ -1503,10 +1519,15 @@ fn correlate_rtp_flows(flows: &mut [FlowChain], announced: &[AnnouncedMedia]) {
             );
             for stage in &mut flow.stages {
                 for pkt in &mut stage.packets {
-                    if let Some(l7) = pkt.layers.iter_mut().find(|l| {
-                        l.level == LayerLevel::L7
-                            && (l.title.starts_with("RTP") || l.title.starts_with("TCP/RTP"))
-                    }) {
+                    if let Some(l7) =
+                        std::sync::Arc::make_mut(&mut pkt.layers)
+                            .iter_mut()
+                            .find(|l| {
+                                l.level == LayerLevel::L7
+                                    && (l.title.starts_with("RTP")
+                                        || l.title.starts_with("TCP/RTP"))
+                            })
+                    {
                         l7.fields.push(FieldSpan {
                             name: "RTP Stream Stats".to_string(),
                             value: stats_line.clone(),

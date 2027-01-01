@@ -215,7 +215,7 @@ impl FlowFilter {
                     if pkt.summary.to_ascii_lowercase().contains(&query) {
                         return true;
                     }
-                    for layer in &pkt.layers {
+                    for layer in pkt.layers.iter() {
                         if matches!(
                             layer.level,
                             crate::model::LayerLevel::L7

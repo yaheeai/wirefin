@@ -16,7 +16,7 @@ use wirefin_analyzer::{
     format_flow_report, read_capture_with_secrets, write_pcapng, write_pcapng_with_dsb,
 };
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use wirefin_capture::{CaptureConfig, CaptureStatus, PacketSource};
+use wirefin_capture::{CaptureStatus, PacketSource};
 use wirefin_capture::{
     EbpfTlsStack, OpenSshCliTransport, RemoteCaptureConfig, RemoteEbpfConfig, RemotePacketSource,
     RemotePrivilegeMode, SshRuntimeAuth, SshTargetConfig, check_capture_permission,
@@ -230,7 +230,7 @@ enum Commands {
     },
     /// 使用 Wirefin 核心（原生 libpcap 或零部署远端 SSH tcpdump）自主抓包并输出会话链分析报告。
     Capture {
-        /// 抓包网卡名（本机如 en0/lo0；远端 SSH 默认 any，也可指定 eth0/ens192）
+        /// 抓包网卡名（本机默认按路由推荐，可用 utun3,en1 联合抓包；远端 SSH 默认 any，也可指定 eth0/ens192）
         #[arg(long)]
         iface: Option<String>,
         /// 抓包持续秒数
@@ -560,7 +560,7 @@ fn main() {
                 )
             } else {
                 run_capture(
-                    iface.as_deref().unwrap_or("en0"),
+                    iface.as_deref(),
                     duration,
                     filter.as_deref().unwrap_or("not port 5353"),
                     snaplen.unwrap_or(65_535),
@@ -1395,7 +1395,7 @@ fn run_remote_ssh_capture(
 }
 
 fn run_capture(
-    iface: &str,
+    iface: Option<&str>,
     duration_secs: u64,
     filter: &str,
     snaplen: u32,
@@ -1408,14 +1408,20 @@ fn run_capture(
     }
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     {
-        let cfg = CaptureConfig {
-            iface: iface.to_string(),
-            bpf_filter: filter.to_string(),
-            snaplen,
-            promisc: false,
+        let auto;
+        let iface = if let Some(s) = iface {
+            s
+        } else {
+            auto = wirefin_capture::routes::Routes::probe()
+                .recommend(&wirefin_capture::list_live_interfaces()?);
+            &auto
         };
-        let mut source = wirefin_capture::LibpcapSource::new(cfg);
-        source.start()?;
+        let mut source = wirefin_capture::local::LocalSources::start(
+            iface.split(',').map(|s| s.trim().to_string()).collect(),
+            filter.to_string(),
+            snaplen,
+            false,
+        )?;
         audit_event(
             "capture.local.start",
             LogLevel::Info,
@@ -1427,41 +1433,24 @@ fn run_capture(
             ],
         );
         eprintln!(
-            "Capturing on {} (DLT={}) for {}s with filter '{}'...",
-            iface,
-            source.link_type().to_dlt(),
-            duration_secs,
-            filter
+            "Capturing on {} for {}s with filter '{}'...",
+            iface, duration_secs, filter
         );
 
         let deadline = Instant::now() + Duration::from_secs(duration_secs.max(1));
         let mut packets = Vec::new();
         let mut capture_error: Option<String> = None;
         while Instant::now() < deadline {
-            let batch = source.poll_batch(256);
-            let was_empty = batch.is_empty();
-            if !was_empty {
-                packets.extend(batch);
-            }
-            match source.status() {
-                CaptureStatus::Running | CaptureStatus::Paused => {
-                    if was_empty {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                }
-                CaptureStatus::Error(msg) => {
-                    capture_error = Some(msg.clone());
+            match source.poll() {
+                Ok((batch, _)) if batch.is_empty() => thread::sleep(Duration::from_millis(4)),
+                Ok((batch, _)) => packets.extend(batch),
+                Err(e) => {
+                    capture_error = Some(e);
                     break;
                 }
-                CaptureStatus::PermissionRequired { hint } => {
-                    capture_error = Some(hint.clone());
-                    break;
-                }
-                CaptureStatus::Stopped | CaptureStatus::Idle => break,
             }
         }
-        source.stop();
-
+        drop(source);
         if let Some(err) = capture_error {
             if packets.is_empty() {
                 return Err(format!("Live capture aborted on '{iface}': {err}").into());

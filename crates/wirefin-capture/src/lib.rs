@@ -8,6 +8,11 @@
 
 #[cfg(feature = "ebpf-remote")]
 pub mod ebpf_remote;
+#[cfg(all(
+    feature = "local-pcap",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+pub mod local;
 #[cfg(all(feature = "local-pcap", any(target_os = "macos", target_os = "linux")))]
 pub mod macos;
 pub mod pcap_stream;
@@ -17,6 +22,7 @@ pub mod probe_remote;
 pub mod proc_macos;
 pub mod remote;
 pub mod replay;
+pub mod routes;
 pub mod source;
 #[cfg(feature = "ssh-cli")]
 pub mod ssh_cli;

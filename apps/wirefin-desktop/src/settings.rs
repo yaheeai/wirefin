@@ -136,6 +136,9 @@ pub struct SavedSshHost {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub capture_eco: bool,
+    pub history_enabled: bool,
+    pub history_mb: u32,
     pub theme: ThemePreference,
     pub language: LanguagePreference,
     #[serde(default)]
@@ -167,6 +170,9 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            capture_eco: false,
+            history_enabled: false,
+            history_mb: 100,
             theme: ThemePreference::default(),
             language: LanguagePreference::default(),
             update_feed_url: String::new(),
@@ -195,7 +201,9 @@ impl AppSettings {
         let Ok(content) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&content).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&content).unwrap_or_default();
+        settings.history_mb = settings.history_mb.clamp(1, 2048);
+        settings
     }
 
     pub fn save(&self) -> Result<PathBuf, String> {
@@ -265,6 +273,9 @@ mod tests {
     #[test]
     fn settings_round_trip_json() {
         let s = AppSettings {
+            capture_eco: false,
+            history_enabled: false,
+            history_mb: 100,
             theme: ThemePreference::Light,
             language: LanguagePreference::EnUs,
             update_feed_url: "https://example.com/wirefin/latest.json".to_string(),
@@ -331,6 +342,10 @@ mod tests {
     fn old_settings_json_without_update_feed_url_deserializes() {
         let raw = r#"{"theme":"dark","language":"zh-cn"}"#;
         let parsed: AppSettings = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.history_mb, 100);
+        assert!(!parsed.history_enabled);
+        let enabled: AppSettings = serde_json::from_str(r#"{"history_enabled":true}"#).unwrap();
+        assert!(enabled.history_enabled);
         assert_eq!(parsed.theme, ThemePreference::Dark);
         assert_eq!(parsed.language, LanguagePreference::ZhCn);
         assert!(parsed.update_feed_url.is_empty());

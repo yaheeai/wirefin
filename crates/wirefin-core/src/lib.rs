@@ -55,6 +55,7 @@ mod tests {
         severity: Severity,
     ) -> FlowChain {
         FlowChain {
+            iface: None,
             id: FlowId(id),
             key: FlowKey {
                 proto: TransportProto::Tcp,
@@ -133,7 +134,8 @@ mod tests {
                     source: ByteSource::Frame,
                     fields: Vec::new(),
                 },
-            ],
+            ]
+            .into(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from([0u8; 16]),
@@ -209,7 +211,8 @@ mod tests {
                         byte_range: ByteRange::new(10, 31),
                         source: ByteSource::Frame,
                     }],
-                }],
+                }]
+                .into(),
                 payload_preview: None,
                 curl: None,
                 raw_bytes: Arc::from([0u8; 64]),
@@ -232,6 +235,11 @@ mod tests {
         assert!(!node_filter.matches(&f1));
         node_filter.clear_all();
         assert!(!node_filter.has_active_chips());
+        node_flow.iface = Some("private-interface".into());
+        node_filter.search_text = "private-interface".into();
+        assert!(!node_filter.matches(&node_flow));
+        node_filter.search_text = "order-02".into();
+        assert!(node_filter.matches(&node_flow));
     }
 
     #[test]

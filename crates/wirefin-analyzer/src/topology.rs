@@ -3001,7 +3001,7 @@ mod tests {
             direction: Direction::Outbound,
             summary: "[SYN]".to_string(),
             pair_id: None,
-            layers: Vec::new(),
+            layers: Arc::default(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from([]),
@@ -3022,13 +3022,14 @@ mod tests {
                 "OK".to_string()
             },
             pair_id: None,
-            layers: Vec::new(),
+            layers: Arc::default(),
             payload_preview: None,
             curl: None,
             raw_bytes: Arc::from([]),
             capture_node: capture_node.map(str::to_string),
         };
         FlowChain {
+            iface: None,
             id: FlowId(id),
             key: FlowKey {
                 proto: if proto == AppProto::Dns {

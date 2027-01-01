@@ -250,7 +250,7 @@ pub struct DecodedPacket {
     /// Request/response or handshake pair ID for hover highlight and `↔ #N` jumps.
     pub pair_id: Option<u64>,
     /// Layers ordered strictly top-down: `L7 -> L4 -> L3 -> L2 -> L1`.
-    pub layers: Vec<LayerNode>,
+    pub layers: Arc<Vec<LayerNode>>,
     pub payload_preview: Option<String>,
     /// Pre-formatted cURL command when this packet carries a complete HTTP request.
     pub curl: Option<String>,
@@ -265,7 +265,7 @@ impl DecodedPacket {
     /// Unlike the HTML prototype (which skipped the last layer `L1`), this checks every
     /// frame-backed layer from `L7` down through `L1`.
     pub fn resolve_hex_offset(&self, offset: usize) -> Option<HexHit> {
-        for layer in &self.layers {
+        for layer in self.layers.iter() {
             if layer.source != ByteSource::Frame {
                 continue;
             }

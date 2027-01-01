@@ -1,7 +1,8 @@
 //! Native macOS `libproc` socket-to-process attribution (zero external `lsof` subprocess).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_int, c_void};
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use wirefin_core::{LinkType, ProcessInfo};
@@ -52,10 +53,28 @@ unsafe extern "C" {
     fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
 }
 
-/// Snapshot mapping `(ip_proto, local_port)` and `(ip_proto, local_port, remote_port)` to process metadata.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+struct Socket {
+    protocol: u8,
+    local: SocketAddr,
+    peer: SocketAddr,
+}
+
+impl Socket {
+    fn reverse(self) -> Self {
+        Self {
+            local: self.peer,
+            peer: self.local,
+            ..self
+        }
+    }
+}
+
+/// Local socket owners, keyed by protocol and both endpoints for connected sockets.
 #[derive(Debug)]
 pub struct ProcessIndex {
-    exact: HashMap<(u8, u16, u16), ProcessInfo>,
+    connected: HashMap<Socket, Option<ProcessInfo>>,
+    listeners: HashSet<SocketAddr>,
     by_local: HashMap<(u8, u16), ProcessInfo>,
     last_refresh: Option<Instant>,
     refresh_interval: Duration,
@@ -70,7 +89,8 @@ impl Default for ProcessIndex {
 impl ProcessIndex {
     pub fn new(refresh_interval: Duration) -> Self {
         Self {
-            exact: HashMap::new(),
+            connected: HashMap::new(),
+            listeners: HashSet::new(),
             by_local: HashMap::new(),
             last_refresh: None,
             refresh_interval,
@@ -88,10 +108,15 @@ impl ProcessIndex {
 
     /// Refreshes the socket-to-process snapshot if the cache interval has elapsed.
     pub fn refresh_if_stale(&mut self) {
+        self.refresh_after(self.refresh_interval);
+    }
+
+    /// Allows the desktop worker to trade attribution freshness for less background work.
+    pub fn refresh_after(&mut self, interval: Duration) {
         let now = Instant::now();
         let due = self
             .last_refresh
-            .map(|t| now.duration_since(t) >= self.refresh_interval)
+            .map(|t| now.duration_since(t) >= interval)
             .unwrap_or(true);
         if due {
             self.refresh();
@@ -101,7 +126,8 @@ impl ProcessIndex {
 
     /// Forces an immediate scan of all accessible PIDs and their INET TCP/UDP sockets.
     pub fn refresh(&mut self) {
-        let mut exact = HashMap::new();
+        let mut connected = HashMap::new();
+        let mut listeners = HashSet::new();
         let mut by_local = HashMap::new();
 
         for pid in list_pids() {
@@ -115,14 +141,21 @@ impl ProcessIndex {
             let Some(info) = read_process_info(pid) else {
                 continue;
             };
-            for (proto, lport, fport) in sockets {
+            for socket in sockets {
+                let proto = socket.protocol;
+                let lport = socket.local.port();
                 if lport == 0 {
                     continue;
                 }
-                if fport != 0 {
-                    exact
-                        .entry((proto, lport, fport))
-                        .or_insert_with(|| info.clone());
+                if socket.peer.port() != 0 {
+                    let owner = connected
+                        .entry(socket)
+                        .or_insert_with(|| Some(info.clone()));
+                    if owner.as_ref().is_some_and(|p| p.pid != info.pid) {
+                        *owner = None;
+                    }
+                } else if proto == IPPROTO_TCP {
+                    listeners.insert(socket.local);
                 }
                 by_local
                     .entry((proto, lport))
@@ -130,17 +163,27 @@ impl ProcessIndex {
             }
         }
 
-        self.exact = exact;
+        self.connected = connected;
+        self.listeners = listeners;
         self.by_local = by_local;
     }
 
     /// Looks up the owning process for a `(proto, src_port, dst_port)` tuple in either direction.
     pub fn lookup(&self, proto: u8, src_port: u16, dst_port: u16) -> Option<ProcessInfo> {
-        if let Some(p) = self.exact.get(&(proto, src_port, dst_port)) {
-            return Some(p.clone());
+        for (local, peer) in [(src_port, dst_port), (dst_port, src_port)] {
+            let mut candidates = self.connected.iter().filter(|(s, _)| {
+                s.protocol == proto && s.local.port() == local && s.peer.port() == peer
+            });
+            if let Some((_, owner)) = candidates.next() {
+                return if candidates.all(|(_, p)| p == owner) {
+                    owner.clone()
+                } else {
+                    None
+                };
+            }
         }
-        if let Some(p) = self.exact.get(&(proto, dst_port, src_port)) {
-            return Some(p.clone());
+        if proto == IPPROTO_TCP {
+            return None;
         }
         if let Some(p) = self.by_local.get(&(proto, src_port)) {
             return Some(p.clone());
@@ -150,8 +193,69 @@ impl ProcessIndex {
 
     /// Extracts L3/L4 protocol and ports from a raw captured frame and resolves its owning process.
     pub fn lookup_for_frame(&self, frame: &[u8], link_type: LinkType) -> Option<ProcessInfo> {
-        let (proto, sport, dport) = extract_ports(frame, link_type)?;
-        self.lookup(proto, sport, dport)
+        let (socket, _) = frame_socket(frame, link_type)?;
+        let reverse = socket.reverse();
+        // On loopback both ends are local. The listening side is not the requesting app.
+        if socket.protocol == IPPROTO_TCP
+            && (socket.local.ip() == socket.peer.ip()
+                || (socket.local.ip().is_loopback() && socket.peer.ip().is_loopback()))
+        {
+            let listening = |addr: SocketAddr| {
+                self.listeners.contains(&addr)
+                    || self.listeners.contains(&SocketAddr::new(
+                        if addr.is_ipv4() {
+                            std::net::Ipv4Addr::UNSPECIFIED.into()
+                        } else {
+                            std::net::Ipv6Addr::UNSPECIFIED.into()
+                        },
+                        addr.port(),
+                    ))
+            };
+            if listening(socket.peer) {
+                return self.connected.get(&socket).cloned().flatten();
+            }
+            if listening(socket.local) {
+                return self.connected.get(&reverse).cloned().flatten();
+            }
+        }
+        if let Some(owner) = self
+            .connected
+            .get(&socket)
+            .or_else(|| self.connected.get(&reverse))
+        {
+            return owner.clone();
+        }
+        if socket.protocol == IPPROTO_UDP {
+            return self
+                .by_local
+                .get(&(IPPROTO_UDP, socket.local.port()))
+                .or_else(|| self.by_local.get(&(IPPROTO_UDP, socket.peer.port())))
+                .cloned();
+        }
+        None
+    }
+
+    pub fn has_syn(packets: &[wirefin_core::RawPacket]) -> bool {
+        packets
+            .iter()
+            .any(|p| frame_socket(&p.data, p.link_type).is_some_and(|(_, syn)| syn))
+    }
+
+    /// Refresh on new TCP handshakes, with a cap on expensive libproc scans.
+    pub fn refresh_for_batch(&mut self, packets: &[wirefin_core::RawPacket], interval: Duration) {
+        let min_interval = if interval > Duration::from_secs(1) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(100)
+        };
+        if self
+            .last_refresh
+            .is_some_and(|last| last.elapsed() < min_interval)
+        {
+            return;
+        }
+        let has_syn = Self::has_syn(packets);
+        self.refresh_after(if has_syn { min_interval } else { interval });
     }
 }
 
@@ -174,7 +278,7 @@ fn list_pids() -> Vec<c_int> {
     pids
 }
 
-fn list_pid_sockets(pid: c_int) -> Vec<(u8, u16, u16)> {
+fn list_pid_sockets(pid: c_int) -> Vec<Socket> {
     // SAFETY: Passing NULL queries the FD list buffer size for `pid`.
     let needed = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     if needed <= 0 {
@@ -236,7 +340,22 @@ fn list_pid_sockets(pid: c_int) -> Vec<(u8, u16, u16)> {
         };
         let fport_raw = read_i32_ne(&sock_buf, OFF_SOI_PROTO + OFF_IN_FPORT) as u16;
         let lport_raw = read_i32_ne(&sock_buf, OFF_SOI_PROTO + OFF_IN_LPORT) as u16;
-        out.push((proto, u16::from_be(lport_raw), u16::from_be(fport_raw)));
+        // in_sockinfo: vflag at 24, foreign/local address unions at 32/48.
+        // IPv4 occupies the last four bytes of each in4in6_addr.
+        let inet = &sock_buf[OFF_SOI_PROTO..];
+        let addr = |offset: usize| -> IpAddr {
+            if inet[24] & 1 != 0 {
+                IpAddr::from(<[u8; 4]>::try_from(&inet[offset + 12..offset + 16]).unwrap())
+            } else {
+                IpAddr::from(<[u8; 16]>::try_from(&inet[offset..offset + 16]).unwrap())
+                    .to_canonical()
+            }
+        };
+        out.push(Socket {
+            protocol: proto,
+            local: SocketAddr::new(addr(48), u16::from_be(lport_raw)),
+            peer: SocketAddr::new(addr(32), u16::from_be(fport_raw)),
+        });
     }
     out
 }
@@ -305,7 +424,7 @@ fn read_i32_ne(buf: &[u8], offset: usize) -> i32 {
 }
 
 /// Lightweight L2/L3/L4 port extractor for process attribution during live capture.
-fn extract_ports(frame: &[u8], link_type: LinkType) -> Option<(u8, u16, u16)> {
+fn frame_socket(frame: &[u8], link_type: LinkType) -> Option<(Socket, bool)> {
     let (l3_offset, is_v6_hint) = match link_type {
         LinkType::Ethernet => {
             if frame.len() < 14 {
@@ -409,7 +528,7 @@ fn extract_ports(frame: &[u8], link_type: LinkType) -> Option<(u8, u16, u16)> {
     };
 
     let l3 = frame.get(l3_offset..)?;
-    let (proto, l4) = if !is_v6_hint {
+    let (proto, l4, src, dst) = if !is_v6_hint {
         if l3.len() < 20 {
             return None;
         }
@@ -417,12 +536,25 @@ fn extract_ports(frame: &[u8], link_type: LinkType) -> Option<(u8, u16, u16)> {
         if ihl < 20 || l3.len() < ihl {
             return None;
         }
-        (l3[9], &l3[ihl..])
+        if u16::from_be_bytes([l3[6], l3[7]]) & 0x1fff != 0 {
+            return None;
+        }
+        (
+            l3[9],
+            &l3[ihl..],
+            IpAddr::from(<[u8; 4]>::try_from(&l3[12..16]).ok()?),
+            IpAddr::from(<[u8; 4]>::try_from(&l3[16..20]).ok()?),
+        )
     } else {
         if l3.len() < 40 {
             return None;
         }
-        (l3[6], &l3[40..])
+        (
+            l3[6],
+            &l3[40..],
+            IpAddr::from(<[u8; 16]>::try_from(&l3[8..24]).ok()?),
+            IpAddr::from(<[u8; 16]>::try_from(&l3[24..40]).ok()?),
+        )
     };
 
     if (proto != IPPROTO_TCP && proto != IPPROTO_UDP) || l4.len() < 4 {
@@ -430,5 +562,82 @@ fn extract_ports(frame: &[u8], link_type: LinkType) -> Option<(u8, u16, u16)> {
     }
     let sport = u16::from_be_bytes([l4[0], l4[1]]);
     let dport = u16::from_be_bytes([l4[2], l4[3]]);
-    Some((proto, sport, dport))
+    let syn = proto == IPPROTO_TCP && l4.get(13).is_some_and(|flags| flags & 0x12 == 0x02);
+    Some((
+        Socket {
+            protocol: proto,
+            local: SocketAddr::new(src, sport),
+            peer: SocketAddr::new(dst, dport),
+        },
+        syn,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(pid: u32) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            name: format!("process{pid}"),
+            exe_path: None,
+        }
+    }
+
+    fn frame(src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 40];
+        bytes[0] = 0x45;
+        bytes[9] = IPPROTO_TCP;
+        bytes[12..16].copy_from_slice(&src);
+        bytes[16..20].copy_from_slice(&dst);
+        bytes[20..22].copy_from_slice(&sport.to_be_bytes());
+        bytes[22..24].copy_from_slice(&dport.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn connected_tcp_requires_both_ips_and_ports() {
+        let mut idx = ProcessIndex::default();
+        let local = [10, 0, 0, 2];
+        let a = [192, 0, 2, 1];
+        let b = [192, 0, 2, 2];
+        for (peer, pid) in [(a, 1), (b, 2)] {
+            let (socket, _) =
+                frame_socket(&frame(local, peer, 51515, 443), LinkType::RawIp).unwrap();
+            idx.connected.insert(socket, Some(owner(pid)));
+        }
+        assert_eq!(
+            idx.lookup_for_frame(&frame(a, local, 443, 51515), LinkType::RawIp),
+            Some(owner(1))
+        );
+        assert_eq!(
+            idx.lookup_for_frame(&frame(local, b, 51515, 443), LinkType::RawIp),
+            Some(owner(2))
+        );
+        assert_eq!(
+            idx.lookup_for_frame(&frame(local, [192, 0, 2, 3], 51515, 443), LinkType::RawIp),
+            None
+        );
+        assert!(idx.lookup(IPPROTO_TCP, 51515, 443).is_none());
+    }
+
+    #[test]
+    fn loopback_never_falls_back_to_listener() {
+        let mut idx = ProcessIndex::default();
+        let ip = [127, 0, 0, 1];
+        let outgoing = frame(ip, ip, 51515, 8080);
+        let incoming = frame(ip, ip, 8080, 51515);
+        let (socket, _) = frame_socket(&outgoing, LinkType::RawIp).unwrap();
+        idx.listeners.insert(socket.peer);
+        idx.connected.insert(socket.reverse(), Some(owner(2)));
+        assert!(idx.lookup_for_frame(&outgoing, LinkType::RawIp).is_none());
+        idx.connected.insert(socket, Some(owner(1)));
+        for bytes in [incoming, outgoing] {
+            assert_eq!(
+                idx.lookup_for_frame(&bytes, LinkType::RawIp),
+                Some(owner(1))
+            );
+        }
+    }
 }

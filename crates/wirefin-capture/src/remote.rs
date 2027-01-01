@@ -1227,11 +1227,8 @@ impl PacketSource for RemotePacketSource {
         let queue = Arc::clone(&self.queue);
         let keylog_queue = Arc::clone(&self.keylog_queue);
         let shared_status = Arc::clone(&self.shared_status);
-        let iface_label = Some(format!(
-            "{}:{}",
-            self.config.target.effective_label(),
-            self.config.iface
-        ));
+        // Keep the host identity in capture_node and interface names independently filterable.
+        let iface_label = Some(parse_remote_iface_list(&self.config.iface).join(","));
         let capture_node = self.node_label.clone();
         let stderr_tail = stream.stderr_tail;
         self.bytes_received.store(0, Ordering::Relaxed);
@@ -1693,6 +1690,8 @@ WF_TCPDUMP_D_END
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(received.len(), 2);
+        assert_eq!(received[0].iface.as_deref(), Some("eth0"));
+        assert_eq!(received[0].capture_node.as_deref(), Some("root@192.0.2.1"));
         assert_eq!(received[0].data.as_ref(), &[0xaa, 0xbb, 0xcc, 0]);
         assert_eq!(received[1].data.as_ref(), &[0xaa, 0xbb, 0xcc, 1]);
         assert_eq!(src.bytes_received(), sample_classic_pcap().len() as u64);
