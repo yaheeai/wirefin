@@ -64,7 +64,7 @@
   - 支持 `SSLKEYLOGFILE`、PCAPNG DSB 内嵌密钥、Linux eBPF 实时提取密钥及国密 **TLCP**（`SM2` 静态密钥 / `SM4-CBC` / `SM4-GCM`），解密明文自动重新进入全部 L7 解析器。
 - **双模式 MCP 服务（19 个取证、链路追踪、拓扑与无头抓包工具）**
   - **免启动 `stdio` 模式**：零端口按需拉起，无需打开桌面端即可分析离线 `.pcap / .pcapng`、查询跨流 Trace 瀑布（`list_traces`、`get_trace_waterfall`）、**获取服务/节点调用拓扑**（`get_service_topology`），并支持 **4 个无头实时抓包工具**（`list_interfaces`、`capture_live`、`start_capture`、`stop_capture`）。
-  - **本地回环实时 `Streamable HTTP` 模式**：强制仅监听 `127.0.0.1` / `::1`（拒绝 `0.0.0.0`），内置 `Host`/`Origin` DNS Rebinding 防护与可选 Bearer Token，实时同步桌面抓包流与 TLS/TLCP 解密明文。
+  - **本地回环实时 `Streamable HTTP` 模式**：强制仅监听 `127.0.0.1` / `::1`（拒绝 `0.0.0.0`），内置 `Host`/`Origin` DNS Rebinding 防护与强制 Bearer 认证，实时同步桌面抓包流与 TLS/TLCP 解密明文。
   - **一键接入本机 AI 客户端**：内置自动识别、配置预览与一键安装/卸载，覆盖 **DeepSeek Harness (DSH)**、**Claude Code**、**Cursor**、**Codex**、**Gemini CLI**、**Antigravity** 与 **Claude Desktop**，并附 [scripts/install-mcp.sh](scripts/install-mcp.sh)。
 - **内置自主下钻 AI 助手、企业级脱敏与本地审计日志**
   - 兼容 **OpenAI** / **Anthropic** / **Gemini** / **Responses** 4 种 API 协议及本机已安装的 CLI Agent，支持思维链自动折叠、拖拽会话/请求或 `#流ID` 引用与自主调用本地只读取证工具。
@@ -176,7 +176,6 @@ wirefin mcp --stdio --file fixtures/demo.pcapng
 
 # 模式二：本地回环实时 Streamable HTTP（强制仅绑定 127.0.0.1 / ::1）
 wirefin mcp --http 127.0.0.1:17890
-wirefin mcp --http 127.0.0.1:17890 --token "<your-secret-token>"
 ```
 
 ## CLI 常用命令

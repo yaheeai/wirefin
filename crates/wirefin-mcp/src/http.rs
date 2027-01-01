@@ -83,6 +83,13 @@ impl HttpMcpHandle {
     /// Binds to a loopback address and starts serving Streamable HTTP MCP requests in the background.
     pub fn start(server: Arc<Mutex<McpServer>>, config: HttpMcpConfig) -> Result<Self, String> {
         let ip = validate_loopback_host(&config.host)?;
+        let auth_token = config
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or("HTTP MCP requires a Bearer token (--token or WIREFIN_MCP_TOKEN)")?
+            .to_owned();
         let addr = SocketAddr::new(ip, config.port);
         let listener = TcpListener::bind(addr)
             .map_err(|e| format!("failed to bind HTTP MCP server on {addr}: {e}"))?;
@@ -93,22 +100,13 @@ impl HttpMcpHandle {
             .set_nonblocking(true)
             .map_err(|e| format!("failed to configure non-blocking accept loop: {e}"))?;
 
-        let auth_token = config
-            .auth_token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
-        let auth_enabled = if auth_token.is_some() {
-            "true"
-        } else {
-            "false"
-        };
         let addr_str = bound_addr.to_string();
 
         wirefin_core::audit::audit_event(
             "mcp.http.start",
             wirefin_core::LogLevel::Info,
             &format!("HTTP MCP server listening on {addr_str}"),
-            &[("addr", &addr_str), ("auth_enabled", auth_enabled)],
+            &[("addr", &addr_str), ("auth_enabled", "true")],
         );
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -206,13 +204,13 @@ pub fn run_http_blocking(
 fn accept_loop(
     listener: TcpListener,
     server: Arc<Mutex<McpServer>>,
-    auth_token: Option<String>,
+    auth_token: String,
     stop_flag: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     request_count: Arc<AtomicU64>,
 ) {
     let active_workers = Arc::new(AtomicUsize::new(0));
-    let auth_token = auth_token.map(Arc::<str>::from);
+    let auth_token = Arc::<str>::from(auth_token);
 
     while !stop_flag.load(Ordering::Acquire) {
         match listener.accept() {
@@ -237,7 +235,7 @@ fn accept_loop(
                 let _ = thread::Builder::new()
                     .name("wirefin-mcp-http-worker".to_string())
                     .spawn(move || {
-                        let _ = handle_connection(stream, &server_c, token_c.as_deref());
+                        let _ = handle_connection(stream, &server_c, &token_c);
                         workers_c.fetch_sub(1, Ordering::AcqRel);
                     });
             }
@@ -454,10 +452,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn check_bearer_auth(headers: &HashMap<String, String>, expected_token: Option<&str>) -> bool {
-    let Some(expected) = expected_token else {
-        return true;
-    };
+fn check_bearer_auth(headers: &HashMap<String, String>, expected: &str) -> bool {
     let Some(auth_header) = headers.get("authorization") else {
         return false;
     };
@@ -473,7 +468,7 @@ fn check_bearer_auth(headers: &HashMap<String, String>, expected_token: Option<&
 fn handle_connection(
     mut stream: TcpStream,
     server: &Arc<Mutex<McpServer>>,
-    auth_token: Option<&str>,
+    auth_token: &str,
 ) -> io::Result<()> {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -560,8 +555,8 @@ fn handle_connection(
             write_empty_response(&mut stream, 204, "No Content", &extra)
         }
         ("GET", "/health") => {
-            let auth_required = auth_token.is_some();
-            if auth_required && !check_bearer_auth(&req.headers, auth_token) {
+            let auth_required = true;
+            if !check_bearer_auth(&req.headers, auth_token) {
                 let body = json!({
                     "ok": true,
                     "auth_required": true,

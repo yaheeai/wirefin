@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn initialize_and_list_tools() {
-        let mut srv = McpServer::new();
+        let mut srv = McpServer::new().with_live_capture(true);
         let init = srv
             .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
             .expect("initialize replies");
@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn live_capture_tools_and_readonly_guard() {
-        let mut srv = McpServer::new();
+        let mut srv = McpServer::new().with_live_capture(true);
         assert!(srv.allow_live_capture);
 
         let ifaces_str = srv.call_tool_direct("list_interfaces", "{}").unwrap();
@@ -567,10 +567,30 @@ mod tests {
     }
 
     #[test]
+    fn mcp_defaults_require_auth_and_capture_opt_in() {
+        assert!(!McpServer::new().allow_live_capture);
+        assert!(!McpLocalSettings::default().stdio_allow_capture);
+        for auth_token in [None, Some("  ".into()), Some("bad token".into())] {
+            let server = std::sync::Arc::new(std::sync::Mutex::new(McpServer::new()));
+            assert!(
+                HttpMcpHandle::start(
+                    server,
+                    HttpMcpConfig {
+                        auth_token,
+                        port: 0,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn http_mcp_end_to_end_and_security_guards() {
         use std::sync::{Arc, Mutex};
 
-        let mut srv = McpServer::new();
+        let mut srv = McpServer::new().with_live_capture(true);
         srv.load_packets("demo", &build_demo_packets());
         let shared = Arc::new(Mutex::new(srv));
 
@@ -579,7 +599,7 @@ mod tests {
             HttpMcpConfig {
                 host: "127.0.0.1".to_string(),
                 port: 0,
-                auth_token: None,
+                auth_token: Some("test-token".into()),
             },
         )
         .expect("start http mcp");
@@ -589,7 +609,9 @@ mod tests {
         // GET /health
         let (code, body) = http_exchange(
             addr,
-            &format!("GET /health HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nConnection: close\r\n\r\n"
+            ),
         );
         assert_eq!(code, 200);
         let health: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -601,7 +623,7 @@ mod tests {
         let (code, body) = http_exchange(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
                 init_body.len()
             ),
         );
@@ -613,7 +635,7 @@ mod tests {
         let (code, body) = http_exchange(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
                 list_body.len()
             ),
         );
@@ -625,7 +647,7 @@ mod tests {
         let (code, body) = http_exchange(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_body}",
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{call_body}",
                 call_body.len()
             ),
         );
@@ -643,7 +665,7 @@ mod tests {
         let (code, _) = http_exchange(
             addr,
             &format!(
-                "GET /health HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n"
+                "GET /health HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer test-token\r\nOrigin: https://evil.com\r\nConnection: close\r\n\r\n"
             ),
         );
         assert_eq!(code, 403);
@@ -814,7 +836,7 @@ mod tests {
         save_mcp_settings_to(&cfg_path, &settings).unwrap();
         let loaded = load_mcp_settings_from(&cfg_path);
         assert_eq!(loaded, settings);
-        assert_eq!(generate_random_token().len(), 32);
+        assert_eq!(generate_random_token().unwrap().len(), 32);
 
         let opts = McpInstallOptions {
             mode: McpTransportMode::Both,
@@ -1348,7 +1370,8 @@ mod tests {
             TcpFlags::PSH | TcpFlags::ACK,
             b"GET /api/orders?token=secret-tok-1 HTTP/1.1\r\nHost: orders.internal\r\n\r\n",
         );
-        p1.capture_node = Some("gw-01".to_string());
+        p1.iface = Some("eth1".into());
+        p1.capture_node = Some("gw-01 token=private-node-label".to_string());
         let mut p2 = make_eth_ipv4_tcp(
             2,
             base_ts + 25_000_000,
@@ -1361,7 +1384,8 @@ mod tests {
             TcpFlags::PSH | TcpFlags::ACK,
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
         );
-        p2.capture_node = Some("gw-01".to_string());
+        p2.iface = p1.iface.clone();
+        p2.capture_node = Some("gw-01 token=private-node-label".to_string());
         let mut p3 = make_eth_ipv4_tcp(
             3,
             base_ts + 1_000_000,
@@ -1385,7 +1409,19 @@ mod tests {
             .unwrap();
         assert!(filtered.contains("orders.internal"));
         assert!(filtered.contains("node=gw-01"));
+        assert!(!filtered.contains("private-node-label"));
         assert!(!filtered.contains("billing.internal"));
+
+        for args in [
+            r#"{"node":"private-node-label"}"#,
+            r#"{"query":"private-node-label"}"#,
+        ] {
+            let hidden = srv.call_tool_direct("list_flows", args).unwrap();
+            assert!(!hidden.contains("orders.internal"));
+        }
+        let summary = srv.call_tool_direct("get_capture_summary", "{}").unwrap();
+        assert!(summary.contains("gw-01"));
+        assert!(!summary.contains("private-node-label"));
 
         // get_service_topology JSON format
         let topo_json = srv
@@ -1399,15 +1435,17 @@ mod tests {
         assert!(!val["nodes"].as_array().unwrap().is_empty());
         assert!(!val["edges"].as_array().unwrap().is_empty());
         assert!(!topo_json.contains("secret-tok-1"));
+        assert!(!topo_json.contains("private-node-label"));
 
         // get_service_topology Mermaid format
         let topo_mmd = srv
             .call_tool_direct(
                 "get_service_topology",
-                r#"{"granularity":"service","format":"mermaid"}"#,
+                r#"{"granularity":"hybrid","format":"mermaid"}"#,
             )
             .unwrap();
         assert!(topo_mmd.contains("flowchart LR"));
+        assert!(!topo_mmd.contains("private-node-label"));
         assert!(topo_mmd.contains("orders.internal"));
         assert!(!topo_mmd.contains("secret-tok-1"));
     }

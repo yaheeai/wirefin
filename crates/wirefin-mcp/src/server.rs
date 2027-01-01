@@ -188,7 +188,7 @@ impl Default for McpServer {
             flows: Vec::new(),
             redactor: SecretRedactor::default(),
             decrypted_streams: HashMap::new(),
-            allow_live_capture: true,
+            allow_live_capture: false,
             active_capture: None,
         }
     }
@@ -404,7 +404,7 @@ impl McpServer {
     fn dispatch_tool(&mut self, name: &str, args: Option<&JsonValue>) -> Result<String, String> {
         if LIVE_CAPTURE_TOOL_NAMES.contains(&name) && !self.allow_live_capture {
             return Err(
-                "Live capture tools are disabled on this read-only server (managed by Wirefin Desktop GUI). Use `wirefin mcp --stdio` or `wirefin mcp --http` for headless live capture."
+                "Live capture tools are disabled on this read-only server. Enable headless capture explicitly with --allow-capture."
                     .to_string(),
             );
         }
@@ -528,6 +528,7 @@ impl McpServer {
                 json!({
                     "id": f.id.0,
                     "proto": f.app_proto.label(),
+                    "capture_node": f.capture_node.as_deref().map(|s| self.redactor.redact_text(s)),
                     "service": self.redactor.redact_text(&f.service_name),
                     "title": self.redactor.redact_text(&f.title),
                     "duration_ms": round_ms(f.duration_ms()),
@@ -548,6 +549,7 @@ impl McpServer {
                     "id": f.id.0,
                     "proto": f.app_proto.label(),
                     "severity": severity_label(f.severity),
+                    "capture_node": f.capture_node.as_deref().map(|s| self.redactor.redact_text(s)),
                     "service": self.redactor.redact_text(&f.service_name),
                     "title": self.redactor.redact_text(&f.title),
                     "flag": f.flag_text.as_deref().map(|s| self.redactor.redact_text(s)),
@@ -557,7 +559,7 @@ impl McpServer {
             .collect();
 
         let mut summary = json!({
-            "source": self.source_label.as_deref().unwrap_or("none"),
+            "source": self.redactor.redact_text(self.source_label.as_deref().unwrap_or("none")),
             "total_flows": self.flows.len(),
             "total_packets": total_packets,
             "error_flows": error_flows,
@@ -572,7 +574,7 @@ impl McpServer {
             obj.insert(
                 "active_capture".to_string(),
                 json!({
-                    "iface": cap.iface,
+                    "iface": self.redactor.redact_text(&cap.iface),
                     "bpf_filter": cap.bpf_filter,
                     "packets_captured": cap.packet_count(),
                     "elapsed_sec": round_ms(cap.started_at.elapsed().as_secs_f64()),
@@ -674,19 +676,21 @@ impl McpServer {
                         return false;
                     }
                 }
-                if let Some(ref nf) = node_filter {
-                    let matches_node = flow
-                        .capture_node
-                        .as_deref()
-                        .is_some_and(|n| n.to_ascii_lowercase().contains(nf));
-                    if !matches_node {
+                if node_filter.is_some() || text_filter.is_some() {
+                    // Match source labels exactly as exposed to the client.
+                    let node = self
+                        .redactor
+                        .redact_text(flow.capture_node.as_deref().unwrap_or_default());
+                    if let Some(ref nf) = node_filter
+                        && !node.to_ascii_lowercase().contains(nf)
+                    {
                         return false;
                     }
-                }
-                if let Some(ref tf) = text_filter
-                    && !tf.matches(flow)
-                {
-                    return false;
+                    if let Some(ref tf) = text_filter {
+                        if !tf.matches_with_node(flow, &node) {
+                            return false;
+                        }
+                    }
                 }
                 true
             })
@@ -723,11 +727,11 @@ impl McpServer {
             let node_str = flow
                 .capture_node
                 .as_deref()
-                .map(|n| format!(" | node={n}"))
+                .map(|n| format!(" | node={}", self.redactor.redact_text(n)))
                 .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}{}{}",
+                "#{} [{}] {} {} | {} | {:.1}ms | {} pkts | flag={}{}{}{node_str}",
                 flow.id.0,
                 flow.app_proto.label(),
                 self.redactor.redact_text(&flow.service_name),
@@ -735,10 +739,9 @@ impl McpServer {
                 flow.key.server,
                 flow.duration_ms(),
                 flow.packet_count(),
-                flag,
-                proc_str,
-                trace_str,
-                node_str
+                self.redactor.redact_text(flag),
+                self.redactor.redact_text(&proc_str),
+                self.redactor.redact_text(&trace_str),
             );
         }
         if total_matched > limit {
@@ -1148,7 +1151,7 @@ impl McpServer {
                     }
 
                     // Derived L3/L4/L7 & routing control-plane field diagnostics.
-                    for layer in &pkt.layers {
+                    for layer in pkt.layers.iter() {
                         for field in &layer.fields {
                             if layer.title.starts_with("IPv4")
                                 && field.name == "Header Checksum"
@@ -1319,7 +1322,7 @@ impl McpServer {
             pkt.wire_len,
             self.redactor.redact_text(&pkt.summary)
         );
-        for layer in &pkt.layers {
+        for layer in pkt.layers.iter() {
             let _ = writeln!(
                 out,
                 "{} {} [{}..{}]",
@@ -2053,8 +2056,8 @@ impl McpServer {
             .map(|n| {
                 json!({
                     "id": n.id,
-                    "label": self.redactor.redact_text(&n.label),
-                    "subtitle": self.redactor.redact_text(&n.subtitle),
+                    "label": n.label,
+                    "subtitle": n.subtitle,
                     "kind": n.kind.as_str(),
                     "capture_node": n.capture_node,
                     "observed_on_nodes": n.observed_on_nodes,
@@ -2085,7 +2088,7 @@ impl McpServer {
                     .map(|ep| {
                         json!({
                             "method_or_op": ep.method_or_op,
-                            "target": self.redactor.redact_text(&ep.target),
+                            "target": ep.target,
                             "protocol": ep.protocol,
                             "count": ep.count,
                             "error_count": ep.error_count,
@@ -2137,7 +2140,7 @@ impl McpServer {
             })
             .collect();
 
-        let payload = json!({
+        let mut payload = json!({
             "granularity": graph.granularity.as_str(),
             "total_flows_considered": graph.total_flows_considered,
             "filtered_noise_flows": graph.filtered_noise_flows,
@@ -2147,6 +2150,27 @@ impl McpServer {
             "edges": edges,
             "groups": groups,
         });
+        // Node names also appear in IDs, group membership and edge references.
+        // Redact values before serializing so quotes and newlines remain valid JSON.
+        fn redact_graph(value: &mut Value, redactor: &SecretRedactor) {
+            match value {
+                Value::String(s) => *s = redactor.redact_text(s),
+                Value::Array(items) => {
+                    for item in items {
+                        redact_graph(item, redactor);
+                    }
+                }
+                Value::Object(fields) => {
+                    for item in fields.values_mut() {
+                        redact_graph(item, redactor);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.redactor.enabled {
+            redact_graph(&mut payload, &self.redactor);
+        }
         serde_json::to_string_pretty(&payload).map_err(|e| format!("json serialize error: {e}"))
     }
 
@@ -2189,7 +2213,7 @@ impl McpServer {
 
         let active_capture = self.active_capture.as_ref().map(|cap| {
             json!({
-                "iface": cap.iface,
+                "iface": self.redactor.redact_text(&cap.iface),
                 "bpf_filter": cap.bpf_filter,
                 "packets_captured": cap.packet_count(),
                 "elapsed_ms": cap.elapsed_ms(),
@@ -3275,7 +3299,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "list_flows",
-            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, error, query filters, sort order, and limit",
+            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, node, error, query (including interface name) filters, sort order, and limit",
             "inputSchema": {
                 "type": "object",
                 "properties": {

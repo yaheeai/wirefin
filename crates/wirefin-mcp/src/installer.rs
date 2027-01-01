@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
@@ -195,7 +194,7 @@ impl Default for McpLocalSettings {
             http_autostart: false,
             http_token: String::new(),
             stdio_enabled: true,
-            stdio_allow_capture: true,
+            stdio_allow_capture: false,
             redact_secrets: true,
             custom_cli_path: String::new(),
         }
@@ -278,7 +277,7 @@ pub fn save_mcp_settings_to(path: &Path, settings: &McpLocalSettings) -> Result<
     });
     let pretty = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("failed to serialize MCP settings: {e}"))?;
-    atomic_write_text_private(path, &format!("{pretty}\n"))
+    atomic_write_text(path, &format!("{pretty}\n"))
 }
 
 /// Strips Windows extended-length verbatim path prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``).
@@ -373,6 +372,10 @@ pub fn install_mcp_at(
     kind: McpClientKind,
     opts: &McpInstallOptions,
 ) -> Result<(), String> {
+    if !matches!(opts.mode, McpTransportMode::Stdio) && normalized_token(&opts.auth_token).is_none()
+    {
+        return Err("HTTP MCP requires a Bearer token".into());
+    }
     backup_if_exists(path)?;
     match kind {
         McpClientKind::DeepSeekHarness => install_dsh_yaml(path, opts),
@@ -541,28 +544,14 @@ fn windows_quote(s: &str) -> String {
 }
 
 /// Generates 32 lowercase hexadecimal characters (128 bits of entropy on Unix via `/dev/urandom`).
-pub fn generate_random_token() -> String {
+pub fn generate_random_token() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    if getrandom::getrandom(&mut bytes).is_err() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        let mut state = nanos ^ (pid.wrapping_shl(64)) ^ 0x9e37_79b9_7f4a_7c15_d1b5_4a32_d192_ed03;
-        for b in &mut bytes {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *b = (state & 0xff) as u8;
-        }
-    }
-
+    getrandom::getrandom(&mut bytes).map_err(|_| "System randomness unavailable".to_string())?;
     let mut out = String::with_capacity(32);
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
-    out
+    Ok(out)
 }
 
 // -----------------------------------------------------------------------------
@@ -1061,67 +1050,26 @@ fn backup_if_exists(path: &Path) -> Result<(), String> {
     if backup.exists() {
         return Ok(());
     }
-    fs::copy(path, &backup).map_err(|e| {
-        format!(
-            "failed to create backup '{}' from '{}': {e}",
-            backup.display(),
-            path.display()
-        )
-    })?;
+    let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| e.to_string())?;
+    std::io::copy(&mut input, &mut tmp).map_err(|e| e.to_string())?;
+    tmp.persist_noclobber(&backup).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
-    atomic_write_text_inner(path, content, false)
-}
-
-fn atomic_write_text_private(path: &Path, content: &str) -> Result<(), String> {
-    atomic_write_text_inner(path, content, true)
-}
-
-fn atomic_write_text_inner(path: &Path, content: &str, private: bool) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create parent directory '{}': {e}",
-                parent.display()
-            )
-        })?;
-    }
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config");
-    let tmp_path = path.with_file_name(format!(".{file_name}.wirefin.tmp.{pid}"));
-    fs::write(&tmp_path, content).map_err(|e| {
-        format!(
-            "failed to write temporary file '{}': {e}",
-            tmp_path.display()
-        )
-    })?;
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!(
-            "failed to move '{}' to '{}': {e}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Client files may contain Bearer tokens. Create owner-only from the first byte.
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    tmp.write_all(content.as_bytes())
+        .map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1238,8 +1186,8 @@ model = "o4-mini"
 
     #[test]
     fn generate_random_token_produces_distinct_32_hex_tokens() {
-        let a = generate_random_token();
-        let b = generate_random_token();
+        let a = generate_random_token().unwrap();
+        let b = generate_random_token().unwrap();
         assert_eq!(a.len(), 32);
         assert_eq!(b.len(), 32);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));

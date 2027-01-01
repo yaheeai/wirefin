@@ -17,3 +17,4 @@ wirefin-ai = { path = "../wirefin-ai" }
 wirefin-protocol = { path = "../wirefin-protocol" }
 getrandom = "0.2"
 serde_json = "1.0.157"
+tempfile = "3"

@@ -64,7 +64,7 @@ Instead of dumping thousands of flat packets into an overwhelming table, Wirefin
   - Supports `SSLKEYLOGFILE`, embedded PCAPNG Decryption Secrets Blocks (DSB), Linux eBPF live key extraction, and Chinese GM **TLCP** (`SM2` static key / `SM4-CBC` / `SM4-GCM`) with automatic secondary L7 dissection.
 - **Dual-Mode MCP Server (19 Forensic, Trace, Topology & Live-Capture Tools)**
   - **Zero-Port `stdio` Mode**: Spawned on demand by your AI client without opening the desktop app; supports offline `.pcap/.pcapng` analysis, cross-flow trace waterfalls (`list_traces`, `get_trace_waterfall`), **service/node call topology** (`get_service_topology`), and **headless live packet capture** (`list_interfaces`, `capture_live`, `start_capture`, `stop_capture`).
-  - **Loopback-Only `Streamable HTTP` Mode**: Strictly bound to `127.0.0.1` / `::1` (rejects `0.0.0.0`), with `Host`/`Origin` DNS-rebinding defense and optional Bearer Token; shares live desktop captures and decrypted TLS/TLCP plaintext in real time.
+  - **Loopback-Only `Streamable HTTP` Mode**: Strictly bound to `127.0.0.1` / `::1` (rejects `0.0.0.0`), with `Host`/`Origin` DNS-rebinding defense and mandatory Bearer authentication; shares live desktop captures and decrypted TLS/TLCP plaintext in real time.
   - **One-Click Client Onboarding**: Built-in detection, config preview, and install/uninstall for **DeepSeek Harness (DSH)**, **Claude Code**, **Cursor**, **Codex**, **Gemini CLI**, **Antigravity**, and **Claude Desktop**, plus [scripts/install-mcp.sh](scripts/install-mcp.sh).
 - **Autonomous Built-In AI Assistant, Enterprise Redaction & Local Audit Trail**
   - Supports **OpenAI**, **Anthropic**, **Gemini**, and **OpenAI Responses** APIs alongside locally installed CLI agents, with auto-collapsing thought/tool traces, flow dragging / `#flow_id` references, and autonomous local read-only tool calls.
@@ -176,7 +176,6 @@ wirefin mcp --stdio --file fixtures/demo.pcapng
 
 # Mode 2: Loopback-only Streamable HTTP (strictly 127.0.0.1 / ::1)
 wirefin mcp --http 127.0.0.1:17890
-wirefin mcp --http 127.0.0.1:17890 --token "<your-secret-token>"
 ```
 
 ## CLI Quickstart
