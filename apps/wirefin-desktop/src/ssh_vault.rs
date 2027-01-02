@@ -5,12 +5,11 @@
 //! derived key combining a random 256-bit local master key (`ssh_vault.key`) with host/user
 //! environment context. Both `ssh_vault.key` and `ssh_vault.enc` are written atomically with
 //! `0o600` permissions on Unix.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload, rand_core::RngCore};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
@@ -75,109 +74,63 @@ fn vault_dir() -> Option<PathBuf> {
 }
 
 fn fill_random_bytes(out: &mut [u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let mut f =
-            fs::File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
-        f.read_exact(out)
-            .map_err(|e| format!("read /dev/urandom failed: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        use sha2::Digest;
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let mut counter: u64 = 0;
-        let mut offset = 0usize;
-        while offset < out.len() {
-            let mut hasher = Sha256::new();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            hasher.update(now.to_le_bytes());
-            hasher.update(std::process::id().to_le_bytes());
-            hasher.update(counter.to_le_bytes());
-            for i in 0..4u64 {
-                let state = RandomState::new();
-                let mut h = state.build_hasher();
-                h.write_u64(counter.wrapping_add(i));
-                hasher.update(h.finish().to_le_bytes());
-            }
-            let digest = hasher.finalize();
-            let take = (out.len() - offset).min(digest.len());
-            out[offset..offset + take].copy_from_slice(&digest[..take]);
-            offset += take;
-            counter = counter.wrapping_add(1);
-        }
-        Ok(())
-    }
+    OsRng
+        .try_fill_bytes(out)
+        .map_err(|_| "System randomness unavailable".to_owned())
 }
 
-fn enforce_owner_only_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-}
-
-fn atomic_write_secret_file(path: &Path, contents: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create vault dir failed: {e}"))?;
-    }
-    let tmp_name = format!(
-        "{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, contents).map_err(|e| format!("write vault temp file failed: {e}"))?;
-    enforce_owner_only_permissions(&tmp_path);
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("commit vault file failed: {e}")
-    })?;
-    enforce_owner_only_permissions(path);
-    Ok(())
-}
-
-fn load_master_key(dir: &Path) -> Result<Option<[u8; MASTER_KEY_LEN]>, String> {
-    let key_path = dir.join(KEY_FILE_NAME);
-    if !key_path.exists() {
-        return Ok(None);
-    }
-    let raw = fs::read_to_string(&key_path).map_err(|e| format!("read vault key failed: {e}"))?;
-    let bytes = hex::decode(raw.trim()).map_err(|e| format!("decode vault key failed: {e}"))?;
-    if bytes.len() != MASTER_KEY_LEN {
-        return Err(format!(
-            "invalid vault key length: expected {MASTER_KEY_LEN}, got {}",
-            bytes.len()
-        ));
-    }
-    let mut key = [0u8; MASTER_KEY_LEN];
-    key.copy_from_slice(&bytes);
-    Ok(Some(key))
-}
-
-fn load_or_create_master_key(dir: &Path) -> Result<[u8; MASTER_KEY_LEN], String> {
-    if let Some(existing) = load_master_key(dir)? {
-        return Ok(existing);
-    }
-    let mut key = [0u8; MASTER_KEY_LEN];
-    fill_random_bytes(&mut key)?;
-    let encoded = hex::encode(key);
-    let key_path = dir.join(KEY_FILE_NAME);
-    atomic_write_secret_file(&key_path, encoded.as_bytes())?;
+fn decode_master_key(raw: &str) -> Result<[u8; MASTER_KEY_LEN], String> {
+    let mut key = [0; MASTER_KEY_LEN];
+    hex::decode_to_slice(raw.trim(), &mut key).map_err(|_| "Invalid SSH vault key".to_owned())?;
     Ok(key)
+}
+
+// Hold a lock across the key file read/write and envelope update. Never
+// regenerate a key if the envelope still has data.
+fn lock_vault(dir: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("ssh_vault.lock"))
+        .map_err(|e| e.to_string())?;
+    file.try_lock()
+        .map_err(|_| "SSH vault is busy".to_owned())?;
+    Ok(file)
+}
+
+struct UnlockedVault {
+    cipher: Aes256Gcm,
+    credentials: HashMap<String, StoredSshCreds>,
+}
+
+fn unlock(dir: &Path, env: &VaultEnvelope) -> Result<UnlockedVault, String> {
+    let path = dir.join(KEY_FILE_NAME);
+    let key = if path.try_exists().map_err(|e| e.to_string())? {
+        decode_master_key(&fs::read_to_string(&path).map_err(|e| e.to_string())?)?
+    } else if env.entries.is_empty() {
+        let mut key = [0; MASTER_KEY_LEN];
+        fill_random_bytes(&mut key)?;
+        wirefin_ai::persist::write_private_file(&path, hex::encode(key).as_bytes(), false)?;
+        key
+    } else {
+        return Err("Missing SSH vault key".into());
+    };
+    let cipher = derive_cipher(&key)?;
+    let mut credentials = HashMap::new();
+    for (label, entry) in &env.entries {
+        let creds = decrypt_entry(&cipher, label, entry)?;
+        if !creds.is_empty() {
+            credentials.insert(label.clone(), creds);
+        }
+    }
+
+    Ok(UnlockedVault {
+        cipher,
+        credentials,
+    })
 }
 
 fn host_user_context() -> Vec<u8> {
@@ -208,7 +161,7 @@ fn entry_aad(label: &str) -> Vec<u8> {
 
 fn load_envelope(dir: &Path) -> Result<VaultEnvelope, String> {
     let path = dir.join(VAULT_FILE_NAME);
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(VaultEnvelope::default());
     }
     let raw = fs::read_to_string(&path).map_err(|e| format!("read vault file failed: {e}"))?;
@@ -224,7 +177,7 @@ fn save_envelope(dir: &Path, env: &VaultEnvelope) -> Result<(), String> {
     let path = dir.join(VAULT_FILE_NAME);
     let body = serde_json::to_vec_pretty(env)
         .map_err(|e| format!("serialize vault envelope failed: {e}"))?;
-    atomic_write_secret_file(&path, &body)
+    wirefin_ai::persist::write_private_file(&path, &body, true)
 }
 
 fn encrypt_entry(
@@ -282,47 +235,28 @@ fn decrypt_entry(
     serde_json::from_slice(&plaintext).map_err(|e| format!("parse ssh creds failed: {e}"))
 }
 
-/// Loads stored SSH credentials for `label` from an explicit vault directory.
 #[cfg(test)]
-pub fn load_ssh_creds_in(dir: &Path, label: &str) -> StoredSshCreds {
-    if label.trim().is_empty() {
-        return StoredSshCreds::default();
-    }
-    let Ok(Some(master_key)) = load_master_key(dir) else {
-        return StoredSshCreds::default();
-    };
-    let Ok(cipher) = derive_cipher(&master_key) else {
-        return StoredSshCreds::default();
-    };
-    let Ok(env) = load_envelope(dir) else {
-        return StoredSshCreds::default();
-    };
-    let Some(entry) = env.entries.get(label) else {
-        return StoredSshCreds::default();
-    };
-    decrypt_entry(&cipher, label, entry).unwrap_or_default()
+fn load_ssh_creds_in(dir: &Path, label: &str) -> StoredSshCreds {
+    load_all_ssh_creds_in(dir)
+        .unwrap_or_default()
+        .remove(label)
+        .unwrap_or_default()
 }
 
-/// Loads all decryptable SSH credentials from an explicit vault directory.
-pub fn load_all_ssh_creds_in(dir: &Path) -> HashMap<String, StoredSshCreds> {
-    let mut out = HashMap::new();
-    let Ok(Some(master_key)) = load_master_key(dir) else {
-        return out;
-    };
-    let Ok(cipher) = derive_cipher(&master_key) else {
-        return out;
-    };
-    let Ok(env) = load_envelope(dir) else {
-        return out;
-    };
-    for (label, entry) in env.entries {
-        if let Ok(creds) = decrypt_entry(&cipher, &label, &entry)
-            && !creds.is_empty()
-        {
-            out.insert(label, creds);
-        }
+fn load_all_ssh_creds_in(dir: &Path) -> Result<HashMap<String, StoredSshCreds>, String> {
+    if !dir
+        .join(VAULT_FILE_NAME)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(HashMap::new());
     }
-    out
+    let _lock = lock_vault(dir)?;
+    let env = load_envelope(dir)?;
+    if env.entries.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(unlock(dir, &env)?.credentials)
 }
 
 /// Saves SSH credentials for `label` in an explicit vault directory.
@@ -335,9 +269,9 @@ pub fn save_ssh_creds_in(dir: &Path, label: &str, creds: &StoredSshCreds) -> Res
     if creds.is_empty() {
         return delete_ssh_creds_in(dir, trimmed);
     }
-    let master_key = load_or_create_master_key(dir)?;
-    let cipher = derive_cipher(&master_key)?;
-    let mut env = load_envelope(dir).unwrap_or_default();
+    let _lock = lock_vault(dir)?;
+    let mut env = load_envelope(dir)?;
+    let cipher = unlock(dir, &env)?.cipher;
     let entry = encrypt_entry(&cipher, trimmed, creds)?;
     env.entries.insert(trimmed.to_string(), entry);
     save_envelope(dir, &env)
@@ -346,21 +280,22 @@ pub fn save_ssh_creds_in(dir: &Path, label: &str, creds: &StoredSshCreds) -> Res
 /// Deletes stored SSH credentials for `label` from an explicit vault directory.
 pub fn delete_ssh_creds_in(dir: &Path, label: &str) -> Result<(), String> {
     let path = dir.join(VAULT_FILE_NAME);
-    if !path.exists() {
+    if !path.try_exists().map_err(|e| e.to_string())? {
         return Ok(());
     }
+    let _lock = lock_vault(dir)?;
     let mut env = load_envelope(dir)?;
-    if env.entries.remove(label).is_some() {
+    if env.entries.contains_key(label) {
+        unlock(dir, &env)?;
+        env.entries.remove(label);
         save_envelope(dir, &env)?;
     }
     Ok(())
 }
 
 /// Loads all decryptable SSH credentials from the default Wirefin config directory.
-pub fn load_all_ssh_creds() -> HashMap<String, StoredSshCreds> {
-    let Some(dir) = vault_dir() else {
-        return HashMap::new();
-    };
+pub fn load_all_ssh_creds() -> Result<HashMap<String, StoredSshCreds>, String> {
+    let dir = vault_dir().ok_or_else(|| "unable to resolve config dir".to_string())?;
     load_all_ssh_creds_in(&dir)
 }
 
@@ -417,7 +352,7 @@ mod tests {
         assert_eq!(load_ssh_creds_in(&dir, "admin@edge-02"), creds2);
         assert!(load_ssh_creds_in(&dir, "missing").is_empty());
 
-        let all = load_all_ssh_creds_in(&dir);
+        let all = load_all_ssh_creds_in(&dir).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all.get("ops@prod-01"), Some(&creds1));
         assert_eq!(all.get("admin@edge-02"), Some(&creds2));
@@ -425,23 +360,18 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let key_mode = fs::metadata(dir.join(KEY_FILE_NAME))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
+            assert!(dir.join(KEY_FILE_NAME).exists());
             let enc_mode = fs::metadata(dir.join(VAULT_FILE_NAME))
                 .unwrap()
                 .permissions()
                 .mode()
                 & 0o777;
-            assert_eq!(key_mode, 0o600);
             assert_eq!(enc_mode, 0o600);
         }
 
         delete_ssh_creds_in(&dir, "ops@prod-01").unwrap();
         assert!(load_ssh_creds_in(&dir, "ops@prod-01").is_empty());
-        assert_eq!(load_all_ssh_creds_in(&dir).len(), 1);
+        assert_eq!(load_all_ssh_creds_in(&dir).unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -459,7 +389,7 @@ mod tests {
 
         save_ssh_creds_in(&dir, "root@box", &StoredSshCreds::default()).unwrap();
         assert!(load_ssh_creds_in(&dir, "root@box").is_empty());
-        assert!(load_all_ssh_creds_in(&dir).is_empty());
+        assert!(load_all_ssh_creds_in(&dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -500,7 +430,7 @@ mod tests {
         save_envelope(&dir, &env).unwrap();
 
         assert!(load_ssh_creds_in(&dir, "ops@tamper").is_empty());
-        assert!(load_all_ssh_creds_in(&dir).is_empty());
+        assert!(load_all_ssh_creds_in(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -520,9 +450,44 @@ mod tests {
         env.entries.insert("ops@host-b".to_string(), cloned);
         save_envelope(&dir, &env).unwrap();
 
-        assert_eq!(load_ssh_creds_in(&dir, "ops@host-a"), creds);
-        assert!(load_ssh_creds_in(&dir, "ops@host-b").is_empty());
+        let key = fs::read_to_string(dir.join(KEY_FILE_NAME)).unwrap();
+        let cipher = derive_cipher(&decode_master_key(&key).unwrap()).unwrap();
+        assert_eq!(
+            decrypt_entry(&cipher, "ops@host-a", &env.entries["ops@host-a"]).unwrap(),
+            creds
+        );
+        assert!(decrypt_entry(&cipher, "ops@host-b", &env.entries["ops@host-b"]).is_err());
+        assert!(load_all_ssh_creds_in(&dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn missing_key_and_busy_vault_never_replace_credentials() {
+        let dir = temp_vault_dir("busy");
+        let p = dir.as_path();
+        let creds = StoredSshCreds {
+            ssh_password: "fixture".into(),
+            ..Default::default()
+        };
+        save_ssh_creds_in(p, "fixture", &creds).unwrap();
+        let before = fs::read(p.join(VAULT_FILE_NAME)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for name in [KEY_FILE_NAME, VAULT_FILE_NAME] {
+                assert_eq!(
+                    fs::metadata(p.join(name)).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+        let guard = lock_vault(p).unwrap();
+        assert!(delete_ssh_creds_in(p, "fixture").is_err());
+        drop(guard);
+        fs::remove_file(p.join(KEY_FILE_NAME)).unwrap();
+        assert!(save_ssh_creds_in(p, "other", &creds).is_err());
+        assert!(!p.join(KEY_FILE_NAME).exists());
+        assert_eq!(fs::read(p.join(VAULT_FILE_NAME)).unwrap(), before);
+        let _ = fs::remove_dir_all(dir);
     }
 }

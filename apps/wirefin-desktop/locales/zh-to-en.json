@@ -1,4 +1,5 @@
 {
+  "留空将在启动时自动生成令牌": "Generate a token on start if empty",
   "全部": "All",
   "当前筛选": "Filtered",
   "当前会话": "Current Flow",

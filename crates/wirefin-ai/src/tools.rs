@@ -249,6 +249,48 @@ impl WirefinToolStreamFilter {
     }
 }
 
+/// The assistant can only inspect its in-memory snapshot. Never open local files.
+///
+/// Payload tools stay available in the standard mode because their output goes
+/// through `SecretRedactor`; only strict privacy limits the assistant to metadata.
+pub fn assistant_tool_allowed(name: &str, strict: bool) -> bool {
+    !strict
+        && matches!(
+            name,
+            "get_capture_summary"
+                | "list_flows"
+                | "get_flow_timeline"
+                | "get_expert_findings"
+                | "compare_flows"
+                | "get_dns_correlations"
+                | "list_traces"
+                | "get_trace_waterfall"
+                | "get_service_topology"
+                | "get_flow_transactions"
+                | "search_payloads"
+                | "get_packet_layers"
+                | "follow_stream"
+        )
+}
+
+#[test]
+fn assistant_permissions_are_opt_in() {
+    for name in ["open_capture", "capture_live", "get_packet_hex", "unknown"] {
+        assert!(!assistant_tool_allowed(name, false));
+    }
+    for name in [
+        "follow_stream",
+        "search_payloads",
+        "get_packet_layers",
+        "get_flow_transactions",
+        "get_service_topology",
+        "list_flows",
+    ] {
+        assert!(assistant_tool_allowed(name, false));
+        assert!(!assistant_tool_allowed(name, true));
+    }
+}
+
 /// Builds a concise, bilingual-aware forensic system prompt with optional live capture tool access.
 pub fn build_forensic_tool_system_prompt(
     has_capture: bool,

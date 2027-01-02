@@ -66,19 +66,22 @@ pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let json = to_json(settings);
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    write_private_file(path, to_json(settings).as_bytes(), true)
+}
+
+/// Atomically publish a private file. A new vault key must never replace an existing key.
+pub fn write_private_file(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut tmp, bytes).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    if replace {
+        tmp.persist(path).map_err(|e| e.to_string())?;
+    } else {
+        tmp.persist_noclobber(path).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -86,6 +89,10 @@ pub fn save_settings(path: &Path, settings: &AiSettings) -> Result<(), String> {
 /// Serializes `AiSettings` to pretty-printed JSON.
 pub fn to_json(settings: &AiSettings) -> String {
     let mut out = String::from("{\n");
+    out.push_str(&format!(
+        "  \"strict_privacy\": {},\n",
+        settings.strict_privacy
+    ));
     out.push_str(&format!(
         "  \"schema_version\": {},\n",
         settings
@@ -246,7 +253,8 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
         .filter(|v| *v >= 1 && *v <= u32::MAX as i64)
         .map(|v| v as u32)
         .unwrap_or(1);
-    let redaction_enabled = get_bool(obj, "redaction_enabled").unwrap_or(true);
+    let strict_privacy = get_bool(obj, "strict_privacy").unwrap_or(false);
+    let redaction_enabled = strict_privacy || get_bool(obj, "redaction_enabled").unwrap_or(true);
     let selected_provider_id = get_opt_str(obj, "selected_provider_id");
     let default_target = match get_field(obj, "default_target").and_then(JsonVal::as_object) {
         Some(t_obj) => match get_str(t_obj, "kind").as_deref() {
@@ -388,6 +396,7 @@ pub fn from_json(input: &str) -> Result<AiSettings, String> {
         default_target,
         model_search: String::new(),
         model_filter: String::new(),
+        strict_privacy,
         redaction_enabled,
     })
 }
@@ -573,5 +582,20 @@ mod tests {
                 .join("wirefin")
                 .join("ai_settings.json")
         );
+    }
+}
+#[test]
+fn strict_privacy_is_opt_in_and_persisted_privately() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("settings.json");
+    let mut settings = from_json("{}").unwrap();
+    assert!(!settings.strict_privacy);
+    settings.strict_privacy = true;
+    save_settings(&p, &settings).unwrap();
+    assert!(load_settings(&p).unwrap().strict_privacy);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

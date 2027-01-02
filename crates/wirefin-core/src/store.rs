@@ -127,14 +127,16 @@ impl FlowFilter {
     }
 
     pub fn matches(&self, flow: &FlowChain) -> bool {
-        if !self.only_nodes.is_empty() {
-            let matches_node = flow
-                .capture_node
-                .as_deref()
-                .is_some_and(|n| self.only_nodes.contains(n));
-            if !matches_node {
-                return false;
-            }
+        self.matches_with_node(flow, flow.capture_node.as_deref().unwrap_or_default())
+    }
+
+    /// Use the same source labels for filtering that a caller presents to its users.
+    /// This lets redacting clients avoid exposing raw labels through search results.
+    pub fn matches_with_node(&self, flow: &FlowChain, node_name: &str) -> bool {
+        if !self.only_nodes.is_empty()
+            && (node_name.is_empty() || !self.only_nodes.contains(node_name))
+        {
+            return false;
         }
         if self.excluded_hosts.contains(&flow.service_name) {
             return false;
@@ -166,7 +168,6 @@ impl FlowFilter {
             .as_ref()
             .map(|p| p.name.as_str())
             .unwrap_or_default();
-        let node_name = flow.capture_node.as_deref().unwrap_or_default();
         let haystack = format!(
             "{} {} {} {} {} {} {} {}",
             flow.title,
@@ -215,7 +216,7 @@ impl FlowFilter {
                     if pkt.summary.to_ascii_lowercase().contains(&query) {
                         return true;
                     }
-                    for layer in &pkt.layers {
+                    for layer in pkt.layers.iter() {
                         if matches!(
                             layer.level,
                             crate::model::LayerLevel::L7
