@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Wirefin MCP one-step installer / Wirefin MCP 一键安装脚本
-# Supports both zero-port on-demand `stdio` mode (with headless live capture)
+# Supports both zero-port on-demand `stdio` mode (read-only by default; live capture
+# tools are opt-in via `wirefin mcp --stdio --allow-capture`)
 # and loopback-only `http` mode (`http://127.0.0.1:<port>/mcp`).
 set -euo pipefail
 
@@ -20,7 +21,7 @@ Usage:
   ./scripts/install-mcp.sh [options]
 
 Options:
-  --stdio             Install zero-port on-demand stdio MCP (default; supports headless capture)
+  --stdio             Install zero-port on-demand stdio MCP (default; read-only, live capture is opt-in)
   --http              Install loopback-only live HTTP MCP (http://127.0.0.1:<port>/mcp)
   --both              Install both `wirefin` (stdio) and `wirefin-live` (loopback HTTP)
   --mode <m>          Same as above: stdio | http | both

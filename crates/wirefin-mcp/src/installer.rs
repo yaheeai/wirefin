@@ -367,6 +367,9 @@ pub fn install_mcp_for_client(
     Ok(path)
 }
 
+/// Shared error for a missing or malformed HTTP Bearer token.
+pub const BEARER_TOKEN_REQUIRED: &str = "HTTP MCP requires a Bearer token of visible ASCII characters without spaces (--token or WIREFIN_MCP_TOKEN)";
+
 pub fn install_mcp_at(
     path: &Path,
     kind: McpClientKind,
@@ -374,7 +377,7 @@ pub fn install_mcp_at(
 ) -> Result<(), String> {
     if !matches!(opts.mode, McpTransportMode::Stdio) && normalized_token(&opts.auth_token).is_none()
     {
-        return Err("HTTP MCP requires a Bearer token".into());
+        return Err(BEARER_TOKEN_REQUIRED.into());
     }
     backup_if_exists(path)?;
     match kind {
@@ -572,8 +575,15 @@ fn user_home_dir() -> Option<PathBuf> {
     None
 }
 
+/// Trims a Bearer token and rejects values the HTTP server would refuse
+/// (empty, or containing whitespace, control or non-ASCII bytes).
+pub fn normalize_bearer_token(token: &str) -> Option<&str> {
+    let token = token.trim();
+    (!token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic())).then_some(token)
+}
+
 fn normalized_token(token: &Option<String>) -> Option<&str> {
-    token.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    token.as_deref().and_then(normalize_bearer_token)
 }
 
 fn shell_quote(s: &str) -> String {
@@ -1051,8 +1061,12 @@ fn backup_if_exists(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     let mut input = fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-        .map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .map_err(|e| e.to_string())?;
     std::io::copy(&mut input, &mut tmp).map_err(|e| e.to_string())?;
     tmp.persist_noclobber(&backup).map_err(|e| e.to_string())?;
     Ok(())
@@ -1182,6 +1196,24 @@ model = "o4-mini"
         assert!(out.contains("id: other-tool"));
         assert!(out.contains("id: keep-after"));
         assert!(!out.contains("id: mcp-wirefin"));
+    }
+
+    #[test]
+    fn bearer_token_matches_what_the_http_server_accepts() {
+        assert_eq!(normalize_bearer_token("  tok123\n"), Some("tok123"));
+        for bad in ["", "   ", "tok 123", "tok\n123", "tok\t123", "令牌"] {
+            assert_eq!(normalize_bearer_token(bad), None, "{bad:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = McpInstallOptions {
+            mode: McpTransportMode::Http,
+            binary_path: "wirefin".to_string(),
+            http_url: "http://127.0.0.1:17890/mcp".to_string(),
+            auth_token: Some("tok 123".to_string()),
+        };
+        let path = dir.path().join("mcp.json");
+        assert!(install_mcp_at(&path, McpClientKind::Cursor, &opts).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

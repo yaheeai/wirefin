@@ -3299,7 +3299,7 @@ fn tools_list_json(include_live_capture: bool) -> String {
         },
         {
             "name": "list_flows",
-            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, node, error, query (including interface name) filters, sort order, and limit",
+            "description": "List reconstructed flows with optional protocol (http/https/tls/dns/sip/sdp/rtp/ospf/bgp/isis/bfd/vrrp/eigrp/gre/ipsec/pim/lldp/stp/icmp/icmpv6/igmp/arp/redis/mysql/pg/kafka/oracle/ws/grpc/tcp/udp), trace_id, node, error, query filters, sort order, and limit",
             "inputSchema": {
                 "type": "object",
                 "properties": {

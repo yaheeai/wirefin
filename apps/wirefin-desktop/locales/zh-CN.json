@@ -510,6 +510,7 @@
   "security.subtitle": "管理 AI / MCP 敏感数据脱敏策略，并查看本地 NDJSON 安全审计轨迹（0600 权限，自动轮转）",
   "security.section.redaction": "脱敏策略",
   "security.token_save_failed": "无法保存令牌，HTTP MCP 未启动",
+  "security.token_invalid": "令牌只能包含可见 ASCII 字符，不能有空格或换行",
   "security.random_failed": "无法生成安全令牌",
   "security.strict": "AI 严格隐私 · 仅元数据，不发送历史或调用工具",
   "ai.tip.strict": "严格隐私已开启，可在安全设置更改",

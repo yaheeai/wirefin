@@ -86,9 +86,8 @@ impl HttpMcpHandle {
         let auth_token = config
             .auth_token
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or("HTTP MCP requires a Bearer token (--token or WIREFIN_MCP_TOKEN)")?
+            .and_then(crate::installer::normalize_bearer_token)
+            .ok_or(crate::installer::BEARER_TOKEN_REQUIRED)?
             .to_owned();
         let addr = SocketAddr::new(ip, config.port);
         let listener = TcpListener::bind(addr)
@@ -587,7 +586,8 @@ fn handle_connection(
                 (
                     guard
                         .source_label
-                        .clone()
+                        .as_deref()
+                        .map(|label| guard.redactor.redact_text(label))
                         .unwrap_or_else(|| "none".to_string()),
                     guard.flows.len(),
                     packets,

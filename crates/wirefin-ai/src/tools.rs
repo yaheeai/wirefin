@@ -250,9 +250,12 @@ impl WirefinToolStreamFilter {
 }
 
 /// The assistant can only inspect its in-memory snapshot. Never open local files.
-pub fn assistant_tool_allowed(name: &str, strict: bool, redact: bool) -> bool {
+///
+/// Payload tools stay available in the standard mode because their output goes
+/// through `SecretRedactor`; only strict privacy limits the assistant to metadata.
+pub fn assistant_tool_allowed(name: &str, strict: bool) -> bool {
     !strict
-        && (matches!(
+        && matches!(
             name,
             "get_capture_summary"
                 | "list_flows"
@@ -263,32 +266,29 @@ pub fn assistant_tool_allowed(name: &str, strict: bool, redact: bool) -> bool {
                 | "list_traces"
                 | "get_trace_waterfall"
                 | "get_service_topology"
-        ) || (!redact
-            && matches!(
-                name,
-                "get_flow_transactions" | "search_payloads" | "get_packet_layers" | "follow_stream"
-            )))
+                | "get_flow_transactions"
+                | "search_payloads"
+                | "get_packet_layers"
+                | "follow_stream"
+        )
 }
 
 #[test]
 fn assistant_permissions_are_opt_in() {
     for name in ["open_capture", "capture_live", "get_packet_hex", "unknown"] {
-        assert!(!assistant_tool_allowed(name, false, false));
+        assert!(!assistant_tool_allowed(name, false));
     }
     for name in [
         "follow_stream",
         "search_payloads",
         "get_packet_layers",
         "get_flow_transactions",
+        "get_service_topology",
+        "list_flows",
     ] {
-        assert!(!assistant_tool_allowed(name, false, true));
-        assert!(assistant_tool_allowed(name, false, false));
+        assert!(assistant_tool_allowed(name, false));
+        assert!(!assistant_tool_allowed(name, true));
     }
-    assert!(assistant_tool_allowed("get_service_topology", false, true));
-    assert!(!assistant_tool_allowed("get_service_topology", true, true));
-    assert!(!assistant_tool_allowed("get_service_topology", true, false));
-    assert!(!assistant_tool_allowed("list_flows", true, false));
-    assert!(assistant_tool_allowed("list_flows", false, true));
 }
 
 /// Builds a concise, bilingual-aware forensic system prompt with optional live capture tool access.

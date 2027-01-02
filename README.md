@@ -175,7 +175,7 @@ wirefin mcp --stdio
 wirefin mcp --stdio --file fixtures/demo.pcapng
 
 # Mode 2: Loopback-only Streamable HTTP (strictly 127.0.0.1 / ::1)
-wirefin mcp --http 127.0.0.1:17890
+WIREFIN_MCP_TOKEN="<your-secret-token>" wirefin mcp --http 127.0.0.1:17890
 ```
 
 ## CLI Quickstart

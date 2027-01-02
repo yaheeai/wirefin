@@ -2733,6 +2733,35 @@ impl WirefinApp {
         }
     }
 
+    /// Returns the HTTP MCP Bearer token, generating one when the field is empty.
+    /// Shared by the HTTP server start and the one-click client install, so both
+    /// work from a fresh profile without asking the user to invent a token first.
+    fn ensure_mcp_http_token(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let typed = self.mcp_http_token_input.read(cx).value().to_string();
+        let token = if typed.trim().is_empty() {
+            let token = generate_random_token()
+                .map_err(|_| self.t("security.random_failed").to_string())?;
+            self.mcp_http_token_input
+                .update(cx, |inp, cx| inp.set_value(token.clone(), window, cx));
+            self.mcp_http_advanced_open = true;
+            token
+        } else {
+            wirefin_mcp::installer::normalize_bearer_token(&typed)
+                .ok_or_else(|| self.t("security.token_invalid").to_string())?
+                .to_owned()
+        };
+        if self.mcp_local_settings.http_token != token {
+            self.mcp_local_settings.http_token = token.clone();
+            save_mcp_settings(&self.mcp_local_settings)
+                .map_err(|_| self.t("security.token_save_failed").to_string())?;
+        }
+        Ok(token)
+    }
+
     fn start_mcp_http_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let port = match self.parse_mcp_http_port(cx) {
             Ok(p) => p,
@@ -2742,25 +2771,15 @@ impl WirefinApp {
                 return;
             }
         };
-        let mut token = self
-            .mcp_http_token_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if token.is_empty() {
-            let Ok(generated) = generate_random_token() else {
-                self.mcp_status_msg = Some((false, self.t("security.random_failed").to_string()));
+        let token = match self.ensure_mcp_http_token(window, cx) {
+            Ok(token) => token,
+            Err(err) => {
+                self.mcp_status_msg = Some((false, err));
                 cx.notify();
                 return;
-            };
-            token = generated;
-            self.mcp_http_token_input
-                .update(cx, |inp, cx| inp.set_value(token.clone(), window, cx));
-            self.mcp_http_advanced_open = true;
-        }
+            }
+        };
         self.mcp_local_settings.http_port = port;
-        self.mcp_local_settings.http_token = token.clone();
         self.mcp_local_settings.http_autostart = true;
 
         if let Some(mut prev) = self.mcp_http_handle.take() {
@@ -3933,9 +3952,6 @@ impl WirefinApp {
         }
         for layer in &pkt.layers {
             if matches!(layer.level, LayerLevel::L7 | LayerLevel::L4) {
-                if redactor.enabled {
-                    return out;
-                }
                 let fields: Vec<String> = layer
                     .fields
                     .iter()
@@ -4200,10 +4216,6 @@ impl WirefinApp {
                                 flow_text.push('\n');
                             }
                         }
-                        if redactor.enabled {
-                            parts.push(flow_text);
-                            continue;
-                        }
                         let deep = self
                             .current_flow_deep()
                             .filter(|_| self.selection.selected_flow == Some(fid))
@@ -4408,9 +4420,7 @@ impl WirefinApp {
                     line.trim_start()
                         .strip_prefix("- ")
                         .and_then(|s| s.split_whitespace().next())
-                        .is_none_or(|name| {
-                            wirefin_ai::tools::assistant_tool_allowed(name, strict, redact)
-                        })
+                        .is_none_or(|name| wirefin_ai::tools::assistant_tool_allowed(name, strict))
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -4783,15 +4793,14 @@ impl WirefinApp {
                                 None
                             };
 
-                            let tool_out = if wirefin_ai::tools::assistant_tool_allowed(
-                                &call.name, strict, redact,
-                            ) {
-                                mcp_server
-                                    .call_tool_direct(&call.name, &call.arguments_json)
-                                    .map(|text| outgoing.redact_text(&text))
-                            } else {
-                                Err("Tool unavailable under current privacy policy".to_owned())
-                            };
+                            let tool_out =
+                                if wirefin_ai::tools::assistant_tool_allowed(&call.name, strict) {
+                                    mcp_server
+                                        .call_tool_direct(&call.name, &call.arguments_json)
+                                        .map(|text| outgoing.redact_text(&text))
+                                } else {
+                                    Err("Tool unavailable under current privacy policy".to_owned())
+                                };
                             match tool_out {
                                 Ok(text) => {
                                     let char_count = text.chars().count();
@@ -12600,14 +12609,24 @@ impl WirefinApp {
             .as_ref()
             .is_some_and(|s| s.stdio_installed || s.http_installed);
 
-        let preview_opts = self.current_mcp_install_options(cx, install_mode);
+        let mut preview_opts = self.current_mcp_install_options(cx, install_mode);
+        if !matches!(install_mode, McpTransportMode::Stdio) && preview_opts.auth_token.is_none() {
+            // No token yet: one-click install generates one. Show where it will go.
+            preview_opts.auth_token = Some("<your-secret-token>".to_string());
+        }
         let (preview_fmt, preview_body) =
             render_client_config_preview(selected_client, &preview_opts);
         let preview_body_copy = preview_body.clone();
+        // The copied command names the variable but never the secret itself:
+        // the token stays out of the clipboard and shell history.
         let script_cmd = match install_mode {
             McpTransportMode::Stdio => "./scripts/install-mcp.sh --stdio",
-            McpTransportMode::Http => "./scripts/install-mcp.sh --http",
-            McpTransportMode::Both => "./scripts/install-mcp.sh --both",
+            McpTransportMode::Http => {
+                "WIREFIN_MCP_TOKEN=\"<your-secret-token>\" ./scripts/install-mcp.sh --http"
+            }
+            McpTransportMode::Both => {
+                "WIREFIN_MCP_TOKEN=\"<your-secret-token>\" ./scripts/install-mcp.sh --both"
+            }
         };
 
         let make_switch = |id: &'static str, checked: bool| {
@@ -13367,8 +13386,18 @@ impl WirefinApp {
                                                                             },
                                                                         )
                                                                         .on_click(cx.listener(
-                                                                            move |this, _, _, cx| {
+                                                                            move |this, _, window, cx| {
                                                                                 this.persist_mcp_custom_cli_path(cx);
+                                                                                if !matches!(
+                                                                                    this.mcp_install_mode,
+                                                                                    McpTransportMode::Stdio
+                                                                                ) && let Err(err) =
+                                                                                    this.ensure_mcp_http_token(window, cx)
+                                                                                {
+                                                                                    this.mcp_status_msg = Some((false, err));
+                                                                                    cx.notify();
+                                                                                    return;
+                                                                                }
                                                                                 let opts = this
                                                                                     .current_mcp_install_options(
                                                                                         cx,
@@ -25975,6 +26004,26 @@ impl WirefinApp {
                                         !this.ai_settings.strict_privacy;
                                     this.ai_settings.redaction_enabled = true;
                                     this.persist_ai_settings();
+                                    audit_event(
+                                        "security.strict_privacy.toggle",
+                                        LogLevel::Info,
+                                        &format!(
+                                            "AI strict privacy set to {}",
+                                            if this.ai_settings.strict_privacy {
+                                                "on"
+                                            } else {
+                                                "off"
+                                            }
+                                        ),
+                                        &[(
+                                            "enabled",
+                                            if this.ai_settings.strict_privacy {
+                                                "true"
+                                            } else {
+                                                "false"
+                                            },
+                                        )],
+                                    );
                                     cx.notify();
                                 }),
                             ))

@@ -510,6 +510,7 @@
   "security.subtitle": "Control AI / MCP secret redaction policies and inspect local NDJSON audit logs (0600 permissions, auto-rotated)",
   "security.section.redaction": "Redaction Policy",
   "security.token_save_failed": "Token could not be saved. HTTP MCP was not started.",
+  "security.token_invalid": "Token must be visible ASCII characters without spaces or line breaks",
   "security.random_failed": "Could not generate a secure token",
   "security.strict": "Strict AI privacy · metadata only, no history or tools",
   "ai.tip.strict": "Strict privacy enabled. Change in Security settings.",

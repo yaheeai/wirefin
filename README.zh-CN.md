@@ -175,7 +175,7 @@ wirefin mcp --stdio
 wirefin mcp --stdio --file fixtures/demo.pcapng
 
 # 模式二：本地回环实时 Streamable HTTP（强制仅绑定 127.0.0.1 / ::1）
-wirefin mcp --http 127.0.0.1:17890
+WIREFIN_MCP_TOKEN="<your-secret-token>" wirefin mcp --http 127.0.0.1:17890
 ```
 
 ## CLI 常用命令
