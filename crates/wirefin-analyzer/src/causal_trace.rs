@@ -2904,6 +2904,7 @@ mod tests {
                 capture_node: Some("edge-1".to_string()),
             };
             FlowChain {
+                iface: None,
                 id: FlowId(id),
                 key: wirefin_core::FlowKey {
                     proto: TransportProto::Tcp,
@@ -3525,6 +3526,7 @@ mod tests {
                 capture_node: Some("edge-k".to_string()),
             };
             FlowChain {
+                iface: None,
                 id: FlowId(id),
                 key: wirefin_core::FlowKey {
                     proto: TransportProto::Tcp,

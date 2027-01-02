@@ -1306,11 +1306,8 @@ impl PacketSource for RemotePacketSource {
         let queue = Arc::clone(&self.queue);
         let keylog_queue = Arc::clone(&self.keylog_queue);
         let shared_status = Arc::clone(&self.shared_status);
-        let iface_label = Some(format!(
-            "{}:{}",
-            self.config.target.effective_label(),
-            self.config.iface
-        ));
+        // Keep the host identity in capture_node and interface names independently filterable.
+        let iface_label = Some(parse_remote_iface_list(&self.config.iface).join(","));
         let capture_node = self.node_label.clone();
         let stderr_tail = stream.stderr_tail;
         self.bytes_received.store(0, Ordering::Relaxed);

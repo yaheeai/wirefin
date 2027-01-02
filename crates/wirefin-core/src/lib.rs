@@ -56,6 +56,7 @@ mod tests {
         severity: Severity,
     ) -> FlowChain {
         FlowChain {
+            iface: None,
             id: FlowId(id),
             key: FlowKey {
                 proto: TransportProto::Tcp,

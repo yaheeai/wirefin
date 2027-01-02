@@ -14,12 +14,14 @@ use wirefin_protocol::{
 const TIMEOUT_THRESHOLD_NS: u64 = 1_500_000_000; // 1.5s
 
 struct AnnouncedMedia {
+    iface: Option<String>,
     sip_flow_id: FlowId,
     capture_node: Option<String>,
     endpoint: SdpMediaEndpoint,
 }
 
-type FlowBucketKey = (Option<String>, FlowKey);
+/// `(capture_node, iface, canonical 5-tuple)`.
+type FlowBucketKey = (Option<String>, Option<String>, FlowKey);
 
 struct FlowBuilder {
     id: FlowId,
@@ -160,7 +162,7 @@ pub fn estimate_dual_vantage_clock_offsets(flows: &[FlowChain]) -> HashMap<Strin
 /// Groups raw packets into reconstructed `FlowChain` timelines with stages, pairings,
 /// TCP derived analysis, L7 RTT linkage, SDP -> RTP correlation, and break-event diagnostics.
 ///
-/// Flows are partitioned by `(capture_node, FlowKey)` so dual-vantage multi-node captures of
+/// Flows are partitioned by `(capture_node, iface, FlowKey)` so dual-vantage multi-node captures of
 /// the same 5-tuple never collide or produce false TCP retransmission/out-of-order alerts.
 pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
     let mut order: Vec<FlowBucketKey> = Vec::new();
@@ -181,7 +183,7 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             server: dst,
         }
         .canonical();
-        let bucket_key: FlowBucketKey = (raw.capture_node.clone(), canonical);
+        let bucket_key: FlowBucketKey = (raw.capture_node.clone(), raw.iface.clone(), canonical);
 
         let builder = builders.entry(bucket_key.clone()).or_insert_with(|| {
             let id = FlowId(next_flow_id);
@@ -223,6 +225,7 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
             let sip_node = builder.capture_node.clone();
             for ep in &parsed.l7_meta.sip_sdp_media {
                 announced_media.push(AnnouncedMedia {
+                    iface: raw.iface.clone(),
                     sip_flow_id,
                     capture_node: sip_node.clone(),
                     endpoint: ep.clone(),
@@ -240,7 +243,9 @@ pub fn analyze_packets(packets: &[RawPacket]) -> Vec<FlowChain> {
     let mut flows = Vec::with_capacity(order.len());
     for key in order {
         if let Some(builder) = builders.remove(&key) {
-            flows.push(finalize_flow(builder, &mut next_stage_id));
+            let mut flow = finalize_flow(builder, &mut next_stage_id);
+            flow.iface = key.1;
+            flows.push(flow);
         }
     }
 
@@ -1169,6 +1174,7 @@ fn finalize_flow(mut builder: FlowBuilder, next_stage_id: &mut u64) -> FlowChain
     };
 
     let mut flow = FlowChain {
+        iface: None,
         id: builder.id,
         key: builder.key,
         app_proto,
@@ -1332,18 +1338,21 @@ fn find_matching_sdp_media<'a>(
     };
     let c = flow.key.client;
     let s = flow.key.server;
-    // Prefer same-node exact (ip, port, is_tcp) match, then cross-node exact match, then port-only fallback.
+    // Prefer the same interface on the same node, then same-node exact (ip, port, is_tcp)
+    // match, then cross-node exact match, then port-only fallback.
+    let exact = |m: &&AnnouncedMedia| {
+        m.capture_node == flow.capture_node
+            && m.endpoint.is_tcp == is_tcp
+            && m.endpoint.port > 0
+            && m.endpoint.ip.is_some_and(|ip| {
+                (ip == c.ip && m.endpoint.port == c.port)
+                    || (ip == s.ip && m.endpoint.port == s.port)
+            })
+    };
     announced
         .iter()
-        .find(|m| {
-            m.capture_node == flow.capture_node
-                && m.endpoint.is_tcp == is_tcp
-                && m.endpoint.port > 0
-                && m.endpoint.ip.is_some_and(|ip| {
-                    (ip == c.ip && m.endpoint.port == c.port)
-                        || (ip == s.ip && m.endpoint.port == s.port)
-                })
-        })
+        .find(|m| m.iface == flow.iface && exact(m))
+        .or_else(|| announced.iter().find(exact))
         .or_else(|| {
             announced.iter().find(|m| {
                 m.endpoint.is_tcp == is_tcp

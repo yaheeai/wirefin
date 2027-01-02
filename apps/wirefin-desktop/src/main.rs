@@ -5,6 +5,7 @@
 
 mod app;
 mod app_menus;
+mod attribution;
 mod brand;
 mod display_filter;
 mod expert_info;

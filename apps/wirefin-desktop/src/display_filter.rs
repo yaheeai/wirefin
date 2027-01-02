@@ -51,6 +51,7 @@ pub enum FilterExpr {
     TcpSyn(bool),
     TcpFin(bool),
     Retransmission(bool),
+    Iface(EqOp, String),
     TextContains(TextField, String),
     PayloadContains(String),
 }
@@ -112,6 +113,7 @@ pub enum PortField {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextField {
+    Interface,
     Host,
     Process,
     Node,
@@ -498,6 +500,12 @@ impl FilterExpr {
                     .any(|p| p.direction == Direction::Retransmission);
                 has_ret == *want
             }
+            Self::Iface(op, name) => {
+                flow.iface
+                    .as_ref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                    == (*op == EqOp::Eq)
+            }
             Self::Node(op, target) => {
                 let matched = flow
                     .capture_node
@@ -513,6 +521,10 @@ impl FilterExpr {
                     flow.service_name.to_ascii_lowercase().contains(needle)
                         || flow.title.to_ascii_lowercase().contains(needle)
                 }
+                TextField::Interface => flow
+                    .iface
+                    .as_ref()
+                    .is_some_and(|s| s.to_ascii_lowercase().contains(needle)),
                 TextField::Process => flow
                     .process
                     .as_ref()
@@ -797,6 +809,7 @@ fn looks_like_filter(input: &str) -> bool {
         "sni ",
         "service ",
         "proc ",
+        "iface ",
         "process ",
         "!",
     ];
@@ -1157,6 +1170,9 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
             "host" | "sni" | "service" | "dns.qry.name" => {
                 Ok(FilterExpr::TextContains(TextField::Host, val))
             }
+            "iface" | "frame.interface_name" => {
+                Ok(FilterExpr::TextContains(TextField::Interface, val))
+            }
             "proc" | "process" => Ok(FilterExpr::TextContains(TextField::Process, val)),
             "node" | "capture.node" => Ok(FilterExpr::TextContains(TextField::Node, val)),
             "payload" => Ok(FilterExpr::PayloadContains(val)),
@@ -1215,6 +1231,14 @@ fn parse_atom(input: &str) -> Result<FilterExpr, String> {
 
 fn build_cmp_expr(field: &str, op: CmpOp, val: &str) -> Result<FilterExpr, String> {
     match field {
+        "iface" | "frame.interface_name" => Ok(FilterExpr::Iface(
+            match op {
+                CmpOp::Eq => EqOp::Eq,
+                CmpOp::Ne => EqOp::Ne,
+                _ => return Err(format!("{field} == / !=")),
+            },
+            val.trim_matches('"').into(),
+        )),
         "ip.addr" | "ip.src" | "ip.dst" => {
             let eq_op = match op {
                 CmpOp::Eq => EqOp::Eq,
@@ -1397,6 +1421,7 @@ enum FieldKind {
     FrameNumber,
     Payload,
     TextHost,
+    TextIface,
     TextProc,
     BareProto,
     BareFlag,
@@ -1571,6 +1596,12 @@ const FIELD_SPECS: &[FieldSpec] = &[
         desc: "服务名包含",
         kind: FieldKind::TextHost,
         starter: false,
+    },
+    FieldSpec {
+        name: "iface",
+        desc: "抓包网卡",
+        kind: FieldKind::TextIface,
+        starter: true,
     },
     FieldSpec {
         name: "proc",
@@ -1837,6 +1868,7 @@ fn operators_for(kind: FieldKind) -> &'static [(&'static str, &'static str)] {
         | FieldKind::RtpSsrc
         | FieldKind::TlsJa3 => &[("contains", "包含子串"), ("==", "等于")],
         FieldKind::TraceFormat => &[("==", "等于")],
+        FieldKind::TextIface => &[("==", "等于"), ("!=", "不等于"), ("contains", "包含子串")],
         FieldKind::Node => &[
             ("==", "等于"),
             ("!=", "不等于"),
@@ -1924,6 +1956,7 @@ fn sample_values_for(kind: FieldKind) -> &'static [(&'static str, &'static str)]
             ("192.168.1.1", "内网网关"),
             ("10.0.0.1", "内网网段"),
         ],
+        FieldKind::TextIface => &[("en1", "抓包网卡")],
         FieldKind::TextHost => &[
             ("\"api\"", "API 接口"),
             ("\"google.com\"", "示例域名"),
@@ -2233,6 +2266,7 @@ pub struct FilterSuggestContext {
     pub tcp_ports: Vec<u16>,
     pub udp_ports: Vec<u16>,
     pub hosts: Vec<String>,
+    pub interfaces: Vec<String>,
     pub processes: Vec<String>,
     pub sip_call_ids: Vec<String>,
     pub trace_ids: Vec<String>,
@@ -2260,6 +2294,7 @@ impl FilterSuggestContext {
         let mut tcp_port_counts: HashMap<u16, usize> = HashMap::new();
         let mut udp_port_counts: HashMap<u16, usize> = HashMap::new();
         let mut host_counts: HashMap<String, usize> = HashMap::new();
+        let mut interfaces = HashMap::new();
         let mut proc_counts: HashMap<String, usize> = HashMap::new();
         let mut call_id_counts: HashMap<String, usize> = HashMap::new();
         let mut trace_id_counts: HashMap<String, usize> = HashMap::new();
@@ -2293,6 +2328,9 @@ impl FilterSuggestContext {
                 _ => {}
             }
 
+            if let Some(name) = &flow.iface {
+                *interfaces.entry(name.clone()).or_insert(0) += 1;
+            }
             let svc = flow.service_name.trim();
             if !svc.is_empty() && svc != client_ip && svc != server_ip {
                 *host_counts.entry(svc.to_string()).or_insert(0) += 1;
@@ -2346,6 +2384,7 @@ impl FilterSuggestContext {
             tcp_ports: top_freq_u16s(tcp_port_counts, TOP_LIMIT),
             udp_ports: top_freq_u16s(udp_port_counts, TOP_LIMIT),
             hosts: top_freq_strings(host_counts, TOP_LIMIT),
+            interfaces: top_freq_strings(interfaces, TOP_LIMIT),
             processes: top_freq_strings(proc_counts, TOP_LIMIT),
             sip_call_ids: top_freq_strings(call_id_counts, TOP_LIMIT),
             trace_ids: top_freq_strings(trace_id_counts, TOP_LIMIT),
@@ -2403,6 +2442,7 @@ fn context_values_for(kind: FieldKind, ctx: &FilterSuggestContext) -> Vec<String
         FieldKind::Port => ctx.tcp_ports.iter().map(ToString::to_string).collect(),
         FieldKind::UdpPort => ctx.udp_ports.iter().map(ToString::to_string).collect(),
         FieldKind::TextHost => ctx.hosts.iter().map(|v| format!("\"{v}\"")).collect(),
+        FieldKind::TextIface => ctx.interfaces.iter().map(|v| format!("\"{v}\"")).collect(),
         FieldKind::TextProc => ctx.processes.iter().map(|v| format!("\"{v}\"")).collect(),
         FieldKind::SipCallId => ctx
             .sip_call_ids
@@ -2835,6 +2875,34 @@ mod tests {
         assert!(s_method.iter().any(|s| s.label == "REGISTER"));
     }
 
+    #[test]
+    fn filters_by_capture_interface() {
+        let mut flow = make_test_flow(
+            1,
+            TransportProto::Tcp,
+            "10.0.0.1",
+            3000,
+            "10.0.0.2",
+            443,
+            1,
+            1,
+            "host",
+            "TLS",
+            None,
+        );
+        flow.iface = Some("utun3".into());
+        for (query, want) in [
+            ("iface == utun3", true),
+            ("iface == utun1", false),
+            ("iface contains utun", true),
+            ("iface != en1", true),
+        ] {
+            let DisplayFilterStatus::Expr(expr) = parse_display_filter(query) else {
+                panic!("{query}")
+            };
+            assert_eq!(expr.matches(&flow), want);
+        }
+    }
     fn make_test_flow(
         id: u64,
         proto: TransportProto,
@@ -2896,6 +2964,7 @@ mod tests {
             capture_node: None,
         };
         FlowChain {
+            iface: None,
             id: FlowId(id),
             key: FlowKey {
                 proto,

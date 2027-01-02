@@ -624,5 +624,6 @@
   "ssh.state.probing": "验证中",
   "ssh.state.error": "异常",
   "ssh.state.ready": "已就绪",
-  "ssh.state.unverified": "待验证"
+  "ssh.state.unverified": "待验证",
+  "capture.clash": "Clash/Mihomo 运行中"
 }

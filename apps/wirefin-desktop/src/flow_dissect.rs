@@ -1286,6 +1286,7 @@ mod tests {
 
     fn wrap_flow(app_proto: AppProto, packets: Vec<DecodedPacket>) -> FlowChain {
         FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,

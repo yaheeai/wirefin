@@ -1610,6 +1610,12 @@ pub(crate) struct WirefinApp {
     capture_stop: Arc<AtomicBool>,
     capture_packets: Arc<Mutex<Vec<RawPacket>>>,
     capture_bytes_counter: Arc<AtomicU64>,
+    /// Frames the kernel dropped before libpcap read them, summed over local handles.
+    capture_kernel_drops: Arc<AtomicU64>,
+    /// Route table view used for TUN/VPN labels and the joint-capture shortcut.
+    routes: wirefin_capture::routes::Routes,
+    /// Interface picked automatically; a finished route probe may still replace it.
+    auto_selected_iface: Option<String>,
     capture_rate_samples: VecDeque<(Instant, u64)>,
     capture_bytes_per_sec: f64,
     capture_total_bytes: u64,
@@ -2149,6 +2155,12 @@ impl WirefinApp {
         let capture_perm = check_capture_permission();
         let capture_ifaces = load_capture_interfaces();
         let selected_iface = pick_default_interface(&capture_ifaces);
+        let auto_selected_iface = Some(selected_iface.clone());
+        // Route lookups spawn system tools, so the first probe runs after startup.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |app, cx| app.refresh_routes(cx));
+        })
+        .detach();
         let selection = SelectionState::new();
         #[cfg(not(target_os = "macos"))]
         let app_menu_bar = AppMenuBar::new(cx);
@@ -2469,6 +2481,9 @@ impl WirefinApp {
             capture_stop: Arc::new(AtomicBool::new(false)),
             capture_packets: Arc::new(Mutex::new(Vec::new())),
             capture_bytes_counter: Arc::new(AtomicU64::new(0)),
+            capture_kernel_drops: Arc::new(AtomicU64::new(0)),
+            routes: wirefin_capture::routes::Routes::default(),
+            auto_selected_iface,
             capture_rate_samples: VecDeque::new(),
             capture_bytes_per_sec: 0.0,
             capture_total_bytes: 0,
@@ -5698,7 +5713,9 @@ impl WirefinApp {
             .any(|i| i.is_up && !i.is_loopback);
         if selected_missing || (selected_is_loopback && has_up_non_loopback) {
             self.selected_iface = pick_default_interface(&self.capture_ifaces);
+            self.auto_selected_iface = Some(self.selected_iface.clone());
         }
+        self.refresh_routes(cx);
         self.selected_local_ifaces
             .retain(|name| self.capture_ifaces.iter().any(|i| &i.name == name));
         if self.selected_local_ifaces.is_empty() && !self.selected_iface.is_empty() {
@@ -5706,6 +5723,43 @@ impl WirefinApp {
                 .insert(self.selected_iface.clone());
         }
         cx.notify();
+    }
+
+    /// Probes the route table off the UI thread (it runs `route`, `scutil` and `pgrep`).
+    /// The result only replaces an interface that was picked automatically.
+    fn refresh_routes(&mut self, cx: &mut Context<Self>) {
+        let probe = cx
+            .background_executor()
+            .spawn(async { wirefin_capture::routes::Routes::probe() });
+        cx.spawn(async move |this, cx| {
+            let routes = probe.await;
+            let _ = this.update(cx, |app, cx| {
+                app.routes = routes;
+                if !app.capture_running
+                    && app.auto_selected_iface.as_ref() == Some(&app.selected_iface)
+                {
+                    let pick = app.routes.recommend(&app.capture_ifaces);
+                    if !pick.is_empty() && pick != app.selected_iface {
+                        if app.selected_local_ifaces.len() == 1
+                            && app.selected_local_ifaces.contains(&app.selected_iface)
+                        {
+                            app.selected_local_ifaces = BTreeSet::from([pick.clone()]);
+                        }
+                        app.selected_iface = pick;
+                        app.auto_selected_iface = Some(app.selected_iface.clone());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn kernel_drop_suffix(&self) -> String {
+        match self.capture_kernel_drops.load(Ordering::Relaxed) {
+            0 => String::new(),
+            n => crate::tr_fmt!(" · 内核丢包 {n}", " · {n} dropped by kernel"),
+        }
     }
 
     fn trigger_live_capture_button(&mut self, cx: &mut Context<Self>) {
@@ -5790,12 +5844,17 @@ impl WirefinApp {
             let iface = self.selected_iface.clone();
             let bpf_filter_val = self.bpf_filter_input.read(cx).value().to_string();
             self.bpf_filter = bpf_filter_val.clone();
+            let kernel_drops = Arc::clone(&self.capture_kernel_drops);
             let handle = std::thread::spawn(move || {
                 let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
                     iface,
                     bpf_filter: bpf_filter_val,
                     ..Default::default()
                 });
+                #[cfg(target_os = "macos")]
+                src.defer_attribution();
+                let mut processes = crate::attribution::Snapshots::new();
+                let mut seen_drops = 0u32;
                 if let Err(err) = src.start() {
                     if let Ok(mut slot) = err_slot.lock() {
                         *slot = Some(err.to_string());
@@ -5805,7 +5864,7 @@ impl WirefinApp {
                 while !stop.load(Ordering::Relaxed) {
                     let mut drained_any = false;
                     loop {
-                        let batch = src.poll_batch(LIVE_DRAIN_BATCH_SIZE);
+                        let mut batch = src.poll_batch(LIVE_DRAIN_BATCH_SIZE);
                         if batch.is_empty() {
                             break;
                         }
@@ -5813,6 +5872,7 @@ impl WirefinApp {
                         let count = batch.len();
                         let batch_bytes: u64 = batch.iter().map(|p| p.data.len() as u64).sum();
                         bytes_counter.fetch_add(batch_bytes, Ordering::Relaxed);
+                        processes.attribute(&mut batch);
                         if let Ok(mut buf) = packets.lock() {
                             buf.extend(batch);
                         }
@@ -5820,6 +5880,7 @@ impl WirefinApp {
                             break;
                         }
                     }
+                    record_kernel_drops(&src, &mut seen_drops, &kernel_drops);
                     match src.status() {
                         CaptureStatus::Running | CaptureStatus::Paused => {}
                         CaptureStatus::Error(msg) => {
@@ -7093,6 +7154,7 @@ impl WirefinApp {
         local_bpf: String,
         global_stop: Arc<AtomicBool>,
         shared_packets: Arc<Mutex<Vec<RawPacket>>>,
+        kernel_drops: Arc<AtomicU64>,
     ) -> LiveNodeWorker {
         use std::sync::atomic::AtomicUsize;
 
@@ -7119,6 +7181,7 @@ impl WirefinApp {
             let worker_label = label.clone();
             let iface_for_thread = iface_name.clone();
             let bpf_for_thread = local_bpf.clone();
+            let kernel_drops = Arc::clone(&kernel_drops);
 
             threads.push(std::thread::spawn(move || {
                 let mut src = wirefin_capture::LibpcapSource::new(CaptureConfig {
@@ -7126,6 +7189,10 @@ impl WirefinApp {
                     bpf_filter: bpf_for_thread,
                     ..Default::default()
                 });
+                #[cfg(target_os = "macos")]
+                src.defer_attribution();
+                let mut processes = crate::attribution::Snapshots::new();
+                let mut seen_drops = 0u32;
                 if let Err(err) = src.start() {
                     if let Ok(mut slot) = t_err.lock() {
                         *slot = Some(err.to_string());
@@ -7147,6 +7214,7 @@ impl WirefinApp {
                         let batch_bytes: u64 = batch.iter().map(|p| p.data.len() as u64).sum();
                         t_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
                         t_pkts.fetch_add(count as u64, Ordering::Relaxed);
+                        processes.attribute(&mut batch);
                         for pkt in &mut batch {
                             pkt.capture_node = Some(worker_label.clone());
                         }
@@ -7160,6 +7228,7 @@ impl WirefinApp {
                             break;
                         }
                     }
+                    record_kernel_drops(&src, &mut seen_drops, &kernel_drops);
                     match src.status() {
                         CaptureStatus::Running | CaptureStatus::Paused => {}
                         CaptureStatus::Error(msg) => {
@@ -7789,6 +7858,7 @@ impl WirefinApp {
                 local_bpf,
                 Arc::clone(&self.capture_stop),
                 Arc::clone(&self.capture_packets),
+                Arc::clone(&self.capture_kernel_drops),
             ));
         }
 
@@ -8007,6 +8077,7 @@ impl WirefinApp {
                         bpf,
                         Arc::clone(&self.capture_stop),
                         Arc::clone(&self.capture_packets),
+                        Arc::clone(&self.capture_kernel_drops),
                     )
                 })
             }
@@ -9297,9 +9368,10 @@ impl WirefinApp {
             .clone()
             .unwrap_or_else(|| self.selected_iface_display());
         self.source_label = crate::tr_fmt!(
-            "实时抓包 · {} ({display_pkts} pkts)",
-            "Live capture · {} ({display_pkts} pkts)",
-            iface_disp
+            "实时抓包 · {} ({display_pkts} pkts){}",
+            "Live capture · {} ({display_pkts} pkts){}",
+            iface_disp,
+            self.kernel_drop_suffix()
         );
         self.sync_live_mcp_snapshot();
         if let Some(fid) = prev_flow
@@ -9349,6 +9421,7 @@ impl WirefinApp {
 
     fn reset_capture_traffic_metrics(&mut self) {
         self.capture_bytes_counter.store(0, Ordering::Relaxed);
+        self.capture_kernel_drops.store(0, Ordering::Relaxed);
         self.capture_rate_samples.clear();
         self.capture_bytes_per_sec = 0.0;
         self.capture_total_bytes = 0;
@@ -26849,7 +26922,7 @@ impl WirefinApp {
         for (idx, iface) in self.capture_ifaces.iter().enumerate() {
             let name = iface.name.clone();
             let name_go = name.clone();
-            let label = iface.label.clone();
+            let label = self.routes.label(iface);
             let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             let is_sel = self.selected_local_ifaces.contains(&iface.name);
@@ -28504,6 +28577,46 @@ impl WirefinApp {
                         window,
                         cx,
                     )),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(tokens::FONT_CAPTION)
+                            .text_color(muted)
+                            .child(self.routes.summary(self.t("capture.clash"))),
+                    )
+                    .when_some(
+                        self.routes.pair(&self.capture_ifaces),
+                        |row, (tun, wan)| {
+                            let label = crate::tr_fmt!(
+                                "联合抓包 {tun} + {wan}",
+                                "Capture {tun} + {wan}"
+                            );
+                            row.child(action_btn_ghost("dual-iface", label, pal).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.selected_local_ifaces =
+                                        BTreeSet::from([tun.clone(), wan.clone()]);
+                                    this.local_channel_enabled = true;
+                                    this.selected_iface = tun.clone();
+                                    this.auto_selected_iface = None;
+                                    this.iface_picker_open = false;
+                                    this.start_multi_channel_capture(
+                                        vec![tun.clone(), wan.clone()],
+                                        Vec::new(),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        },
+                    ),
             )
             .child(local_iface_list);
 
@@ -34101,7 +34214,7 @@ impl WirefinApp {
         let mut iface_list = v_flex().gap_1();
         for (idx, iface) in quick_ifaces.iter().enumerate() {
             let name = iface.name.clone();
-            let label = iface.label.clone();
+            let label = self.routes.label(iface);
             let primary_ip = iface.primary_address().map(str::to_string);
             let is_up = iface.is_up && iface.is_running;
             iface_list = iface_list.child(
@@ -35199,6 +35312,19 @@ pub(crate) fn copy_text_to_clipboard(text: &str, cx: &App) {
 
 fn pick_default_interface(ifaces: &[InterfaceInfo]) -> String {
     wirefin_capture::pick_default_interface(ifaces)
+}
+
+/// Adds the growth of a handle's kernel drop counter to the session total.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn record_kernel_drops(src: &wirefin_capture::LibpcapSource, seen: &mut u32, total: &AtomicU64) {
+    if let Some(now) = src.kernel_drops() {
+        total.fetch_add(u64::from(now.wrapping_sub(*seen)), Ordering::Relaxed);
+        *seen = now;
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn record_kernel_drops(_src: &wirefin_capture::LibpcapSource, _seen: &mut u32, _total: &AtomicU64) {
 }
 
 fn load_capture_interfaces() -> Vec<InterfaceInfo> {

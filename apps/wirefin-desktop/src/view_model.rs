@@ -258,6 +258,7 @@ mod tests {
     fn formats_raw_hex_and_http_curl() {
         assert_eq!(format_raw_hex(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
         let flow = FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,

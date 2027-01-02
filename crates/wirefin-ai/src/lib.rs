@@ -70,6 +70,7 @@ mod tests {
             },
         };
         let flow = FlowChain {
+            iface: None,
             id: FlowId(7),
             key,
             app_proto: AppProto::Http1,

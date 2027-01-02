@@ -158,7 +158,7 @@ fn read_pcap(bytes: &[u8], le: bool, nanos: bool) -> Result<Vec<RawPacket>, Core
 fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
     let mut pos = 0usize;
     let mut le = true;
-    let mut interfaces: Vec<(LinkType, u64, u64, i64)> = Vec::new(); // (link_type, ts_num_ns, ts_den, ts_offset_s)
+    let mut interfaces: Vec<(LinkType, u64, u64, i64, Option<String>)> = Vec::new(); // (link_type, ts_num_ns, ts_den, ts_offset_s)
     let mut pending_proc: Option<ProcessInfo> = None;
     let mut pending_node: Option<String> = None;
     let mut out = Vec::new();
@@ -185,6 +185,8 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                 ));
             }
             interfaces.clear();
+            pending_proc = None;
+            pending_node = None;
             pos += blen;
             continue;
         }
@@ -201,8 +203,14 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
             PCAPNG_BLOCK_IDB => {
                 if body.len() >= 8 {
                     let link_code = read_u16(body, 0, le)? as u32;
-                    let (ts_num, ts_den, ts_offset_s) = parse_idb_ts_meta(&body[8..], le);
-                    interfaces.push((LinkType::from_dlt(link_code), ts_num, ts_den, ts_offset_s));
+                    let (ts_num, ts_den, ts_offset_s, iface) = parse_idb_ts_meta(&body[8..], le);
+                    interfaces.push((
+                        LinkType::from_dlt(link_code),
+                        ts_num,
+                        ts_den,
+                        ts_offset_s,
+                        iface,
+                    ));
                 }
             }
             PCAPNG_BLOCK_WIREFIN_PROC => {
@@ -231,11 +239,11 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                 }
                 let orig_len = read_u32(body, 0, le)?;
                 let cap_len = (orig_len as usize).min(body.len() - 4);
-                let (link_type, _, _, _) =
+                let (link_type, _, _, _, iface) =
                     interfaces
                         .first()
-                        .copied()
-                        .unwrap_or((LinkType::Ethernet, 1_000, 1, 0));
+                        .cloned()
+                        .unwrap_or((LinkType::Ethernet, 1_000, 1, 0, None));
                 out.push(RawPacket {
                     id: PacketId(next_id),
                     timestamp_ns: 0,
@@ -243,7 +251,7 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                     wire_len: orig_len,
                     data: Arc::from(&body[4..4 + cap_len]),
                     process: pending_proc.take(),
-                    iface: None,
+                    iface,
                     capture_node: pending_node.take(),
                 });
                 next_id += 1;
@@ -263,10 +271,10 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                         actual: body.len(),
                     });
                 }
-                let (link_type, ts_num, ts_den, ts_offset_s) = interfaces
+                let (link_type, ts_num, ts_den, ts_offset_s, iface) = interfaces
                     .get(iface_id)
-                    .copied()
-                    .unwrap_or((LinkType::Ethernet, 1_000, 1, 0));
+                    .cloned()
+                    .unwrap_or((LinkType::Ethernet, 1_000, 1, 0, None));
                 let raw_ts = (ts_high << 32) | ts_low;
                 let scaled_ns = if ts_den == 1 {
                     raw_ts.saturating_mul(ts_num)
@@ -286,7 +294,7 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
                     wire_len: orig_len,
                     data: Arc::from(&body[20..20 + cap_len]),
                     process: pending_proc.take(),
-                    iface: None,
+                    iface,
                     capture_node: pending_node.take(),
                 });
                 next_id += 1;
@@ -305,7 +313,8 @@ fn read_pcapng(bytes: &[u8]) -> Result<CaptureData, CoreError> {
 
 /// Parses IDB timestamp options: `(num_ns, den, offset_seconds)` so that
 /// `timestamp_ns = raw_ts * num_ns / den + offset_seconds * 1e9`.
-fn parse_idb_ts_meta(opts: &[u8], le: bool) -> (u64, u64, i64) {
+fn parse_idb_ts_meta(opts: &[u8], le: bool) -> (u64, u64, i64, Option<String>) {
+    let mut iface = None;
     let mut num_ns = 1_000u64; // default: microseconds (10^-6 s)
     let mut den = 1u64;
     let mut offset_s = 0i64;
@@ -321,7 +330,12 @@ fn parse_idb_ts_meta(opts: &[u8], le: bool) -> (u64, u64, i64) {
         if code == 0 {
             break;
         }
-        if code == 9 && len == 1 && pos < opts.len() {
+        if code == 2 && len > 0 && len <= 256 && pos + len as usize <= opts.len() {
+            iface = std::str::from_utf8(&opts[pos..pos + len as usize])
+                .ok()
+                .filter(|s| !s.contains(char::is_control))
+                .map(str::to_owned);
+        } else if code == 9 && len == 1 && pos < opts.len() {
             let val = opts[pos];
             if val & 0x80 == 0 {
                 // Decimal power: 10^-val seconds
@@ -350,7 +364,7 @@ fn parse_idb_ts_meta(opts: &[u8], le: bool) -> (u64, u64, i64) {
         let padded = (len as usize + 3) & !3;
         pos = pos.saturating_add(padded);
     }
-    (num_ns, den, offset_s)
+    (num_ns, den, offset_s, iface)
 }
 
 fn parse_wirefin_proc_block(body: &[u8]) -> Option<ProcessInfo> {
@@ -413,21 +427,27 @@ pub fn write_pcapng_with_dsb(packets: &[RawPacket], tls_keylog: Option<&str>) ->
     push_block(&mut buf, PCAPNG_BLOCK_SHB, &shb_body);
 
     // 2. IDBs (one per distinct LinkType in order; default Ethernet if empty)
-    let mut link_types: Vec<LinkType> = Vec::new();
+    let mut link_types: Vec<(LinkType, Option<&str>)> = Vec::new();
     for pkt in packets {
-        if !link_types.contains(&pkt.link_type) {
-            link_types.push(pkt.link_type);
+        if !link_types.contains(&(pkt.link_type, pkt.iface.as_deref())) {
+            link_types.push((pkt.link_type, pkt.iface.as_deref()));
         }
     }
     if link_types.is_empty() {
-        link_types.push(LinkType::Ethernet);
+        link_types.push((LinkType::Ethernet, None));
     }
-    for link in &link_types {
+    for (link, name) in &link_types {
         let mut idb_body = Vec::new();
         idb_body.extend_from_slice(&(link.to_dlt() as u16).to_le_bytes());
         idb_body.extend_from_slice(&0u16.to_le_bytes()); // reserved
         idb_body.extend_from_slice(&65535u32.to_le_bytes()); // snaplen
         // option if_tsresol (9): length 1, value 9 (10^-9 s), padded to 4 bytes
+        if let Some(name) = name.filter(|n| n.len() <= 256) {
+            idb_body.extend_from_slice(&2u16.to_le_bytes());
+            idb_body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            idb_body.extend_from_slice(name.as_bytes());
+            pad_to_4(&mut idb_body);
+        }
         idb_body.extend_from_slice(&9u16.to_le_bytes());
         idb_body.extend_from_slice(&1u16.to_le_bytes());
         idb_body.extend_from_slice(&[9u8, 0, 0, 0]);
@@ -454,7 +474,7 @@ pub fn write_pcapng_with_dsb(packets: &[RawPacket], tls_keylog: Option<&str>) ->
     for pkt in packets {
         let iface_id = link_types
             .iter()
-            .position(|lt| *lt == pkt.link_type)
+            .position(|lt| *lt == (pkt.link_type, pkt.iface.as_deref()))
             .unwrap_or(0) as u32;
         if let Some(ref proc) = pkt.process {
             let name_bytes = proc.name.as_bytes();

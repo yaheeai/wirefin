@@ -140,6 +140,7 @@ mod tests {
     #[test]
     fn empty_flow_yields_default_trend() {
         let flow = FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,
