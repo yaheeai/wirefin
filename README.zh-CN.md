@@ -207,6 +207,8 @@ wirefin follow fixtures/demo.pcapng 2 --format json
 # 列出本机或远端 SSH 网卡 & 实时抓包（支持跳板机与可选 Linux eBPF HTTPS 解密）
 wirefin interfaces [--ssh root@10.0.0.10 --ssh-jump bastion]
 wirefin capture --iface en0 --duration 10 --out live.pcapng
+# macOS/Linux：隧道与物理网卡联合抓包
+wirefin capture --iface utun3,en0 --duration 10 --out tunnel.pcapng
 wirefin capture --ssh root@10.0.0.10 --iface any --snaplen 2048 --duration 15 --out remote.pcapng
 wirefin capture --ssh root@10.0.0.10 --ebpf-tls --ebpf-target nginx --duration 15 --out decrypted.pcapng
 

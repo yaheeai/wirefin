@@ -31,6 +31,7 @@ const BLOCK_TYPE_SHB: u32 = 0x0a0d_0d0a;
 
 const DSB_SECRETS_TYPE_TLS_KEY_LOG: u32 = 0x544c_534b; // "TLSK"
 
+const IDB_OPT_IF_NAME: u16 = 2;
 const IDB_OPT_IF_TSRESOL: u16 = 9;
 
 #[derive(Debug, Clone, Copy)]
@@ -113,8 +114,9 @@ impl TsResol {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct PcapngInterface {
+    name: String,
     link_type: LinkType,
     ts_resol: TsResol,
 }
@@ -312,9 +314,22 @@ impl<R: Read> StreamingPcapReader<R> {
             wire_len: orig_len,
             data: Arc::from(payload),
             process: None,
-            iface: self.iface_label.clone(),
+            iface: self
+                .iface_label
+                .as_deref()
+                .and_then(|v| v.split(',').next())
+                .map(str::to_owned),
             capture_node: self.capture_node.clone(),
         }))
+    }
+
+    fn pcapng_interface(&self, id: usize) -> Result<&PcapngInterface, CoreError> {
+        match &self.format {
+            StreamFormat::Pcapng { interfaces, .. } => interfaces.get(id).ok_or_else(|| {
+                CoreError::InvalidPacket(format!("undefined PCAPNG interface {id}"))
+            }),
+            _ => unreachable!(),
+        }
     }
 
     fn read_pcapng_packet(&mut self) -> Result<Option<RawPacket>, CoreError> {
@@ -408,10 +423,26 @@ impl<R: Read> StreamingPcapReader<R> {
                     }
 
                     let dlt = u32::from(order.read_u16(&body[0..2]));
-                    let ts_resol = parse_idb_tsresol(&body[8..], order);
+                    let (ts_resol, name) = parse_idb_options(&body[8..], order);
 
                     if let StreamFormat::Pcapng { interfaces, .. } = &mut self.format {
+                        // dumpcap emits IDBs in the same order as its -i flags. Keep
+                        // those labels when if_name is absent, and never collapse
+                        // additional anonymous interfaces onto the source label.
+                        let index = interfaces.len();
+                        let name = name
+                            .or_else(|| {
+                                self.iface_label
+                                    .as_deref()?
+                                    .split(',')
+                                    .nth(index)
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| format!("idb#{index}"));
                         interfaces.push(PcapngInterface {
+                            name,
                             link_type: LinkType::from_dlt(dlt),
                             ts_resol,
                         });
@@ -447,32 +478,24 @@ impl<R: Read> StreamingPcapReader<R> {
                         )));
                     }
 
-                    let iface = match &self.format {
-                        StreamFormat::Pcapng { interfaces, .. } => {
-                            interfaces.get(iface_id).copied()
-                        }
-                        _ => None,
-                    }
-                    .unwrap_or(PcapngInterface {
-                        link_type: LinkType::Ethernet,
-                        ts_resol: TsResol::default(),
-                    });
-
+                    let iface = self.pcapng_interface(iface_id)?;
                     let raw_ts = (ts_high << 32) | ts_low;
                     let timestamp_ns = iface.ts_resol.to_nanos(raw_ts);
                     let payload: Arc<[u8]> = Arc::from(&body[20..20 + cap_len]);
 
+                    let name = iface.name.clone();
+                    let link_type = iface.link_type;
                     let id = PacketId(self.next_id);
                     self.next_id = self.next_id.saturating_add(1);
 
                     return Ok(Some(RawPacket {
                         id,
                         timestamp_ns,
-                        link_type: iface.link_type,
+                        link_type,
                         wire_len: orig_len,
                         data: payload,
                         process: None,
-                        iface: self.iface_label.clone(),
+                        iface: Some(name),
                         capture_node: self.capture_node.clone(),
                     }));
                 }
@@ -495,15 +518,10 @@ impl<R: Read> StreamingPcapReader<R> {
                         )));
                     }
 
-                    let link_type = match &self.format {
-                        StreamFormat::Pcapng { interfaces, .. } => interfaces
-                            .first()
-                            .map(|i| i.link_type)
-                            .unwrap_or(LinkType::Ethernet),
-                        _ => LinkType::Ethernet,
-                    };
-
+                    let iface = self.pcapng_interface(0)?;
                     let payload: Arc<[u8]> = Arc::from(&body[4..4 + cap_len]);
+                    let name = iface.name.clone();
+                    let link_type = iface.link_type;
                     let id = PacketId(self.next_id);
                     self.next_id = self.next_id.saturating_add(1);
 
@@ -514,7 +532,7 @@ impl<R: Read> StreamingPcapReader<R> {
                         wire_len: orig_len,
                         data: payload,
                         process: None,
-                        iface: self.iface_label.clone(),
+                        iface: Some(name),
                         capture_node: self.capture_node.clone(),
                     }));
                 }
@@ -552,7 +570,9 @@ impl<R: Read> StreamingPcapReader<R> {
     }
 }
 
-fn parse_idb_tsresol(mut opts: &[u8], order: ByteOrder) -> TsResol {
+fn parse_idb_options(mut opts: &[u8], order: ByteOrder) -> (TsResol, Option<String>) {
+    let mut resolution = TsResol::default();
+    let mut name = None;
     while opts.len() >= 4 {
         let code = order.read_u16(&opts[0..2]);
         let len = order.read_u16(&opts[2..4]) as usize;
@@ -565,14 +585,20 @@ fn parse_idb_tsresol(mut opts: &[u8], order: ByteOrder) -> TsResol {
             break;
         }
         if code == IDB_OPT_IF_TSRESOL && len == 1 {
-            return TsResol::from_option_byte(opts[0]);
+            resolution = TsResol::from_option_byte(opts[0]);
+        } else if code == IDB_OPT_IF_NAME && (1..=256).contains(&len) {
+            name = std::str::from_utf8(&opts[..len])
+                .ok()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+                .map(str::to_owned);
         }
         if opts.len() < padded {
             break;
         }
         opts = &opts[padded..];
     }
-    TsResol::default()
+    (resolution, name)
 }
 
 /// Reads exactly `buf.len()` bytes. Returns `Ok(false)` only when EOF occurs at byte 0.
@@ -706,6 +732,9 @@ mod tests {
         idb1.extend_from_slice(&IDB_OPT_IF_TSRESOL.to_le_bytes());
         idb1.extend_from_slice(&1u16.to_le_bytes());
         idb1.extend_from_slice(&[9u8, 0, 0, 0]);
+        idb1.extend_from_slice(&IDB_OPT_IF_NAME.to_le_bytes());
+        idb1.extend_from_slice(&3u16.to_le_bytes());
+        idb1.extend_from_slice(b"br0\0");
         idb1.extend_from_slice(&0u32.to_le_bytes()); // opt_endofopt
         push_block(&mut out, BLOCK_TYPE_IDB, &idb1);
 
@@ -798,8 +827,31 @@ mod tests {
         assert_eq!(p3.id, PacketId(3));
         assert_eq!(p3.link_type, LinkType::Ethernet);
         assert_eq!(p3.data.as_ref(), b"spb!");
+        assert_eq!(p1.iface.as_deref(), Some("any"));
+        assert_eq!(p2.iface.as_deref(), Some("br0"));
+        assert_eq!(p3.iface, p1.iface);
 
         assert!(reader.next_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn anonymous_idbs_stay_distinct_with_and_without_configured_names() {
+        let mut data = build_pcapng_sample();
+        let offset = data.windows(4).position(|w| w == b"br0\0").unwrap();
+        data[offset - 4..offset - 2].copy_from_slice(&1u16.to_le_bytes()); // opt_comment
+        for (label, left, right) in [
+            (Some("eth0,eth1"), "eth0", "eth1"),
+            (None, "idb#0", "idb#1"),
+        ] {
+            let mut reader =
+                StreamingPcapReader::new(Cursor::new(&data), 1, label.map(str::to_owned))
+                    .with_capture_node(Some("edge".into()));
+            for expected in [left, right, left] {
+                let pkt = reader.next_packet().unwrap().unwrap();
+                assert_eq!(pkt.iface.as_deref(), Some(expected));
+                assert_eq!(pkt.capture_node.as_deref(), Some("edge"));
+            }
+        }
     }
 
     #[test]

@@ -1485,6 +1485,7 @@ mod tests {
         };
 
         let flow = FlowChain {
+            iface: None,
             id: FlowId(1),
             key: FlowKey {
                 proto: TransportProto::Tcp,

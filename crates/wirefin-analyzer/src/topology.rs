@@ -3370,6 +3370,7 @@ mod tests {
             capture_node: capture_node.map(str::to_string),
         };
         FlowChain {
+            iface: None,
             id: FlowId(id),
             key: FlowKey {
                 proto: if proto == AppProto::Dns {

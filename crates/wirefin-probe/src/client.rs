@@ -372,6 +372,7 @@ pub fn probe_delta_to_flow_chain(
     };
 
     FlowChain {
+        iface: None,
         id: local_flow_id,
         key: FlowKey {
             proto,

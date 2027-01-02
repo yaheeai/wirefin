@@ -624,5 +624,6 @@
   "ssh.state.probing": "Checking",
   "ssh.state.error": "Error",
   "ssh.state.ready": "Ready",
-  "ssh.state.unverified": "Unverified"
+  "ssh.state.unverified": "Unverified",
+  "capture.clash": "Clash/Mihomo running"
 }

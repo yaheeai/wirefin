@@ -68,13 +68,13 @@ struct BpfProgram {
 unsafe extern "C" {
     fn pcap_findalldevs(alldevsp: *mut *mut PcapIf, errbuf: *mut c_char) -> c_int;
     fn pcap_freealldevs(alldevs: *mut PcapIf);
-    fn pcap_open_live(
-        device: *const c_char,
-        snaplen: c_int,
-        promisc: c_int,
-        to_ms: c_int,
-        errbuf: *mut c_char,
-    ) -> *mut PcapT;
+    fn pcap_create(device: *const c_char, errbuf: *mut c_char) -> *mut PcapT;
+    fn pcap_set_snaplen(p: *mut PcapT, len: c_int) -> c_int;
+    fn pcap_set_promisc(p: *mut PcapT, on: c_int) -> c_int;
+    fn pcap_set_timeout(p: *mut PcapT, ms: c_int) -> c_int;
+    fn pcap_set_buffer_size(p: *mut PcapT, size: c_int) -> c_int;
+    fn pcap_activate(p: *mut PcapT) -> c_int;
+    fn pcap_stats(p: *mut PcapT, stats: *mut c_uint) -> c_int;
     fn pcap_setnonblock(p: *mut PcapT, nonblock: c_int, errbuf: *mut c_char) -> c_int;
     fn pcap_datalink(p: *mut PcapT) -> c_int;
     fn pcap_compile(
@@ -217,7 +217,7 @@ pub struct LibpcapSource {
     link_type: LinkType,
     next_id: u64,
     #[cfg(target_os = "macos")]
-    proc_index: ProcessIndex,
+    proc_index: Option<ProcessIndex>,
 }
 
 // SAFETY: `pcap_t` is only accessed through `&mut self` (never shared across threads concurrently).
@@ -232,8 +232,24 @@ impl LibpcapSource {
             link_type: LinkType::Ethernet,
             next_id: 1,
             #[cfg(target_os = "macos")]
-            proc_index: ProcessIndex::default(),
+            proc_index: Some(ProcessIndex::default()),
         }
+    }
+
+    /// The desktop analysis worker owns attribution, keeping process scans off the reader.
+    #[cfg(target_os = "macos")]
+    pub fn defer_attribution(&mut self) {
+        self.proc_index = None;
+    }
+
+    pub fn kernel_drops(&self) -> Option<u32> {
+        if self.handle.is_null() {
+            return None;
+        }
+        // SAFETY: Unix pcap_stat contains three unsigned ints. The live handle is owned
+        // by this thread and remains open until after the call.
+        let mut stats = [0 as c_uint; 3];
+        (unsafe { pcap_stats(self.handle, stats.as_mut_ptr()) } == 0).then_some(stats[1])
     }
 
     pub fn config(&self) -> &CaptureConfig {
@@ -313,18 +329,35 @@ impl PacketSource for LibpcapSource {
         let snaplen = self.config.snaplen.min(i32::MAX as u32) as c_int;
         let promisc = if self.config.promisc { 1 } else { 0 };
 
-        // SAFETY: `c_iface` is NUL-terminated and `errbuf` has `PCAP_ERRBUF_SIZE` bytes.
-        let handle = unsafe {
-            pcap_open_live(
-                c_iface.as_ptr(),
-                snaplen,
-                promisc,
-                READ_TIMEOUT_MS,
-                errbuf.as_mut_ptr(),
-            )
-        };
+        let mut handle = ptr::null_mut();
+        let mut msg = String::new();
+        // Ask for more headroom without changing the host's BPF limit.
+        for size in [8 * 1024 * 1024, 0] {
+            // SAFETY: valid C string and error buffer, one fresh inactive handle per
+            // attempt. Close failed handles here and transfer ownership only on success.
+            unsafe {
+                handle = pcap_create(c_iface.as_ptr(), errbuf.as_mut_ptr());
+                if handle.is_null() {
+                    msg = cstr_from_buf(&errbuf);
+                    break;
+                }
+                if pcap_set_snaplen(handle, snaplen) == 0
+                    && pcap_set_promisc(handle, promisc) == 0
+                    && pcap_set_timeout(handle, READ_TIMEOUT_MS) == 0
+                    && (size == 0 || pcap_set_buffer_size(handle, size) == 0)
+                    && pcap_activate(handle) >= 0
+                {
+                    break;
+                }
+                let err = pcap_geterr(handle);
+                if !err.is_null() {
+                    msg = CStr::from_ptr(err).to_string_lossy().into_owned();
+                }
+                pcap_close(handle);
+                handle = ptr::null_mut();
+            }
+        }
         if handle.is_null() {
-            let msg = cstr_from_buf(&errbuf);
             let lower = msg.to_ascii_lowercase();
             if lower.contains("permission")
                 || lower.contains("/dev/bpf")
@@ -348,14 +381,17 @@ impl PacketSource for LibpcapSource {
                 )));
             }
             return Err(CoreError::Io(std::io::Error::other(format!(
-                "pcap_open_live({}) failed: {msg}",
+                "pcap_create({}) failed: {msg}",
                 self.config.iface
             ))));
         }
 
-        // SAFETY: `handle` was just returned non-null by `pcap_open_live`.
+        // SAFETY: `handle` was just returned non-null by `pcap_create`.
         unsafe {
-            let _ = pcap_setnonblock(handle, 1, errbuf.as_mut_ptr());
+            if pcap_setnonblock(handle, 1, errbuf.as_mut_ptr()) != 0 {
+                pcap_close(handle);
+                return Err(CoreError::Io(std::io::Error::other(cstr_from_buf(&errbuf))));
+            }
             let dlt = pcap_datalink(handle);
             self.link_type = LinkType::from_dlt(dlt.max(0) as u32);
         }
@@ -391,7 +427,9 @@ impl PacketSource for LibpcapSource {
         }
 
         #[cfg(target_os = "macos")]
-        self.proc_index.refresh_if_stale();
+        if let Some(index) = &mut self.proc_index {
+            index.refresh_if_stale();
+        }
         let mut batch = Vec::new();
         while batch.len() < max_packets {
             let mut hdr_ptr: *mut PcapPkthdr = ptr::null_mut();
@@ -419,7 +457,10 @@ impl PacketSource for LibpcapSource {
                     let id = PacketId(self.next_id);
                     self.next_id += 1;
                     #[cfg(target_os = "macos")]
-                    let process = self.proc_index.lookup_for_frame(&bytes, self.link_type);
+                    let process = self
+                        .proc_index
+                        .as_ref()
+                        .and_then(|index| index.lookup_for_frame(&bytes, self.link_type));
                     #[cfg(not(target_os = "macos"))]
                     let process = None;
                     batch.push(RawPacket {

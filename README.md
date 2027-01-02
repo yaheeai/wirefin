@@ -207,6 +207,8 @@ wirefin follow fixtures/demo.pcapng 2 --format json
 # List local or remote SSH interfaces & capture live traffic (optionally with Linux eBPF TLS decryption)
 wirefin interfaces [--ssh root@10.0.0.10 --ssh-jump bastion]
 wirefin capture --iface en0 --duration 10 --out live.pcapng
+# macOS/Linux: capture the routed tunnel together with the physical NIC
+wirefin capture --iface utun3,en0 --duration 10 --out tunnel.pcapng
 wirefin capture --ssh root@10.0.0.10 --iface any --snaplen 2048 --duration 15 --out remote.pcapng
 wirefin capture --ssh root@10.0.0.10 --ebpf-tls --ebpf-target nginx --duration 15 --out decrypted.pcapng
 

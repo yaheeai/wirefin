@@ -222,6 +222,8 @@ impl FlowStage {
 /// Reconstructed bidirectional flow chain combining packets, stages, and diagnostics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlowChain {
+    /// Capture interface the flow was observed on (`None` for files without names).
+    pub iface: Option<String>,
     pub id: FlowId,
     pub key: FlowKey,
     pub app_proto: AppProto,

@@ -40,6 +40,42 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn same_five_tuple_on_two_interfaces_stays_two_flows() {
+        let base = build_demo_packets();
+        let mut packets = Vec::new();
+        for iface in ["utun3", "en0"] {
+            packets.extend(base.iter().cloned().map(|mut p| {
+                p.iface = Some(iface.into());
+                p
+            }));
+        }
+        let single = analyze_packets(&base);
+        let joint = analyze_packets(&packets);
+        assert_eq!(joint.len(), single.len() * 2);
+        for iface in ["utun3", "en0"] {
+            let seen = joint
+                .iter()
+                .filter(|f| f.iface.as_deref() == Some(iface))
+                .count();
+            assert_eq!(seen, single.len(), "{iface}");
+        }
+    }
+
+    #[test]
+    fn pcapng_round_trip_keeps_interface_names() {
+        let mut packets = build_demo_packets();
+        for (i, p) in packets.iter_mut().enumerate() {
+            p.iface = Some(if i % 2 == 0 { "utun3" } else { "en0" }.into());
+        }
+        let bytes = write_pcapng(&packets);
+        let back = read_capture(&bytes).unwrap();
+        assert_eq!(back.len(), packets.len());
+        for (a, b) in packets.iter().zip(&back) {
+            assert_eq!(a.iface, b.iface);
+        }
+    }
+
     fn eth_ipv4_tcp(
         id: u64,
         ts_ns: u64,
